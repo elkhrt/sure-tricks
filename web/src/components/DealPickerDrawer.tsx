@@ -10,6 +10,7 @@ interface DealPickerDrawerProps {
   activeDealId: string | null;
   onSelectDeal: (deal: ShowcaseDeal) => void;
   onClose: () => void;
+  embedded?: boolean;
 }
 
 export const DealPickerDrawer: React.FC<DealPickerDrawerProps> = ({
@@ -17,6 +18,7 @@ export const DealPickerDrawer: React.FC<DealPickerDrawerProps> = ({
   activeDealId,
   onSelectDeal,
   onClose,
+  embedded = false,
 }) => {
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState<string>('All');
@@ -55,11 +57,11 @@ export const DealPickerDrawer: React.FC<DealPickerDrawerProps> = ({
     });
   }, [search, category, sureOnly]);
 
-  if (!isOpen) return null;
+  if (!isOpen && !embedded) return null;
 
-  return (
-    <div className="dp-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label="Choose Championship Deal">
-      <div className="dp-drawer" onClick={(e) => e.stopPropagation()}>
+  const content = (
+    <>
+      {!embedded && (
         <div className="dp-header">
           <div className="dp-title">
             <BookOpen size={17} />
@@ -69,8 +71,9 @@ export const DealPickerDrawer: React.FC<DealPickerDrawerProps> = ({
             <X size={18} />
           </button>
         </div>
+      )}
 
-        <div className="dp-controls">
+      <div className="dp-controls">
           <div className="sc-search-wrap">
             <Search size={14} className="sc-search-icon" />
             <input
@@ -156,6 +159,17 @@ export const DealPickerDrawer: React.FC<DealPickerDrawerProps> = ({
             <div className="sc-empty">No matching championship deals.</div>
           )}
         </div>
+    </>
+  );
+
+  if (embedded) {
+    return <div className="mobile-embedded-deals">{content}</div>;
+  }
+
+  return (
+    <div className="dp-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label="Choose Championship Deal">
+      <div className="dp-drawer" onClick={(e) => e.stopPropagation()}>
+        {content}
       </div>
     </div>
   );

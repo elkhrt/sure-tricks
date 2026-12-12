@@ -44,6 +44,7 @@ export interface ScanDealModalProps {
   initialImage?: Blob | null;
   onClose: () => void;
   onApplyDeal: (deal: ScannedDeal) => void;
+  embedded?: boolean;
 }
 
 const TRUMP_OPTIONS: TrumpName[] = ['NT', 'S', 'H', 'D', 'C'];
@@ -86,6 +87,7 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
   initialImage,
   onClose,
   onApplyDeal,
+  embedded = false,
 }) => {
   const [settings, setSettings] = useState<VisionSettings>(() => loadVisionSettings());
   const [settingsOpen, setSettingsOpen] = useState<boolean>(
@@ -378,7 +380,7 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
     onClose();
   };
 
-  if (!isOpen) return null;
+  if (!isOpen && !embedded) return null;
 
   const showOppCardsField =
     Boolean(oppCards.trim()) ||
@@ -387,41 +389,33 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
       validation.north.cards.length > 0 &&
       validation.north.cards.length < 13);
 
-  return (
+  const shell = (
     <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="scan-deal-modal-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 100,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: '14px',
-        backgroundColor: 'rgba(3, 7, 18, 0.78)',
-        backdropFilter: 'blur(8px)',
-        WebkitBackdropFilter: 'blur(8px)',
-      }}
+      style={
+        embedded
+          ? {
+              width: '100%',
+              display: 'flex',
+              flexDirection: 'column',
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-subtle)',
+              borderRadius: 'var(--radius-md)',
+              overflow: 'hidden',
+            }
+          : {
+              width: '100%',
+              maxWidth: '580px',
+              maxHeight: 'calc(100dvh - 28px)',
+              display: 'flex',
+              flexDirection: 'column',
+              background: 'var(--bg-surface)',
+              border: '1px solid var(--border-strong)',
+              borderRadius: 'var(--radius-lg)',
+              boxShadow: '0 24px 64px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(52, 211, 153, 0.12)',
+              overflow: 'hidden',
+            }
+      }
     >
-      <div
-        style={{
-          width: '100%',
-          maxWidth: '580px',
-          maxHeight: 'calc(100dvh - 28px)',
-          display: 'flex',
-          flexDirection: 'column',
-          background: 'var(--bg-surface)',
-          border: '1px solid var(--border-strong)',
-          borderRadius: 'var(--radius-lg)',
-          boxShadow: '0 24px 64px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(52, 211, 153, 0.12)',
-          overflow: 'hidden',
-        }}
-      >
         {/* Header */}
         <div
           style={{
@@ -1231,16 +1225,18 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
           style={{
             display: 'flex',
             alignItems: 'center',
-            justifyContent: 'space-between',
+            justifyContent: embedded ? 'flex-end' : 'space-between',
             gap: '10px',
             padding: '12px 16px',
             borderTop: '1px solid var(--border-subtle)',
             background: 'rgba(15, 23, 42, 0.75)',
           }}
         >
-          <button type="button" className="btn btn-ghost" onClick={onClose}>
-            Cancel
-          </button>
+          {!embedded && (
+            <button type="button" className="btn btn-ghost" onClick={onClose}>
+              Cancel
+            </button>
+          )}
 
           <button
             type="button"
@@ -1253,6 +1249,32 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
           </button>
         </div>
       </div>
+  );
+
+  if (embedded) return shell;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="scan-deal-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 100,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '14px',
+        backgroundColor: 'rgba(3, 7, 18, 0.78)',
+        backdropFilter: 'blur(8px)',
+        WebkitBackdropFilter: 'blur(8px)',
+      }}
+    >
+      {shell}
     </div>
   );
 };

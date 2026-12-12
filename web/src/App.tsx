@@ -43,6 +43,7 @@ export const App: React.FC = () => {
   const initialPreset = PRESET_DEALS[0];
 
   const [activeTab, setActiveTab] = useState<MobileTab>('play');
+  const [mobileDealSubTab, setMobileDealSubTab] = useState<'examples' | 'scan' | 'manual'>('examples');
 
   const [selectedPresetId, setSelectedPresetId] = useState<string>(initialPreset.id);
   const [north, setNorth] = useState<string>(initialPreset.request.north);
@@ -109,7 +110,12 @@ export const App: React.FC = () => {
     consumeSharedImage().then((blob) => {
       if (blob) {
         setSharedImage(blob);
-        setScanOpen(true);
+        if (window.innerWidth < 900) {
+          setMobileDealSubTab('scan');
+          setActiveTab('deal');
+        } else {
+          setScanOpen(true);
+        }
       }
     });
   }, []);
@@ -1271,7 +1277,15 @@ export const App: React.FC = () => {
             totalDeals={SHOWCASE_DEALS.length}
             onPrevDeal={handlePrevDeal}
             onNextDeal={handleNextDeal}
-            onOpenDealPicker={() => setDealPickerOpen(true)}
+            onOpenDealPicker={() => {
+              if (window.innerWidth < 900) {
+                setMobileDealSubTab('examples');
+                setActiveTab('deal');
+                window.scrollTo(0, 0);
+              } else {
+                setDealPickerOpen(true);
+              }
+            }}
             onOpenCustomDeal={openCustomDealModal}
             isReplayingIntro={isReplayingIntro}
             replayPausedAtTrickEnd={replayPausedAtTrickEnd}
@@ -1326,19 +1340,125 @@ export const App: React.FC = () => {
             />
           </div>
         </div>
+
+        {/* Mobile Full-Screen Deals Tab (< 900px: Examples | Scan | Manual) */}
+        <div className="deals-column">
+          <div className="mobile-deals-shell">
+            <div className="mobile-deals-seg" role="tablist" aria-label="Load a deal">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileDealSubTab === 'examples'}
+                className={`mobile-deals-seg-btn ${mobileDealSubTab === 'examples' ? 'active' : ''}`}
+                onClick={() => setMobileDealSubTab('examples')}
+              >
+                <BookOpen size={14} />
+                <span>Examples</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileDealSubTab === 'scan'}
+                className={`mobile-deals-seg-btn ${mobileDealSubTab === 'scan' ? 'active' : ''}`}
+                onClick={() => setMobileDealSubTab('scan')}
+              >
+                <Camera size={14} />
+                <span>Scan</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mobileDealSubTab === 'manual'}
+                className={`mobile-deals-seg-btn ${mobileDealSubTab === 'manual' ? 'active' : ''}`}
+                onClick={() => setMobileDealSubTab('manual')}
+              >
+                <Layers size={14} />
+                <span>Manual</span>
+              </button>
+            </div>
+
+            {mobileDealSubTab === 'examples' && (
+              <DealPickerDrawer
+                isOpen
+                embedded
+                activeDealId={activeShowcaseDeal?.id ?? null}
+                onSelectDeal={handleLoadShowcaseDeal}
+                onClose={() => {
+                  setActiveTab('play');
+                  window.scrollTo(0, 0);
+                }}
+              />
+            )}
+
+            {mobileDealSubTab === 'scan' && (
+              <ScanDealModal
+                isOpen
+                embedded
+                initialImage={sharedImage}
+                onClose={() => {
+                  setSharedImage(null);
+                  setActiveTab('play');
+                }}
+                onApplyDeal={handleApplyScannedDeal}
+              />
+            )}
+
+            {mobileDealSubTab === 'manual' && (
+              <div className="mobile-manual-wrap">
+                <DealEditor
+                  selectedPresetId={selectedPresetId}
+                  onSelectPreset={(id) => {
+                    handleSelectPreset(id);
+                    setActiveShowcaseDeal(null);
+                    setConstraintsModified(false);
+                    setActiveTab('play');
+                    window.scrollTo(0, 0);
+                  }}
+                  north={north}
+                  south={south}
+                  oppCards={oppCards}
+                  trump={trump}
+                  lead={lead}
+                  onChangeNorth={handleDealFieldChange(setNorth)}
+                  onChangeSouth={handleDealFieldChange(setSouth)}
+                  onChangeOppCards={handleDealFieldChange(setOppCards)}
+                  onChangeTrump={(t) => {
+                    setTrump(t);
+                    setSelectedPresetId('custom');
+                    setActiveShowcaseDeal(null);
+                    invalidateAnalysis(true);
+                  }}
+                  onChangeLead={(l) => {
+                    setLead(l);
+                    setSelectedPresetId('custom');
+                    setActiveShowcaseDeal(null);
+                    invalidateAnalysis(true);
+                  }}
+                  validation={validation}
+                />
+                <div className="mobile-manual-foot">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ width: '100%' }}
+                    disabled={!validation.valid}
+                    onClick={() => {
+                      if (!validation.valid) return;
+                      setActiveTab('play');
+                      window.scrollTo(0, 0);
+                    }}
+                  >
+                    Solve This Deal
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
       </main>
 
-      {/* Mobile Bottom Navigation Bar (< 900px) */}
+      {/* Mobile Bottom Navigation Bar (< 900px) — 3 peer full-screen tabs */}
       <nav className="mobile-bottom-nav" aria-label="Main navigation">
-        <button
-          type="button"
-          className="mobile-nav-btn"
-          onClick={() => setDealPickerOpen(true)}
-        >
-          <BookOpen size={18} />
-          <span>Deals</span>
-        </button>
-
         <button
           type="button"
           className={`mobile-nav-btn ${activeTab === 'play' ? 'active' : ''}`}
@@ -1353,20 +1473,14 @@ export const App: React.FC = () => {
 
         <button
           type="button"
-          className="mobile-nav-btn"
-          onClick={() => setScanOpen(true)}
+          className={`mobile-nav-btn ${activeTab === 'deal' ? 'active' : ''}`}
+          onClick={() => {
+            setActiveTab('deal');
+            window.scrollTo(0, 0);
+          }}
         >
-          <Camera size={18} />
-          <span>Scan</span>
-        </button>
-
-        <button
-          type="button"
-          className="mobile-nav-btn"
-          onClick={openCustomDealModal}
-        >
-          <Layers size={18} />
-          <span>Custom</span>
+          <BookOpen size={18} />
+          <span>Deals</span>
         </button>
 
         <button
@@ -1378,7 +1492,7 @@ export const App: React.FC = () => {
           }}
         >
           <SlidersHorizontal size={18} />
-          <span>Constraints</span>
+          <span>Opponents</span>
           {validation.valid && (
             <span className="mobile-nav-badge">{allowedShapesCount}</span>
           )}
