@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="55%" stop-color="#0c1f2e" />
+      <stop offset="100%" stop-color="#064e3b" />
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="42%" r="52%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="spadeFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="100%" stop-color="#e2e8f0" />
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fde68a" />
+      <stop offset="50%" stop-color="#fbbf24" />
+      <stop offset="100%" stop-color="#d97706" />
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed dark slate to emerald background (maskable-safe) -->
+  <rect width="512" height="512" fill="url(#bg)" />
+  <rect width="512" height="512" fill="url(#glow)" />
+
+  <!-- Subtle inner border ring -->
+  <rect
+    x="28"
+    y="28"
+    width="456"
+    height="456"
+    rx="96"
+    fill="none"
+    stroke="#10b981"
+    stroke-opacity="0.28"
+    stroke-width="6"
+  />
+
+  <!-- Crisp white spade -->
+  <path
+    d="M256 96
+       C256 96 132 214 132 292
+       C132 346 172 380 214 380
+       C234 380 248 371 256 359
+       C264 371 278 380 298 380
+       C340 380 380 346 380 292
+       C380 214 256 96 256 96 Z"
+    fill="url(#spadeFill)"
+  />
+  <!-- Spade stem -->
+  <path
+    d="M242 350 L216 420 L296 420 L270 350 Z"
+    fill="url(#spadeFill)"
+  />
+
+  <!-- Golden 4-point star accent (top right) -->
+  <path
+    d="M388 104 L397 132 L425 141 L397 150 L388 178 L379 150 L351 141 L379 132 Z"
+    fill="url(#gold)"
+  />
+
+  <!-- Golden "sure" checkmark badge (bottom right) -->
+  <circle cx="364" cy="364" r="64" fill="#0f172a" stroke="#10b981" stroke-width="6" />
+  <circle cx="364" cy="364" r="54" fill="url(#gold)" />
+  <path
+    d="M337 364 L356 383 L394 343"
+    fill="none"
+    stroke="#0f172a"
+    stroke-width="14"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

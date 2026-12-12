@@ -1,0 +1,1492 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BookOpen, Camera, Layers, Play, SlidersHorizontal, Sparkles, X } from 'lucide-react';
+import { enumerateAllowedEastShapes, isDeclarerSide, simulatePlay, SUITS, validateDeal } from './bridge';
+import { AiSettingsModal } from './components/AiSettingsModal';
+import { ConstraintsPanel } from './components/ConstraintsPanel';
+import { DealEditor } from './components/DealEditor';
+import { DealPickerDrawer, SHOWCASE_DEALS } from './components/DealPickerDrawer';
+import { PlayExplorer } from './components/PlayExplorer';
+import { ScanDealModal } from './components/ScanDealModal';
+import {
+  AI_PROVIDER_PRESETS,
+  isAiConfigured,
+  loadAiConfig,
+  type AiConfig,
+} from './llmNarrator';
+import { isNativeRustAvailable, solveWithNativeRust } from './nativeBridge';
+import { PRESET_DEALS } from './presets';
+import { consumeSharedImage } from './pwa';
+import type { ScannedDeal } from './vision';
+import type {
+  MaxProbRequest,
+  MaxProbResponse,
+  MobileTab,
+  PinOwner,
+  PlayerName,
+  ProgressUpdate,
+  ShowcaseDeal,
+  SolveRequest,
+  SolveResponse,
+  TrumpName,
+  WorkerRequest,
+  WorkerResponse,
+} from './types';
+
+function buildPinMap(pinnedEast: string[], pinnedWest: string[]): Record<string, PinOwner> {
+  const map: Record<string, PinOwner> = {};
+  for (const c of pinnedEast) map[c] = 'E';
+  for (const c of pinnedWest) map[c] = 'W';
+  return map;
+}
+
+export const App: React.FC = () => {
+  const initialPreset = PRESET_DEALS[0];
+
+  const [activeTab, setActiveTab] = useState<MobileTab>('play');
+
+  const [selectedPresetId, setSelectedPresetId] = useState<string>(initialPreset.id);
+  const [north, setNorth] = useState<string>(initialPreset.request.north);
+  const [south, setSouth] = useState<string>(initialPreset.request.south);
+  const [oppCards, setOppCards] = useState<string>(initialPreset.request.oppCards ?? '');
+  const [trump, setTrump] = useState<TrumpName>(initialPreset.request.trump);
+  const [lead, setLead] = useState<PlayerName>(initialPreset.request.lead);
+
+  const [pins, setPins] = useState<Record<string, PinOwner>>(() =>
+    buildPinMap(initialPreset.request.pinnedEast, initialPreset.request.pinnedWest),
+  );
+  const [eastSuitMin, setEastSuitMin] = useState<[number, number, number, number]>(
+    initialPreset.request.eastSuitMin,
+  );
+  const [eastSuitMax, setEastSuitMax] = useState<[number, number, number, number]>(
+    initialPreset.request.eastSuitMax,
+  );
+  const [eastHcpMin, setEastHcpMin] = useState<number>(initialPreset.request.eastHcpMin);
+  const [eastHcpMax, setEastHcpMax] = useState<number>(initialPreset.request.eastHcpMax);
+  const [excludedShapes, setExcludedShapes] = useState<string[]>([]);
+  const [shapeWeights, setShapeWeights] = useState<Record<string, number>>({});
+  const [suitSplitWeights, setSuitSplitWeights] = useState<Record<string, number>>({});
+
+  const [playedCards, setPlayedCards] = useState<string[]>(
+    () => [...(initialPreset.request.playedCards ?? [])],
+  );
+  const [autoDefense, setAutoDefense] = useState<boolean>(true);
+  const [isSolving, setIsSolving] = useState<boolean>(false);
+  const [progress, setProgress] = useState<ProgressUpdate | null>(null);
+  const [result, setResult] = useState<SolveResponse | null>(null);
+  const [resultKey, setResultKey] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [scanOpen, setScanOpen] = useState<boolean>(false);
+  const [sharedImage, setSharedImage] = useState<Blob | null>(null);
+  const [aiConfig, setAiConfig] = useState<AiConfig>(() => loadAiConfig());
+  const [aiSettingsOpen, setAiSettingsOpen] = useState<boolean>(false);
+
+  const [probTarget, setProbTarget] = useState<number>(6);
+  const [isSolvingMaxProb, setIsSolvingMaxProb] = useState<boolean>(false);
+  const [maxProbResult, setMaxProbResult] = useState<MaxProbResponse | null>(null);
+  const [maxProbResultKey, setMaxProbResultKey] = useState<string | null>(null);
+  const [streamingMoveProbs, setStreamingMoveProbs] = useState<Record<string, number> | null>(null);
+  const [streamingMoveProbsKey, setStreamingMoveProbsKey] = useState<string | null>(null);
+  const [replayTargetCards, setReplayTargetCards] = useState<string[] | null>(null);
+  const [replayPausedAtTrickEnd, setReplayPausedAtTrickEnd] = useState(false);
+  const isReplayingIntro = replayTargetCards !== null;
+  const [maxProbError, setMaxProbError] = useState<string | null>(null);
+  const [activeShowcaseDeal, setActiveShowcaseDeal] = useState<ShowcaseDeal | null>(null);
+  const [dealPickerOpen, setDealPickerOpen] = useState<boolean>(false);
+  const [customDealOpen, setCustomDealOpen] = useState<boolean>(false);
+  const [constraintsModified, setConstraintsModified] = useState<boolean>(false);
+  const customSnapshotRef = useRef<{
+    selectedPresetId: string;
+    activeShowcaseDeal: ShowcaseDeal | null;
+    north: string;
+    south: string;
+    oppCards: string;
+    trump: TrumpName;
+    lead: PlayerName;
+    playedCards: string[];
+  } | null>(null);
+
+  useEffect(() => {
+    consumeSharedImage().then((blob) => {
+      if (blob) {
+        setSharedImage(blob);
+        setScanOpen(true);
+      }
+    });
+  }, []);
+
+  const workerRef = useRef<Worker | null>(null);
+  const requestIdRef = useRef<number>(0);
+  const pendingKeyRef = useRef<string>('');
+  const maxProbWorkerRef = useRef<Worker | null>(null);
+  const maxProbRequestIdRef = useRef<number>(0);
+  const pendingMaxProbKeyRef = useRef<string>('');
+
+  const validation = useMemo(
+    () => validateDeal(north, south, oppCards),
+    [north, south, oppCards],
+  );
+
+  const possibleShapes = useMemo(() => {
+    if (!validation.valid) return [];
+    // Enforce defender show-outs from playedCards so Constraints matches the engine's exact shape count!
+    const effMin: [number, number, number, number] = [...eastSuitMin];
+    const effMax: [number, number, number, number] = [...eastSuitMax];
+    const activePlayed = replayTargetCards ?? playedCards;
+    if (activePlayed.length > 0) {
+      const sim = simulatePlay(
+        validation.north.cards,
+        validation.south.cards,
+        validation.oppCards,
+        trump,
+        lead,
+        activePlayed,
+      );
+      const suitIndex = (s: string) => (s === 'S' ? 0 : s === 'H' ? 1 : s === 'D' ? 2 : 3);
+      const playedCountE = [0, 0, 0, 0];
+      const playedCountW = [0, 0, 0, 0];
+      const voidE = [false, false, false, false];
+      const voidW = [false, false, false, false];
+      const allTricks = [
+        ...sim.completedTricks.map((t) => t.plays),
+        ...(sim.currentTrick.length > 0 ? [sim.currentTrick] : []),
+      ];
+      for (const plays of allTricks) {
+        if (plays.length === 0) continue;
+        const ledIdx = suitIndex(plays[0].card[0]);
+        for (const p of plays) {
+          const cIdx = suitIndex(p.card[0]);
+          if (p.player === 'E') {
+            playedCountE[cIdx] += 1;
+            if (cIdx !== ledIdx) voidE[ledIdx] = true;
+          } else if (p.player === 'W') {
+            playedCountW[cIdx] += 1;
+            if (cIdx !== ledIdx) voidW[ledIdx] = true;
+          }
+        }
+      }
+      for (let i = 0; i < 4; i++) {
+        const avail = validation.oppBySuit[SUITS[i]].length;
+        if (voidE[i]) {
+          effMax[i] = Math.min(effMax[i], playedCountE[i]);
+        }
+        if (voidW[i]) {
+          effMin[i] = Math.max(effMin[i], avail - playedCountW[i]);
+        }
+      }
+    }
+    return enumerateAllowedEastShapes(
+      validation.handSize,
+      validation.oppBySuit,
+      pins,
+      effMin,
+      effMax,
+    );
+  }, [validation, pins, eastSuitMin, eastSuitMax, playedCards, replayTargetCards, trump, lead]);
+
+  const includedShapes = useMemo(() => {
+    const hasExcluded = excludedShapes.length > 0;
+    const excludedSet = hasExcluded ? new Set(excludedShapes) : null;
+    const hasZeroSplit = Object.values(suitSplitWeights).some((v) => v === 0);
+    if (!hasExcluded && !hasZeroSplit) return possibleShapes;
+    return possibleShapes.filter((s) => {
+      if (excludedSet?.has(s.key)) return false;
+      if (hasZeroSplit) {
+        for (let i = 0; i < 4; i++) {
+          if (suitSplitWeights[`${i}:${s.east[i]}`] === 0) return false;
+        }
+      }
+      return true;
+    });
+  }, [possibleShapes, excludedShapes, suitSplitWeights]);
+
+  const allowedShapesCount = includedShapes.length;
+
+  const currentRequest = useMemo((): SolveRequest => {
+    const validOppSet = new Set(validation.oppCards);
+    const pinnedEast: string[] = [];
+    const pinnedWest: string[] = [];
+    for (const [card, owner] of Object.entries(pins)) {
+      if (!validOppSet.has(card)) continue;
+      if (owner === 'E') pinnedEast.push(card);
+      else if (owner === 'W') pinnedWest.push(card);
+    }
+    pinnedEast.sort();
+    pinnedWest.sort();
+
+    const clampedMin: [number, number, number, number] = [0, 0, 0, 0];
+    const clampedMax: [number, number, number, number] = [0, 0, 0, 0];
+    for (let i = 0; i < 4; i++) {
+      const avail = validation.oppBySuit[SUITS[i]].length;
+      clampedMin[i] = Math.max(0, Math.min(eastSuitMin[i], avail));
+      clampedMax[i] = Math.max(clampedMin[i], Math.min(eastSuitMax[i], avail));
+    }
+
+    const solvePlayedCards = replayTargetCards ?? playedCards;
+    const req: SolveRequest = {
+      north: north.trim(),
+      south: south.trim(),
+      trump,
+      lead,
+      pinnedEast,
+      pinnedWest,
+      eastSuitMin: clampedMin,
+      eastSuitMax: clampedMax,
+      eastHcpMin,
+      eastHcpMax,
+      playedCards: solvePlayedCards,
+      includeMoveScores: true,
+    };
+    if (includedShapes.length < possibleShapes.length) {
+      req.allowedEastShapes = includedShapes.map((s) => s.east);
+    }
+    if (oppCards.trim()) {
+      req.oppCards = oppCards.trim();
+    }
+    return req;
+  }, [
+    validation,
+    pins,
+    eastSuitMin,
+    eastSuitMax,
+    excludedShapes,
+    includedShapes,
+    possibleShapes.length,
+    north,
+    south,
+    oppCards,
+    trump,
+    lead,
+    eastHcpMin,
+    eastHcpMax,
+    playedCards,
+    replayTargetCards,
+  ]);
+
+  const currentRequestKey = useMemo(() => JSON.stringify(currentRequest), [currentRequest]);
+
+  const createWorker = useCallback(() => {
+    const w = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+    w.onmessage = (event: MessageEvent<WorkerResponse>) => {
+      const msg = event.data;
+      if (msg.id !== requestIdRef.current) return;
+
+      if (msg.type === 'progress') {
+        setProgress(msg.payload);
+      } else if (msg.type === 'result') {
+        setIsSolving(false);
+        setProgress(null);
+        setError(null);
+        setResult(msg.payload);
+        setResultKey(pendingKeyRef.current);
+      } else if (msg.type === 'error') {
+        setIsSolving(false);
+        setProgress(null);
+        setError(msg.error);
+      }
+    };
+    w.onerror = (err) => {
+      setIsSolving(false);
+      setProgress(null);
+      setError(err.message || 'Web Worker encountered an unexpected error.');
+    };
+    workerRef.current = w;
+    return w;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      workerRef.current?.terminate();
+      workerRef.current = null;
+      maxProbWorkerRef.current?.terminate();
+      maxProbWorkerRef.current = null;
+    };
+  }, []);
+
+  const getWorker = useCallback(() => {
+    return workerRef.current ?? createWorker();
+  }, [createWorker]);
+
+  const cancelSolve = useCallback(() => {
+    requestIdRef.current += 1;
+    if (workerRef.current) {
+      workerRef.current.terminate();
+      workerRef.current = null;
+    }
+    setIsSolving(false);
+    setProgress(null);
+  }, []);
+
+  const dispatchSolve = useCallback(
+    (mode: 'solve' | 'step', req: SolveRequest, key: string) => {
+      if (!validation.valid) return;
+      // Terminate any in-flight solve if a new one supersedes it so the worker responds immediately
+      if (isSolving && workerRef.current) {
+        workerRef.current.terminate();
+        workerRef.current = null;
+      }
+      const reqId = ++requestIdRef.current;
+      pendingKeyRef.current = key;
+      setIsSolving(true);
+      setProgress(null);
+      setError(null);
+
+      if (isNativeRustAvailable()) {
+        solveWithNativeRust(req)
+          .then((resp) => {
+            if (requestIdRef.current !== reqId) return;
+            setIsSolving(false);
+            setProgress(null);
+            if (resp.error) {
+              setError(resp.error);
+            } else {
+              setError(null);
+              setResult(resp);
+              setResultKey(key);
+            }
+          })
+          .catch((err) => {
+            if (requestIdRef.current !== reqId) return;
+            setIsSolving(false);
+            setProgress(null);
+            setError(err instanceof Error ? err.message : String(err));
+          });
+        return;
+      }
+
+      const worker = getWorker();
+      const message: WorkerRequest = {
+        type: mode,
+        id: reqId,
+        payload: req,
+      };
+      worker.postMessage(message);
+    },
+    [validation.valid, isSolving, getWorker],
+  );
+
+  // Auto-solve whenever the deal, constraints, or playedCards change (with a tiny debounce for editing)
+  const autoSolveTimerRef = useRef<number | null>(null);
+  const lastDispatchedKeyRef = useRef<string | null>(null);
+
+  // Animate opening tricks when a mid-hand showcase deal is selected,
+  // pausing at the end of each completed 4-card trick until clicked or key-pressed.
+  useEffect(() => {
+    if (!replayTargetCards) return;
+    if (playedCards.length >= replayTargetCards.length) {
+      setReplayPausedAtTrickEnd(false);
+      setReplayTargetCards(null);
+      return;
+    }
+    if (replayPausedAtTrickEnd) return;
+    const nextLen = playedCards.length + 1;
+    const timer = window.setTimeout(() => {
+      setPlayedCards(replayTargetCards.slice(0, nextLen));
+      if (nextLen % 4 === 0 && nextLen < replayTargetCards.length) {
+        setReplayPausedAtTrickEnd(true);
+      }
+    }, 210);
+    return () => window.clearTimeout(timer);
+  }, [replayTargetCards, playedCards.length, replayPausedAtTrickEnd]);
+
+  useEffect(() => {
+    if (!validation.valid || allowedShapesCount === 0) {
+      if (autoSolveTimerRef.current !== null) {
+        window.clearTimeout(autoSolveTimerRef.current);
+        autoSolveTimerRef.current = null;
+      }
+      return;
+    }
+
+    if (lastDispatchedKeyRef.current === currentRequestKey) {
+      return;
+    }
+
+    if (autoSolveTimerRef.current !== null) {
+      window.clearTimeout(autoSolveTimerRef.current);
+    }
+
+    // Immediate solve when stepping cards or on initial load; short debounce when editing deal/constraints
+    const solveCardsCount = (replayTargetCards ?? playedCards).length;
+    const delay = lastDispatchedKeyRef.current === null || solveCardsCount > 0 ? 16 : 180;
+    autoSolveTimerRef.current = window.setTimeout(() => {
+      autoSolveTimerRef.current = null;
+      lastDispatchedKeyRef.current = currentRequestKey;
+      dispatchSolve(solveCardsCount > 0 ? 'step' : 'solve', currentRequest, currentRequestKey);
+    }, delay);
+
+    return () => {
+      if (autoSolveTimerRef.current !== null) {
+        window.clearTimeout(autoSolveTimerRef.current);
+        autoSolveTimerRef.current = null;
+      }
+    };
+  }, [validation.valid, allowedShapesCount, currentRequest, currentRequestKey, playedCards.length, replayTargetCards, dispatchSolve]);
+
+  const invalidateAnalysis = useCallback(
+    (resetPlay = false) => {
+      if (isSolving) {
+        cancelSolve();
+      }
+      setResult(null);
+      setResultKey(null);
+      setMaxProbResult(null);
+      setMaxProbResultKey(null);
+      setError(null);
+      if (resetPlay) {
+        setPlayedCards([]);
+      } else {
+        setConstraintsModified(true);
+      }
+      lastDispatchedKeyRef.current = null;
+    },
+    [isSolving, cancelSolve],
+  );
+
+  const handleSelectPreset = (presetId: string) => {
+    const preset = PRESET_DEALS.find((p) => p.id === presetId);
+    if (!preset) return;
+    if (isSolving) cancelSolve();
+
+    setSelectedPresetId(preset.id);
+    setNorth(preset.request.north);
+    setSouth(preset.request.south);
+    setOppCards(preset.request.oppCards ?? '');
+    setTrump(preset.request.trump);
+    setLead(preset.request.lead);
+    setPins(buildPinMap(preset.request.pinnedEast, preset.request.pinnedWest));
+    setEastSuitMin([...preset.request.eastSuitMin]);
+    setEastSuitMax([...preset.request.eastSuitMax]);
+    setEastHcpMin(preset.request.eastHcpMin);
+    setEastHcpMax(preset.request.eastHcpMax);
+    setExcludedShapes([]);
+    setPlayedCards([...(preset.request.playedCards ?? [])]);
+    setResult(null);
+    setResultKey(null);
+    setError(null);
+    lastDispatchedKeyRef.current = null;
+  };
+
+  const handleApplyScannedDeal = (deal: ScannedDeal) => {
+    if (isSolving) cancelSolve();
+    setSelectedPresetId('custom');
+    setNorth(deal.north);
+    setSouth(deal.south);
+    setOppCards(deal.oppCards ?? '');
+    setTrump(deal.trump);
+    setLead(deal.lead);
+    setPins(buildPinMap(deal.pinnedEast, deal.pinnedWest));
+    setEastSuitMin([0, 0, 0, 0]);
+    setEastSuitMax([13, 13, 13, 13]);
+    setEastHcpMin(deal.eastHcpMin ?? 0);
+    setEastHcpMax(deal.eastHcpMax ?? 40);
+    setExcludedShapes([]);
+    setPlayedCards([]);
+    setResult(null);
+    setResultKey(null);
+    setError(null);
+    lastDispatchedKeyRef.current = null;
+    setScanOpen(false);
+    setSharedImage(null);
+    setActiveTab('play');
+  };
+
+  const handleLoadShowcaseDeal = (deal: ShowcaseDeal) => {
+    if (isSolving) cancelSolve();
+    const pinMap = buildPinMap(deal.pinnedEast, deal.pinnedWest);
+    const v = validateDeal(deal.north, deal.south, deal.oppCards ?? '');
+    const maxBounds: [number, number, number, number] = v.valid
+      ? [
+          v.oppBySuit.S.length,
+          v.oppBySuit.H.length,
+          v.oppBySuit.D.length,
+          v.oppBySuit.C.length,
+        ]
+      : [13, 13, 13, 13];
+    let nextExcluded: string[] = [];
+    if (v.valid && deal.allowedEastShapes && deal.allowedEastShapes.length > 0) {
+      const allowedKeys = new Set(deal.allowedEastShapes.map((s) => s.join('-')));
+      const allShapes = enumerateAllowedEastShapes(
+        v.handSize,
+        v.oppBySuit,
+        pinMap,
+        [0, 0, 0, 0],
+        maxBounds,
+      );
+      nextExcluded = allShapes.filter((s) => !allowedKeys.has(s.key)).map((s) => s.key);
+    }
+    setSelectedPresetId('custom');
+    setNorth(deal.north);
+    setSouth(deal.south);
+    setOppCards(deal.oppCards ?? '');
+    setTrump(deal.trump);
+    setLead(deal.lead);
+    setPins(pinMap);
+    setEastSuitMin([0, 0, 0, 0]);
+    setEastSuitMax(maxBounds);
+    setEastHcpMin(0);
+    setEastHcpMax(40);
+    setExcludedShapes(nextExcluded);
+    setReplayPausedAtTrickEnd(false);
+    if (deal.playedCards && deal.playedCards.length > 0) {
+      setPlayedCards([]);
+      setReplayTargetCards([...deal.playedCards]);
+    } else {
+      setPlayedCards([]);
+      setReplayTargetCards(null);
+    }
+    setResult(null);
+    setResultKey(null);
+    setError(null);
+    setMaxProbResult(null);
+    setMaxProbResultKey(null);
+    setMaxProbError(null);
+    setProbTarget(deal.target);
+    setActiveShowcaseDeal(deal);
+    setConstraintsModified(false);
+    lastDispatchedKeyRef.current = null;
+    setActiveTab('play');
+  };
+
+  // Load Deal #1 (Helgemo 7S Michaels) on initial mount into the unified viewer
+  const didInitShowcaseRef = useRef(false);
+  useEffect(() => {
+    if (!didInitShowcaseRef.current && SHOWCASE_DEALS.length > 0) {
+      didInitShowcaseRef.current = true;
+      handleLoadShowcaseDeal(SHOWCASE_DEALS[0]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const activeDealIndex = useMemo(
+    () => (activeShowcaseDeal ? SHOWCASE_DEALS.findIndex((d) => d.id === activeShowcaseDeal.id) : -1),
+    [activeShowcaseDeal],
+  );
+
+  const handlePrevDeal = () => {
+    if (SHOWCASE_DEALS.length === 0) return;
+    const idx = activeDealIndex <= 0 ? SHOWCASE_DEALS.length - 1 : activeDealIndex - 1;
+    handleLoadShowcaseDeal(SHOWCASE_DEALS[idx]);
+  };
+
+  const handleNextDeal = () => {
+    if (SHOWCASE_DEALS.length === 0) return;
+    const idx = activeDealIndex < 0 || activeDealIndex >= SHOWCASE_DEALS.length - 1 ? 0 : activeDealIndex + 1;
+    handleLoadShowcaseDeal(SHOWCASE_DEALS[idx]);
+  };
+
+  const handleDealFieldChange = (setter: (v: string) => void) => (val: string) => {
+    setter(val);
+    setSelectedPresetId('custom');
+    setActiveShowcaseDeal(null);
+    invalidateAnalysis(true);
+  };
+
+  const handleCyclePin = (card: string) => {
+    setPins((prev) => {
+      const cur = prev[card] ?? 'unknown';
+      const next: PinOwner = cur === 'unknown' ? 'E' : cur === 'E' ? 'W' : 'unknown';
+      const copy = { ...prev };
+      if (next === 'unknown') delete copy[card];
+      else copy[card] = next;
+      return copy;
+    });
+    invalidateAnalysis();
+  };
+
+  const handleClearPins = () => {
+    const forcedPins: Record<string, PinOwner> = {};
+    for (const t of endPlayState.completedTricks) {
+      for (const p of t.plays) {
+        if (p.player === 'E' || p.player === 'W') forcedPins[p.card] = p.player;
+      }
+    }
+    for (const p of endPlayState.currentTrick) {
+      if (p.player === 'E' || p.player === 'W') forcedPins[p.card] = p.player;
+    }
+    setPins(forcedPins);
+    invalidateAnalysis();
+  };
+
+  const handleChangeEastSuitMin = (idx: number, val: number) => {
+    setEastSuitMin((prev) => {
+      const next: [number, number, number, number] = [...prev];
+      next[idx] = val;
+      return next;
+    });
+    setEastSuitMax((prev) => {
+      if (prev[idx] >= val) return prev;
+      const next: [number, number, number, number] = [...prev];
+      next[idx] = val;
+      return next;
+    });
+    invalidateAnalysis();
+  };
+
+  const handleChangeEastSuitMax = (idx: number, val: number) => {
+    setEastSuitMax((prev) => {
+      const next: [number, number, number, number] = [...prev];
+      next[idx] = val;
+      return next;
+    });
+    setEastSuitMin((prev) => {
+      if (prev[idx] <= val) return prev;
+      const next: [number, number, number, number] = [...prev];
+      next[idx] = val;
+      return next;
+    });
+    invalidateAnalysis();
+  };
+
+  const handleApplyShapePreset = (preset: 'clear' | 'balanced' | 'no-5-0-trump') => {
+    if (!validation.valid) return;
+    const avail: [number, number, number, number] = [
+      validation.oppBySuit.S.length,
+      validation.oppBySuit.H.length,
+      validation.oppBySuit.D.length,
+      validation.oppBySuit.C.length,
+    ];
+
+    if (preset === 'clear') {
+      setEastSuitMin([0, 0, 0, 0]);
+      setEastSuitMax(avail);
+      setExcludedShapes([]);
+      setShapeWeights({});
+      setSuitSplitWeights({});
+    } else if (preset === 'balanced') {
+      if (validation.handSize === 13) {
+        setEastSuitMin([
+          Math.min(2, avail[0]),
+          Math.min(2, avail[1]),
+          Math.min(2, avail[2]),
+          Math.min(2, avail[3]),
+        ]);
+        setEastSuitMax([
+          Math.min(5, avail[0]),
+          Math.min(5, avail[1]),
+          Math.min(5, avail[2]),
+          Math.min(5, avail[3]),
+        ]);
+      } else {
+        const nextMin: [number, number, number, number] = [0, 0, 0, 0];
+        const nextMax: [number, number, number, number] = [0, 0, 0, 0];
+        for (let i = 0; i < 4; i++) {
+          nextMin[i] = Math.max(0, Math.floor(avail[i] / 2) - 1);
+          nextMax[i] = Math.min(avail[i], Math.ceil(avail[i] / 2) + 1);
+        }
+        setEastSuitMin(nextMin);
+        setEastSuitMax(nextMax);
+      }
+    } else if (preset === 'no-5-0-trump' && trump !== 'NT') {
+      const tIdx = SUITS.indexOf(trump);
+      if (tIdx !== -1 && avail[tIdx] >= 5) {
+        setEastSuitMin((prev) => {
+          const next: [number, number, number, number] = [...prev];
+          next[tIdx] = Math.max(next[tIdx], 1);
+          return next;
+        });
+        setEastSuitMax((prev) => {
+          const next: [number, number, number, number] = [...prev];
+          next[tIdx] = Math.min(next[tIdx], avail[tIdx] - 1);
+          return next;
+        });
+      }
+    }
+    invalidateAnalysis();
+  };
+
+  const handleToggleShape = (key: string) => {
+    setExcludedShapes((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key],
+    );
+    invalidateAnalysis();
+  };
+
+  const handleIncludeAllShapes = () => {
+    setExcludedShapes([]);
+    setSuitSplitWeights((prev) => {
+      const next: Record<string, number> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (v !== 0) next[k] = v;
+      }
+      return next;
+    });
+    invalidateAnalysis();
+  };
+
+  const handleSetShapeWeight = (key: string, weight: number) => {
+    setShapeWeights((prev) => {
+      const next = { ...prev };
+      if (Math.abs(weight - 1) < 1e-6) {
+        delete next[key];
+      } else {
+        next[key] = weight;
+      }
+      return next;
+    });
+  };
+
+  const handleResetShapeWeights = () => {
+    setShapeWeights({});
+    setSuitSplitWeights({});
+  };
+
+  const handleCycleSuitSplitWeight = (suitIdx: number, eastLen: number) => {
+    const key = `${suitIdx}:${eastLen}`;
+    const cur = suitSplitWeights[key] ?? 1;
+    // Cycle: 1× -> 3× -> 10× -> 0× (exclude) -> 1×
+    const nextVal = cur === 1 ? 3 : cur === 3 ? 10 : cur === 10 ? 0 : 1;
+    setSuitSplitWeights((prev) => {
+      const next = { ...prev };
+      if (nextVal === 1) {
+        delete next[key];
+      } else {
+        next[key] = nextVal;
+      }
+      return next;
+    });
+    // Only invalidate solver cache if exclusion (0×) changed
+    if (cur === 0 || nextVal === 0) {
+      invalidateAnalysis();
+    }
+  };
+
+  const handleExcludeAllShapes = () => {
+    setExcludedShapes(possibleShapes.map((s) => s.key));
+    invalidateAnalysis();
+  };
+
+  const handlePlayCard = useCallback((card: string) => {
+    setPlayedCards((prev) => [...prev, card]);
+  }, []);
+
+  const handlePlayBest = () => {
+    if (!result || resultKey !== currentRequestKey || !result.bestMove) return;
+    handlePlayCard(result.bestMove);
+  };
+
+  const defaultStartPlayed = useMemo(() => {
+    if (activeShowcaseDeal) return activeShowcaseDeal.playedCards ?? [];
+    const activePreset = PRESET_DEALS.find((p) => p.id === selectedPresetId);
+    return activePreset?.request.playedCards ?? [];
+  }, [activeShowcaseDeal, selectedPresetId]);
+
+  const isAtDealStart =
+    playedCards.length === defaultStartPlayed.length &&
+    defaultStartPlayed.every((c, i) => playedCards[i] === c);
+
+  const canUndo = !isAtDealStart && playedCards.length > defaultStartPlayed.length;
+  const canReset = !isAtDealStart || constraintsModified;
+
+  const handleUndoMove = () => {
+    setPlayedCards((prev) => {
+      const startsWithDefault =
+        defaultStartPlayed.length > 0 &&
+        prev.length >= defaultStartPlayed.length &&
+        defaultStartPlayed.every((c, i) => prev[i] === c);
+      const minLen = startsWithDefault ? defaultStartPlayed.length : 0;
+      if (prev.length <= minLen) return prev;
+      if (!autoDefense) {
+        return prev.slice(0, -1);
+      }
+
+      let next = prev.slice(0, -1);
+      while (next.length > minLen) {
+        const sim = simulatePlay(
+          validation.north.cards,
+          validation.south.cards,
+          validation.oppCards,
+          trump,
+          lead,
+          next,
+        );
+        if (isDeclarerSide(sim.currentPlayer)) break;
+        next = next.slice(0, -1);
+      }
+      return next;
+    });
+  };
+
+  const handleResetPlay = () => {
+    if (activeShowcaseDeal) {
+      // Restore both the deal's initial playedCards AND original constraints/pins cleanly
+      handleLoadShowcaseDeal(activeShowcaseDeal);
+      return;
+    }
+    const activePreset = PRESET_DEALS.find((p) => p.id === selectedPresetId);
+    const defaultPlayed = activePreset?.request.playedCards ?? [];
+    setPlayedCards((prev) => {
+      if (
+        defaultPlayed.length > 0 &&
+        prev.length === defaultPlayed.length &&
+        prev.every((c, i) => c === defaultPlayed[i])
+      ) {
+        return [];
+      }
+      return [...defaultPlayed];
+    });
+    setConstraintsModified(false);
+  };
+
+  const openCustomDealModal = () => {
+    customSnapshotRef.current = {
+      selectedPresetId,
+      activeShowcaseDeal,
+      north,
+      south,
+      oppCards,
+      trump,
+      lead,
+      playedCards: [...playedCards],
+    };
+    setCustomDealOpen(true);
+  };
+
+  const cancelCustomDealModal = () => {
+    const snap = customSnapshotRef.current;
+    if (snap) {
+      setSelectedPresetId(snap.selectedPresetId);
+      setActiveShowcaseDeal(snap.activeShowcaseDeal);
+      setNorth(snap.north);
+      setSouth(snap.south);
+      setOppCards(snap.oppCards);
+      setTrump(snap.trump);
+      setLead(snap.lead);
+      setPlayedCards(snap.playedCards);
+      lastDispatchedKeyRef.current = null;
+    }
+    customSnapshotRef.current = null;
+    setCustomDealOpen(false);
+  };
+
+  const handleManualSolve = () => {
+    lastDispatchedKeyRef.current = currentRequestKey;
+    dispatchSolve(playedCards.length > 0 ? 'step' : 'solve', currentRequest, currentRequestKey);
+  };
+
+  const resultIsFresh = result !== null && resultKey === currentRequestKey;
+
+  const fallbackPlayState = useMemo(
+    () =>
+      simulatePlay(
+        validation.north.cards,
+        validation.south.cards,
+        validation.oppCards,
+        trump,
+        lead,
+        playedCards,
+      ),
+    [validation.north.cards, validation.south.cards, validation.oppCards, trump, lead, playedCards],
+  );
+
+  const freshResult = resultIsFresh ? result : null;
+
+  const cancelMaxProb = useCallback(() => {
+    if (maxProbWorkerRef.current) {
+      maxProbWorkerRef.current.terminate();
+      maxProbWorkerRef.current = null;
+    }
+    maxProbRequestIdRef.current += 1;
+    setIsSolvingMaxProb(false);
+  }, []);
+
+  const handleSolveMaxProb = useCallback(
+    (targetOverride?: number) => {
+      if (!validation.valid || allowedShapesCount === 0) return;
+      const tgt = Math.max(1, Math.min(validation.handSize, targetOverride ?? probTarget));
+      if (tgt !== probTarget) setProbTarget(tgt);
+      if (isSolvingMaxProb) cancelMaxProb();
+
+      const key = `${currentRequestKey}::T=${tgt}`;
+      const id = ++maxProbRequestIdRef.current;
+      pendingMaxProbKeyRef.current = key;
+      setIsSolvingMaxProb(true);
+      setMaxProbError(null);
+      setStreamingMoveProbs(null);
+      setStreamingMoveProbsKey(key);
+
+      if (!maxProbWorkerRef.current) {
+        const w = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+        w.onmessage = (event: MessageEvent<WorkerResponse>) => {
+          const msg = event.data;
+          if (msg.id !== maxProbRequestIdRef.current) return;
+          if (msg.type === 'maxProbProgress') {
+            setStreamingMoveProbs(msg.payload);
+            setStreamingMoveProbsKey(pendingMaxProbKeyRef.current);
+          } else if (msg.type === 'maxProbSnapshot') {
+            setMaxProbResult(msg.payload);
+            setMaxProbResultKey(pendingMaxProbKeyRef.current);
+            setStreamingMoveProbs(msg.payload.moveProbs ?? null);
+            setStreamingMoveProbsKey(pendingMaxProbKeyRef.current);
+            setMaxProbError(null);
+          } else if (msg.type === 'maxProbResult') {
+            setMaxProbResult(msg.payload);
+            setMaxProbResultKey(pendingMaxProbKeyRef.current);
+            setStreamingMoveProbs(null);
+            setMaxProbError(null);
+            setIsSolvingMaxProb(false);
+          } else if (msg.type === 'error') {
+            setMaxProbError(msg.error);
+            setIsSolvingMaxProb(false);
+          }
+        };
+        w.onerror = (err) => {
+          setMaxProbError(err.message || 'Max-Prob worker error.');
+          setIsSolvingMaxProb(false);
+        };
+        maxProbWorkerRef.current = w;
+      }
+
+      const payload: MaxProbRequest = {
+        ...currentRequest,
+        target: tgt,
+      };
+      const message: WorkerRequest = { type: 'maxProb', id, payload };
+      maxProbWorkerRef.current.postMessage(message);
+    },
+    [validation.valid, validation.handSize, allowedShapesCount, probTarget, isSolvingMaxProb, cancelMaxProb, currentRequest, currentRequestKey],
+  );
+
+  // Keep probTarget clamped to handSize and reset shape frequency weights when switching deals
+  useEffect(() => {
+    if (validation.valid && probTarget > validation.handSize) {
+      setProbTarget(validation.handSize);
+    }
+  }, [validation.valid, validation.handSize, probTarget]);
+
+  useEffect(() => {
+    setShapeWeights({});
+    setSuitSplitWeights({});
+  }, [activeDealIndex]);
+
+  const currentMaxProbKey = `${currentRequestKey}::T=${probTarget}`;
+  const maxProbIsFresh =
+    maxProbResult !== null && maxProbResultKey === currentMaxProbKey;
+
+  // Combine per-shape multipliers and per-suit-split multipliers
+  const combinedShapeWeights = useMemo<Record<string, number>>(() => {
+    const hasShapeW = Object.keys(shapeWeights).length > 0;
+    const hasSplitW = Object.keys(suitSplitWeights).length > 0;
+    if (!hasShapeW && !hasSplitW) return {};
+    const out: Record<string, number> = {};
+    for (const s of possibleShapes) {
+      let mult = shapeWeights[s.key] ?? 1;
+      for (let i = 0; i < 4; i++) {
+        const sw = suitSplitWeights[`${i}:${s.east[i]}`];
+        if (sw !== undefined) mult *= sw;
+      }
+      if (Math.abs(mult - 1) > 1e-6) {
+        out[s.key] = mult;
+      }
+    }
+    return out;
+  }, [possibleShapes, shapeWeights, suitSplitWeights]);
+
+  // Instant (<0.1ms) exact re-scoring & re-ranking of Best/Alt lines under user shape frequency weights
+  const effectiveMaxProbResult = useMemo<MaxProbResponse | null>(() => {
+    if (!maxProbResult) return null;
+    const weightKeys = Object.keys(combinedShapeWeights);
+    if (weightKeys.length === 0 || !maxProbResult.shapeTotals) {
+      return maxProbResult;
+    }
+    const totals = maxProbResult.shapeTotals;
+    let totalMass = 0;
+    for (const [k, n] of Object.entries(totals)) {
+      const mult = combinedShapeWeights[k] ?? 1;
+      if (mult > 0) totalMass += n * mult;
+    }
+    if (totalMass <= 0) return maxProbResult;
+
+    const rescoreLine = (ln: typeof maxProbResult.bestLine) => {
+      if (!ln.shapeWins) return ln;
+      let winMass = 0;
+      for (const [k, w] of Object.entries(ln.shapeWins)) {
+        const mult = combinedShapeWeights[k] ?? 1;
+        if (mult > 0) winMass += w * mult;
+      }
+      const probPct = Math.min(100, Math.round((winMass / totalMass) * 10000) / 100);
+      return { ...ln, probPct };
+    };
+
+    const allLines = [
+      rescoreLine(maxProbResult.bestLine),
+      ...maxProbResult.altLines.map(rescoreLine),
+    ].sort((a, b) => b.probPct - a.probPct);
+
+    const bestLine = allLines[0];
+    const altLines = allLines.slice(1);
+    const moveProbs: Record<string, number> = {};
+    for (const ln of allLines) {
+      if (ln.firstMove) {
+        moveProbs[ln.firstMove] = Math.max(moveProbs[ln.firstMove] ?? 0, ln.probPct);
+      }
+    }
+    return {
+      ...maxProbResult,
+      bestProbPct: bestLine.probPct,
+      bestMove: bestLine.firstMove,
+      bestLine,
+      altLines,
+      moveProbs,
+    };
+  }, [maxProbResult, combinedShapeWeights]);
+  const freshStreamingMoveProbs =
+    streamingMoveProbs !== null && streamingMoveProbsKey === currentMaxProbKey
+      ? streamingMoveProbs
+      : null;
+
+  // Compute end-of-replay state so both solvers run for the decision point during animation
+  const endPlayState = useMemo(
+    () =>
+      replayTargetCards
+        ? simulatePlay(
+            validation.north.cards,
+            validation.south.cards,
+            validation.oppCards,
+            trump,
+            lead,
+            replayTargetCards,
+          )
+        : fallbackPlayState,
+    [
+      replayTargetCards,
+      validation.north.cards,
+      validation.south.cards,
+      validation.oppCards,
+      trump,
+      lead,
+      fallbackPlayState,
+    ],
+  );
+  const maxProbActivePlayer: PlayerName =
+    freshResult?.currentPlayer ?? endPlayState.currentPlayer;
+
+  // Auto-run safest-line % solver in the background for the decision point (even during intro replay!)
+  useEffect(() => {
+    if (
+      !validation.valid ||
+      allowedShapesCount === 0 ||
+      endPlayState.isComplete ||
+      !isDeclarerSide(maxProbActivePlayer)
+    ) {
+      cancelMaxProb();
+      return;
+    }
+    if (maxProbIsFresh) return;
+    const timer = window.setTimeout(() => {
+      handleSolveMaxProb(probTarget);
+    }, 80);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    currentMaxProbKey,
+    validation.valid,
+    allowedShapesCount,
+    endPlayState.isComplete,
+    maxProbActivePlayer,
+    maxProbIsFresh,
+  ]);
+
+  const handleSkipReplay = useCallback(() => {
+    if (!replayTargetCards) return;
+    setReplayPausedAtTrickEnd(false);
+    setPlayedCards([...replayTargetCards]);
+    setReplayTargetCards(null);
+  }, [replayTargetCards]);
+
+  const handleAdvanceReplay = useCallback(() => {
+    if (!replayTargetCards || !replayPausedAtTrickEnd) return;
+    setReplayPausedAtTrickEnd(false);
+    const nextLen = Math.min(replayTargetCards.length, playedCards.length + 1);
+    setPlayedCards(replayTargetCards.slice(0, nextLen));
+  }, [replayTargetCards, replayPausedAtTrickEnd, playedCards.length]);
+
+  const handlePrevTrickReplay = useCallback(() => {
+    if (replayTargetCards) {
+      // Step back to the end of the previous completed 4-card trick
+      const completed = Math.floor(playedCards.length / 4);
+      const isMidTrick = playedCards.length % 4 !== 0;
+      const targetTricks = isMidTrick ? completed : Math.max(0, completed - 1);
+      const prevLen = targetTricks * 4;
+      setPlayedCards(replayTargetCards.slice(0, prevLen));
+      setReplayPausedAtTrickEnd(prevLen > 0);
+      return;
+    }
+    // Also allow stepping back one trick from the decision point of a mid-hand showcase deal
+    const intro = activeShowcaseDeal?.playedCards;
+    if (intro && intro.length >= 4 && playedCards.length === intro.length) {
+      const prevLen = Math.max(0, Math.floor((intro.length - 1) / 4) * 4);
+      setReplayTargetCards([...intro]);
+      setPlayedCards(intro.slice(0, prevLen));
+      setReplayPausedAtTrickEnd(prevLen > 0);
+    }
+  }, [replayTargetCards, playedCards.length, activeShowcaseDeal]);
+
+  // Allow Space / Enter / ArrowRight to advance paused trick replay, ArrowLeft to go back a trick, Escape to skip
+  useEffect(() => {
+    if (!isReplayingIntro || !replayPausedAtTrickEnd) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === ' ' || e.key === 'Enter' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleAdvanceReplay();
+      } else if (e.key === 'ArrowLeft' || e.key === 'Backspace') {
+        e.preventDefault();
+        handlePrevTrickReplay();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        handleSkipReplay();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isReplayingIntro, replayPausedAtTrickEnd, handleAdvanceReplay, handlePrevTrickReplay, handleSkipReplay]);
+
+  // Close open modals/drawers on Escape
+  useEffect(() => {
+    if (!customDealOpen && !dealPickerOpen && !aiSettingsOpen) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (aiSettingsOpen) setAiSettingsOpen(false);
+      else if (customDealOpen) cancelCustomDealModal();
+      else if (dealPickerOpen) setDealPickerOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [customDealOpen, dealPickerOpen, aiSettingsOpen]);
+
+  const handleReplayIntro = useCallback(() => {
+    const intro = activeShowcaseDeal?.playedCards;
+    if (!intro || intro.length === 0) return;
+    if (isSolving) cancelSolve();
+    cancelMaxProb();
+    setReplayPausedAtTrickEnd(false);
+    setPlayedCards([]);
+    setReplayTargetCards([...intro]);
+  }, [activeShowcaseDeal, isSolving, cancelSolve, cancelMaxProb]);
+
+  return (
+    <div className="app-shell">
+      {/* Desktop Header (hidden on mobile Play tab for maximum felt space) */}
+      <header className="app-header">
+        <div className="brand">
+          <div className="brand-icon" aria-hidden="true">
+            ♠
+          </div>
+          <div>
+            <h1 className="brand-title">
+              Sure Tricks
+              <span className="brand-badge">
+                {isNativeRustAvailable() ? 'Native ARM64' : 'Single-Dummy WASM'}
+              </span>
+            </h1>
+            <p className="brand-subtitle">
+              Exact minimax guarantee analyzer over all valid East–West distributions
+            </p>
+          </div>
+        </div>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setAiSettingsOpen(true)}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+            title="Configure Bring-Your-Own-AI (Gemini, OpenAI, Claude, or local Ollama)"
+          >
+            <Sparkles size={15} />
+            <span>
+              {isAiConfigured(aiConfig)
+                ? `AI · ${AI_PROVIDER_PRESETS[aiConfig.provider].shortLabel}`
+                : 'AI Settings'}
+            </span>
+            {isAiConfigured(aiConfig) && <span className="tweak-active-dot" aria-hidden="true" />}
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setScanOpen(true)}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+          >
+            <Camera size={16} />
+            <span>Scan Deal</span>
+          </button>
+        </div>
+      </header>
+
+      <main className={`workspace-grid tab-${activeTab}`}>
+        {/* Primary Column: Interactive Bridge Playing Table */}
+        <div className="play-column">
+          <PlayExplorer
+            selectedPresetId={selectedPresetId}
+            onSelectPreset={handleSelectPreset}
+            validation={validation}
+            trump={trump}
+            lead={lead}
+            pins={pins}
+            eastSuitMin={eastSuitMin}
+            eastSuitMax={eastSuitMax}
+            eastHcpMin={eastHcpMin}
+            eastHcpMax={eastHcpMax}
+            playedCards={playedCards}
+            isSolving={isSolving}
+            progress={progress}
+            result={result}
+            resultIsFresh={resultIsFresh}
+            error={error}
+            onSolve={handleManualSolve}
+            onCancel={cancelSolve}
+            onPlayCard={handlePlayCard}
+            onPlayBest={handlePlayBest}
+            onUndoMove={handleUndoMove}
+            onResetPlay={handleResetPlay}
+            canUndo={canUndo}
+            canReset={canReset}
+            constraintsModified={constraintsModified}
+            autoDefense={autoDefense}
+            onToggleAutoDefense={() => setAutoDefense((v) => !v)}
+            onOpenConstraints={() => setActiveTab('constraints')}
+            onCyclePin={handleCyclePin}
+            possibleShapes={possibleShapes}
+            suitSplitWeights={suitSplitWeights}
+            onCycleSuitSplitWeight={handleCycleSuitSplitWeight}
+            onResetWeights={handleResetShapeWeights}
+            hasCustomWeights={Object.keys(combinedShapeWeights).length > 0}
+            probTarget={probTarget}
+            onChangeProbTarget={(t) => {
+              const clamped = Math.max(1, Math.min(Math.max(1, validation.handSize), t));
+              setProbTarget(clamped);
+            }}
+            isSolvingMaxProb={isSolvingMaxProb}
+            maxProbResult={effectiveMaxProbResult}
+            maxProbIsFresh={maxProbIsFresh}
+            streamingMoveProbs={freshStreamingMoveProbs}
+            maxProbError={maxProbError}
+            onSolveMaxProb={handleSolveMaxProb}
+            onCancelMaxProb={cancelMaxProb}
+            activeDeal={activeShowcaseDeal}
+            activeDealIndex={activeDealIndex}
+            totalDeals={SHOWCASE_DEALS.length}
+            onPrevDeal={handlePrevDeal}
+            onNextDeal={handleNextDeal}
+            onOpenDealPicker={() => setDealPickerOpen(true)}
+            onOpenCustomDeal={openCustomDealModal}
+            isReplayingIntro={isReplayingIntro}
+            replayPausedAtTrickEnd={replayPausedAtTrickEnd}
+            replayTotalCards={replayTargetCards?.length ?? 0}
+            onAdvanceReplay={handleAdvanceReplay}
+            onPrevTrickReplay={handlePrevTrickReplay}
+            onSkipReplay={handleSkipReplay}
+            onReplayIntro={
+              activeShowcaseDeal?.playedCards && activeShowcaseDeal.playedCards.length > 0
+                ? handleReplayIntro
+                : undefined
+            }
+            aiConfig={aiConfig}
+            onOpenAiSettings={() => setAiSettingsOpen(true)}
+          />
+        </div>
+
+        {/* Secondary Column (Constraints Panel on Desktop / Mobile Constraints Tab) */}
+        <div className="sidebar-column">
+          <div className="sidebar-constraints-wrap">
+            <ConstraintsPanel
+              validation={validation}
+              trump={trump}
+              pins={pins}
+              onCyclePin={handleCyclePin}
+              onClearPins={handleClearPins}
+              eastSuitMin={eastSuitMin}
+              eastSuitMax={eastSuitMax}
+              onChangeEastSuitMin={handleChangeEastSuitMin}
+              onChangeEastSuitMax={handleChangeEastSuitMax}
+              onApplyShapePreset={handleApplyShapePreset}
+              possibleShapes={possibleShapes}
+              excludedShapes={excludedShapes}
+              shapeWeights={shapeWeights}
+              onToggleShape={handleToggleShape}
+              onSetShapeWeight={handleSetShapeWeight}
+              onResetShapeWeights={handleResetShapeWeights}
+              onIncludeAllShapes={handleIncludeAllShapes}
+              onExcludeAllShapes={handleExcludeAllShapes}
+              eastHcpMin={eastHcpMin}
+              eastHcpMax={eastHcpMax}
+              onChangeEastHcpMin={(v) => {
+                setEastHcpMin(v);
+                if (v > eastHcpMax) setEastHcpMax(v);
+                invalidateAnalysis();
+              }}
+              onChangeEastHcpMax={(v) => {
+                setEastHcpMax(v);
+                if (v < eastHcpMin) setEastHcpMin(v);
+                invalidateAnalysis();
+              }}
+            />
+          </div>
+        </div>
+      </main>
+
+      {/* Mobile Bottom Navigation Bar (< 900px) */}
+      <nav className="mobile-bottom-nav" aria-label="Main navigation">
+        <button
+          type="button"
+          className="mobile-nav-btn"
+          onClick={() => setDealPickerOpen(true)}
+        >
+          <BookOpen size={18} />
+          <span>Deals</span>
+        </button>
+
+        <button
+          type="button"
+          className={`mobile-nav-btn ${activeTab === 'play' ? 'active' : ''}`}
+          onClick={() => {
+            setActiveTab('play');
+            window.scrollTo(0, 0);
+          }}
+        >
+          <Play size={18} />
+          <span>Play</span>
+        </button>
+
+        <button
+          type="button"
+          className="mobile-nav-btn"
+          onClick={() => setScanOpen(true)}
+        >
+          <Camera size={18} />
+          <span>Scan</span>
+        </button>
+
+        <button
+          type="button"
+          className="mobile-nav-btn"
+          onClick={openCustomDealModal}
+        >
+          <Layers size={18} />
+          <span>Custom</span>
+        </button>
+
+        <button
+          type="button"
+          className={`mobile-nav-btn ${activeTab === 'constraints' ? 'active' : ''}`}
+          onClick={() => {
+            setActiveTab('constraints');
+            window.scrollTo(0, 0);
+          }}
+        >
+          <SlidersHorizontal size={18} />
+          <span>Constraints</span>
+          {validation.valid && (
+            <span className="mobile-nav-badge">{allowedShapesCount}</span>
+          )}
+        </button>
+      </nav>
+
+      <DealPickerDrawer
+        isOpen={dealPickerOpen}
+        activeDealId={activeShowcaseDeal?.id ?? null}
+        onSelectDeal={handleLoadShowcaseDeal}
+        onClose={() => setDealPickerOpen(false)}
+      />
+
+      {customDealOpen && (
+        <div
+          className="dp-backdrop"
+          onClick={cancelCustomDealModal}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Load Custom Deal"
+        >
+          <div className="dp-drawer" onClick={(e) => e.stopPropagation()}>
+            <div className="dp-header">
+              <div className="dp-title">
+                <Layers size={17} />
+                <h3>Load Custom Deal</h3>
+              </div>
+              <button
+                type="button"
+                className="dp-close-btn"
+                onClick={cancelCustomDealModal}
+                aria-label="Cancel and close"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div style={{ overflowY: 'auto', flex: 1 }}>
+              <DealEditor
+                selectedPresetId={selectedPresetId}
+                onSelectPreset={(id) => {
+                  handleSelectPreset(id);
+                  setActiveShowcaseDeal(null);
+                  setConstraintsModified(false);
+                  customSnapshotRef.current = null;
+                  setCustomDealOpen(false);
+                }}
+                north={north}
+                south={south}
+                oppCards={oppCards}
+                trump={trump}
+                lead={lead}
+                onChangeNorth={handleDealFieldChange(setNorth)}
+                onChangeSouth={handleDealFieldChange(setSouth)}
+                onChangeOppCards={handleDealFieldChange(setOppCards)}
+                onChangeTrump={(t) => {
+                  setTrump(t);
+                  setSelectedPresetId('custom');
+                  setActiveShowcaseDeal(null);
+                  invalidateAnalysis(true);
+                }}
+                onChangeLead={(l) => {
+                  setLead(l);
+                  setSelectedPresetId('custom');
+                  setActiveShowcaseDeal(null);
+                  invalidateAnalysis(true);
+                }}
+                validation={validation}
+              />
+            </div>
+            <div className="dp-footer-actions">
+              <button type="button" className="btn" onClick={cancelCustomDealModal}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!validation.valid}
+                onClick={() => {
+                  if (!validation.valid) return;
+                  customSnapshotRef.current = null;
+                  setCustomDealOpen(false);
+                }}
+              >
+                Apply Deal
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ScanDealModal
+        isOpen={scanOpen}
+        initialImage={sharedImage}
+        onClose={() => {
+          setScanOpen(false);
+          setSharedImage(null);
+        }}
+        onApplyDeal={handleApplyScannedDeal}
+      />
+
+      <AiSettingsModal
+        isOpen={aiSettingsOpen}
+        config={aiConfig}
+        onSave={setAiConfig}
+        onClose={() => setAiSettingsOpen(false)}
+      />
+    </div>
+  );
+};
+
+export default App;

@@ -1,0 +1,8 @@
+[workspace]
+members = ["crates/engine", "crates/wasm", "crates/mobile-ffi"]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

@@ -1,0 +1,15 @@
+{
+  "name": "sure-tricks-wasm",
+  "type": "module",
+  "version": "0.1.0",
+  "files": [
+    "sure_tricks_wasm_bg.wasm",
+    "sure_tricks_wasm.js",
+    "sure_tricks_wasm.d.ts"
+  ],
+  "main": "sure_tricks_wasm.js",
+  "types": "sure_tricks_wasm.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}
