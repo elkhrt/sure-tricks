@@ -1,5 +1,7 @@
 /// <reference lib="webworker" />
 
+import wasmUrl from '../pkg/sure_tricks_wasm_bg.wasm?url';
+import * as wasmBindings from '../pkg/sure_tricks_wasm.js';
 import type {
   MaxProbRequest,
   MaxProbResponse,
@@ -26,10 +28,9 @@ let wasmModulePromise: Promise<WasmModule> | null = null;
 async function loadWasm(): Promise<WasmModule> {
   if (!wasmModulePromise) {
     wasmModulePromise = (async () => {
-      const moduleUrl = new URL('../pkg/sure_tricks_wasm.js', import.meta.url).href;
-      const mod = (await import(/* @vite-ignore */ moduleUrl)) as WasmModule;
+      const mod = wasmBindings as unknown as WasmModule;
       if (typeof mod.default === 'function') {
-        await mod.default();
+        await mod.default({ module_or_path: wasmUrl });
       }
       return mod;
     })().catch((err) => {
