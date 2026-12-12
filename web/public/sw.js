@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'sure-tricks-shell-v4';
+const SHELL_CACHE = 'sure-tricks-shell-v5';
 const SHARED_CACHE = 'sure-tricks-shared';
 const SHARED_IMAGE_KEY = '/shared-image';
 

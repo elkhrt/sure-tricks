@@ -809,30 +809,31 @@ select {
   font-size: 20px;
 }
 
-/* Interactive Card States */
+/* Interactive Card States (no vertical jump when playable/turn toggles) */
 .pcard-playable {
   cursor: pointer;
-  transform: translateY(-7px);
   box-shadow:
-    0 8px 18px rgba(0, 0, 0, 0.45),
-    0 0 0 1.5px rgba(255, 255, 255, 0.7);
+    0 5px 14px rgba(0, 0, 0, 0.42),
+    0 0 0 1.5px rgba(255, 255, 255, 0.68);
 }
 
 .pcard-playable.pcard-optimal {
   box-shadow:
-    0 8px 20px rgba(16, 185, 129, 0.36),
+    0 6px 16px rgba(16, 185, 129, 0.34),
     0 0 0 1.5px rgba(52, 211, 153, 0.92);
 }
 
-.pcard-playable:hover:not(:disabled) {
-  transform: translateY(-13px);
-  box-shadow:
-    0 12px 24px rgba(0, 0, 0, 0.5),
-    0 0 0 2px rgba(52, 211, 153, 0.95);
+@media (hover: hover) {
+  .pcard-playable:hover:not(:disabled) {
+    transform: translateY(-6px);
+    box-shadow:
+      0 10px 20px rgba(0, 0, 0, 0.48),
+      0 0 0 2px rgba(52, 211, 153, 0.95);
+  }
 }
 
 .pcard-playable:active:not(:disabled) {
-  transform: translateY(-4px) scale(0.97);
+  transform: scale(0.97);
 }
 
 .pcard-illegal {
@@ -4327,4 +4328,76 @@ select {
   gap: 5px;
   color: #fca5a5;
   border-color: rgba(248, 113, 113, 0.3);
+}
+
+/* Stable single-line felt prompt + calm mobile declutter */
+.felt-prompt-row {
+  height: 28px;
+  min-height: 28px;
+  flex-wrap: nowrap !important;
+  overflow: hidden;
+}
+
+.felt-prompt-row .status-pill {
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.uv-story-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  text-align: left;
+}
+
+.uv-story-toggle:hover {
+  color: var(--text-primary);
+}
+
+.uv-story-source {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+@media (max-width: 899px) {
+  /* Hide top attribution bar (available inside "At the table") and redundant trick strip on phones */
+  .uv-attr,
+  .play-log-strip,
+  .mp-result-top .mp-leads {
+    display: none !important;
+  }
+
+  /* Compact, calm phone spacing */
+  .uv-deal-bar {
+    padding: 6px 8px;
+  }
+
+  .mp-unified-card {
+    padding: 8px 10px;
+    gap: 8px;
+  }
+
+  .mp-line-card {
+    padding: 7px 9px;
+  }
+
+  .uv-story-box {
+    padding: 7px 10px;
+  }
 }

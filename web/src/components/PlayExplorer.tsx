@@ -193,7 +193,6 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
   isSolvingMaxProb = false,
   maxProbResult = null,
   maxProbIsFresh = false,
-  streamingMoveProbs = null,
   maxProbError = null,
   onSolveMaxProb,
   onCancelMaxProb,
@@ -215,6 +214,9 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
   onOpenAiSettings,
 }) => {
   const [showAuction, setShowAuction] = useState(false);
+  const [showStory, setShowStory] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth >= 900,
+  );
   const [hoveredLineCard, setHoveredLineCard] = useState<string | null>(null);
   const [showRawClauses, setShowRawClauses] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
@@ -446,11 +448,6 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
         const altCode = alt.leads[0] ? prettyLeadToCode(alt.leads[0]) : null;
         registerLineBadge(altCode, alt.probPct, i + 1);
       });
-    } else if (streamingMoveProbs) {
-      Object.entries(streamingMoveProbs)
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 3)
-        .forEach(([code, pct], idx) => registerLineBadge(code, pct, idx));
     }
 
     if (cards.length === 0) {
@@ -1030,20 +1027,12 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
             {renderTrickSlot('S', 'slot-s')}
           </div>
 
-          {/* Concise Status Row: Last-Trick Result (if any) + Single Turn Prompt */}
+          {/* Fixed-height single-line status row (never wraps or shifts South's hand) */}
           <div className="felt-prompt-row">
-            {showingLastTrick && lastCompletedTrick && (
-              <span
-                className={`last-trick-pill ${isDeclarerSide(lastCompletedTrick.winner) ? 'ns-win' : 'ew-win'}`}
-              >
-                Trick {lastCompletedTrick.index} · Won by {lastCompletedTrick.winner}
-              </span>
-            )}
-
             {isReplayingIntro && replayPausedAtTrickEnd ? (
               <span className="status-pill declarer">
                 <span className="turn-pulse-dot" />
-                Click / Space for Trick {Math.floor(playedCards.length / 4) + 1} →
+                Tap / Space for Trick {Math.floor(playedCards.length / 4) + 1} →
               </span>
             ) : playState.isComplete ? (
               <span className="status-pill complete">
@@ -1057,7 +1046,9 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                 ) : (
                   <span className="turn-pulse-dot" />
                 )}
-                {turnPromptText}
+                {showingLastTrick && lastCompletedTrick
+                  ? `T${lastCompletedTrick.index} ${lastCompletedTrick.winner} · ${turnPromptText}`
+                  : turnPromptText}
               </span>
             )}
           </div>
@@ -1503,38 +1494,40 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
             </div>
           )}
 
+          {/* Collapsible At-the-Table Story (collapsed by default on mobile for a calm screen) */}
           {activeDeal?.tableStory && (
             <div className="uv-story-box">
-              <span className="uv-story-label">At the table</span>
-              <p className="uv-story-text">{activeDeal.tableStory}</p>
-            </div>
-          )}
-
-          {/* Optional Bring-Your-Own-AI Bridge Coach */}
-          {((maxProbResult && maxProbIsFresh) || (activeDeal && atDealStart)) && (
-            <div className="mp-ai-bar">
               <button
                 type="button"
-                className="mp-ai-trigger"
-                disabled={aiLoading}
-                onClick={handleRunAiExplain}
+                className="uv-story-toggle"
+                onClick={() => setShowStory((v) => !v)}
+                aria-expanded={showStory}
               >
-                <Sparkles size={12} />
-                <span>
-                  {aiLoading
-                    ? `Asking ${aiProviderLabel}…`
-                    : aiConfigured
-                      ? `AI Explain (${aiProviderLabel})`
-                      : 'AI Explain'}
-                </span>
+                <span className="uv-story-label">At the table</span>
+                {showStory ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
               </button>
-              <button
-                type="button"
-                className="mp-ai-key-link"
-                onClick={onOpenAiSettings}
-              >
-                {aiConfigured ? 'AI Settings' : 'Bring your own key'}
-              </button>
+              {showStory && (
+                <>
+                  <p className="uv-story-text">{activeDeal.tableStory}</p>
+                  {activeDeal.attribution && (
+                    <div className="uv-story-source">
+                      <span>
+                        {activeDeal.attribution.author} · {activeDeal.attribution.source}
+                      </span>
+                      {activeDeal.attribution.url && (
+                        <a
+                          href={activeDeal.attribution.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="uv-attr-link"
+                        >
+                          Source ↗
+                        </a>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           )}
 
@@ -1587,6 +1580,32 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
               >
                 <RotateCcw size={12} />
                 <span>Reset 1×</span>
+              </button>
+            )}
+            {((maxProbResult && maxProbIsFresh) || (activeDeal && atDealStart)) && (
+              <button
+                type="button"
+                className="quiet-tool-btn"
+                disabled={aiLoading}
+                onClick={handleRunAiExplain}
+                title={
+                  aiConfigured
+                    ? `Explain this position with ${aiProviderLabel}`
+                    : 'Configure Bring-Your-Own-AI key'
+                }
+              >
+                <Sparkles size={12} />
+                <span>{aiLoading ? `Asking ${aiProviderLabel}…` : 'AI Explain'}</span>
+              </button>
+            )}
+            {aiConfigured && (
+              <button
+                type="button"
+                className="quiet-tool-btn"
+                onClick={onOpenAiSettings}
+                title="AI provider & key settings"
+              >
+                <span>AI Key</span>
               </button>
             )}
           </div>
