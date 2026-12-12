@@ -425,7 +425,10 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
       if (!lineBadgeMap[canon]) lineBadgeMap[canon] = [];
       lineBadgeMap[canon].push({ pct, colorIdx });
     };
-    if (maxProbResult && maxProbIsFresh) {
+    const showLiveMaxProb =
+      Boolean(maxProbResult && maxProbIsFresh) &&
+      !(activeDeal && atDealStart && probTarget === activeDeal.target && maxProbResult?.isRefining);
+    if (showLiveMaxProb && maxProbResult) {
       const bestCode =
         maxProbResult.bestLine.firstMove ||
         (maxProbResult.bestLine.leads[0] ? prettyLeadToCode(maxProbResult.bestLine.leads[0]) : null);
@@ -1209,7 +1212,9 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
           {maxProbError && <div className="mp-err">{maxProbError}</div>}
 
           {/* Show Live WASM Max-Prob Result (kept visible dimmed while re-solving to avoid layout jumps) OR Pre-Solved Deal Lines */}
-          {maxProbResult && (maxProbIsFresh || (isSolvingMaxProb && !atDealStart)) ? (
+          {maxProbResult &&
+          (maxProbIsFresh || (isSolvingMaxProb && !atDealStart)) &&
+          !(activeDeal && atDealStart && probTarget === activeDeal.target && maxProbResult.isRefining) ? (
             <div className={`mp-result-body ${!maxProbIsFresh ? 'is-stale' : ''}`}>
               <div className="mp-result-top">
                 <span className="mp-sd-badge">

@@ -14667,13 +14667,9 @@ where
             extra_uncovered_layouts: last_extra_uncovered,
             failure_captures: Vec::new(),
             best_combination: best_combination.clone(),
-            // Hold back unseeded Round-1 alts on >=9-card hands until Round 2 seeds them against
-            // Best's failure leaves, preventing truncated Round-1 alts (e.g. D7 15.5%) from flashing.
-            alt_combinations: if r_idx == 0 && cards_left >= 9 {
-                Vec::new()
-            } else {
-                alt_combinations
-            },
+            // Hold back tentative alt_combinations on intermediate refining snapshots so
+            // transient alts (e.g. D7 before a deeper round dominates it) never flash and vanish.
+            alt_combinations: Vec::new(),
         };
         on_snapshot(&snapshot, true, next_label);
     }
