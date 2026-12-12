@@ -1,5 +1,20 @@
 export type AiProvider = 'gemini' | 'openai' | 'anthropic' | 'custom';
 
+/**
+ * Optional built-in Cloudflare Worker proxy URL (set via VITE_AI_PROXY_URL at build time).
+ * When configured, AI Explain and Scan Deal work out of the box with zero user API key,
+ * while users can still override with their own key in AI Settings.
+ */
+export const BUILTIN_AI_PROXY_URL = (
+  (import.meta.env?.VITE_AI_PROXY_URL as string | undefined) || ''
+)
+  .trim()
+  .replace(/\/+$/, '');
+
+export function hasBuiltinAiProxy(): boolean {
+  return Boolean(BUILTIN_AI_PROXY_URL);
+}
+
 export interface AiConfig {
   provider: AiProvider;
   apiKey: string;
@@ -146,9 +161,18 @@ export function clearAiKey(): AiConfig {
 
 export function isAiConfigured(config: AiConfig): boolean {
   if (config.provider === 'custom') {
-    return Boolean(config.baseUrl?.trim() && config.model.trim());
+    if (config.baseUrl?.trim() && config.model.trim()) return true;
+  } else if (config.apiKey.trim()) {
+    return true;
   }
-  return Boolean(config.apiKey.trim());
+  return hasBuiltinAiProxy();
+}
+
+export function isUsingBuiltinProxy(config: AiConfig): boolean {
+  if (config.provider === 'custom') {
+    return !(config.baseUrl?.trim() && config.model.trim()) && hasBuiltinAiProxy();
+  }
+  return !config.apiKey.trim() && hasBuiltinAiProxy();
 }
 
 export interface LiveExplainInput {
@@ -344,6 +368,22 @@ async function callAnthropic(prompt: string, config: AiConfig): Promise<string> 
   return raw;
 }
 
+async function callBuiltinProxy(prompt: string): Promise<string> {
+  const res = await fetch(`${BUILTIN_AI_PROXY_URL}/explain`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Built-in AI error (${res.status}): ${errText.slice(0, 140)}`);
+  }
+  const data = await res.json();
+  const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!raw) throw new Error('Empty response from built-in AI.');
+  return raw;
+}
+
 export async function explainPositionWithAi(
   input: LiveExplainInput,
   config: AiConfig,
@@ -351,13 +391,16 @@ export async function explainPositionWithAi(
   if (!isAiConfigured(config)) {
     throw new Error('Configure an AI provider in AI Settings first.');
   }
-  const cacheKey = buildCacheKey(input, config);
+  const useProxy = isUsingBuiltinProxy(config);
+  const cacheKey = buildCacheKey(input, useProxy ? { ...config, provider: 'gemini', model: 'builtin-proxy' } : config);
   const cached = explanationCache.get(cacheKey);
   if (cached) return cached;
 
   const prompt = buildExplainPrompt(input);
   let rawText: string;
-  if (config.provider === 'gemini') {
+  if (useProxy) {
+    rawText = await callBuiltinProxy(prompt);
+  } else if (config.provider === 'gemini') {
     rawText = await callGemini(prompt, config);
   } else if (config.provider === 'openai') {
     rawText = await callOpenAiCompatible(prompt, config, 'https://api.openai.com/v1', 'OpenAI');

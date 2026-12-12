@@ -113,11 +113,19 @@ export const GEMINI_MODEL_OPTIONS = [
   { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
 ] as const;
 
+const BUILTIN_SCAN_PROXY_URL = (
+  (import.meta.env?.VITE_AI_PROXY_URL as string | undefined) || ''
+)
+  .trim()
+  .replace(/\/+$/, '');
+
 export function loadVisionSettings(): VisionSettings {
   try {
     const apiKey = localStorage.getItem(STORAGE_KEY_API) ?? '';
     const model = localStorage.getItem(STORAGE_KEY_MODEL) || DEFAULT_GEMINI_MODEL;
-    const proxyUrl = localStorage.getItem(STORAGE_KEY_PROXY) ?? '';
+    const proxyUrl =
+      localStorage.getItem(STORAGE_KEY_PROXY) ||
+      (BUILTIN_SCAN_PROXY_URL ? `${BUILTIN_SCAN_PROXY_URL}/scan` : '');
     return {
       apiKey,
       model,
@@ -127,6 +135,7 @@ export function loadVisionSettings(): VisionSettings {
     return {
       apiKey: '',
       model: DEFAULT_GEMINI_MODEL,
+      proxyUrl: BUILTIN_SCAN_PROXY_URL ? `${BUILTIN_SCAN_PROXY_URL}/scan` : undefined,
     };
   }
 }
