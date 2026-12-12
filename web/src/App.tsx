@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Camera, Layers, Play, SlidersHorizontal, Sparkles, X } from 'lucide-react';
+import { BookOpen, Camera, Download, Layers, Play, Share, SlidersHorizontal, Sparkles, X } from 'lucide-react';
 import { enumerateAllowedEastShapes, isDeclarerSide, simulatePlay, SUITS, validateDeal } from './bridge';
 import { AiSettingsModal } from './components/AiSettingsModal';
 import { ConstraintsPanel } from './components/ConstraintsPanel';
@@ -15,7 +15,14 @@ import {
 } from './llmNarrator';
 import { isNativeRustAvailable, solveWithNativeRust } from './nativeBridge';
 import { PRESET_DEALS } from './presets';
-import { consumeSharedImage } from './pwa';
+import {
+  consumeSharedImage,
+  dismissInstallBanner,
+  isInstallBannerDismissed,
+  isIosSafari,
+  isStandaloneMode,
+  type BeforeInstallPromptEvent,
+} from './pwa';
 import type { ScannedDeal } from './vision';
 import type {
   MaxProbRequest,
@@ -80,6 +87,42 @@ export const App: React.FC = () => {
   const [sharedImage, setSharedImage] = useState<Blob | null>(null);
   const [aiConfig, setAiConfig] = useState<AiConfig>(() => loadAiConfig());
   const [aiSettingsOpen, setAiSettingsOpen] = useState<boolean>(false);
+  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [installDismissed, setInstallDismissed] = useState<boolean>(() => isInstallBannerDismissed());
+  const [isInstalled, setIsInstalled] = useState<boolean>(() => isStandaloneMode());
+  const showIosInstallHint = !isInstalled && !installDismissed && !deferredInstallPrompt && isIosSafari();
+
+  useEffect(() => {
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setDeferredInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    const onAppInstalled = () => {
+      setDeferredInstallPrompt(null);
+      setIsInstalled(true);
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onAppInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onAppInstalled);
+    };
+  }, []);
+
+  const handleInstallClick = async () => {
+    if (!deferredInstallPrompt) return;
+    await deferredInstallPrompt.prompt();
+    const choice = await deferredInstallPrompt.userChoice;
+    if (choice.outcome === 'accepted') {
+      setIsInstalled(true);
+    }
+    setDeferredInstallPrompt(null);
+  };
+
+  const handleDismissInstall = () => {
+    dismissInstallBanner();
+    setInstallDismissed(true);
+  };
 
   const [probTarget, setProbTarget] = useState<number>(6);
   const [isSolvingMaxProb, setIsSolvingMaxProb] = useState<boolean>(false);
@@ -1195,6 +1238,18 @@ export const App: React.FC = () => {
           </div>
         </div>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          {deferredInstallPrompt && !isInstalled && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void handleInstallClick()}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+              title="Install Sure Tricks as a standalone app"
+            >
+              <Download size={15} />
+              <span>Install App</span>
+            </button>
+          )}
           <button
             type="button"
             className="btn"
@@ -1221,6 +1276,42 @@ export const App: React.FC = () => {
           </button>
         </div>
       </header>
+
+      {/* Slim Dismissible Install Banner (Android/Chrome native 1-tap or iOS Safari Share tip) */}
+      {!isInstalled && !installDismissed && (deferredInstallPrompt || showIosInstallHint) && (
+        <div className="pwa-install-banner" role="region" aria-label="Install app">
+          <div className="pwa-install-text">
+            {deferredInstallPrompt ? (
+              <span>Install Sure Tricks for full-screen offline play</span>
+            ) : (
+              <span>
+                Install full-screen: tap <Share size={12} style={{ verticalAlign: '-2px' }} />{' '}
+                <strong>Share</strong> → <strong>Add to Home Screen</strong>
+              </span>
+            )}
+          </div>
+          <div className="pwa-install-actions">
+            {deferredInstallPrompt && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => void handleInstallClick()}
+              >
+                <Download size={13} />
+                <span>Install</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="pwa-install-close"
+              onClick={handleDismissInstall}
+              aria-label="Dismiss install banner"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
 
       <main className={`workspace-grid tab-${activeTab}`}>
         {/* Primary Column: Interactive Bridge Playing Table */}

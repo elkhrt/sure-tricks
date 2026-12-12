@@ -4487,3 +4487,51 @@ select {
     padding: 4px 0 10px;
   }
 }
+
+/* Slim Dismissible PWA Install Banner */
+.pwa-install-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  background: rgba(16, 185, 129, 0.12);
+  border-bottom: 1px solid rgba(52, 211, 153, 0.28);
+  font-size: 0.78rem;
+  color: #d1fae5;
+}
+
+.pwa-install-text {
+  line-height: 1.35;
+}
+
+.pwa-install-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pwa-install-close {
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #a7f3d0;
+  cursor: pointer;
+}
+
+.pwa-install-close:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+@media (min-width: 900px) {
+  /* On desktop, the header already shows the Install App button */
+  .pwa-install-banner {
+    display: none;
+  }
+}
