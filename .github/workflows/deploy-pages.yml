@@ -37,6 +37,8 @@ jobs:
 
       - name: Build production PWA
         working-directory: web
+        env:
+          VITE_AI_PROXY_URL: https://sure-tricks-ai-proxy.elkhrt.workers.dev
         run: npm run build
 
       - name: Upload Pages artifact

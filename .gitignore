@@ -6,6 +6,8 @@ Cargo.lock
 # Web dependencies & build output (CI builds web/dist; keep web/pkg committed for fast deploys)
 web/node_modules/
 web/dist/
+worker-ai-proxy/node_modules/
+worker-ai-proxy/.wrangler/
 
 # Mobile build artifacts
 web/ios/
