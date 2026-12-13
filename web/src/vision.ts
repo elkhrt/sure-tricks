@@ -1,4 +1,4 @@
-import type { PlayerName, SuitName, TrumpName } from './types';
+import type { PlayerName, ShowcaseAuction, SuitName, TrumpName } from './types';
 import { RANKS, SUITS, rankValue } from './bridge';
 
 export interface ScannedDeal {
@@ -12,6 +12,12 @@ export interface ScannedDeal {
   eastHcpMin?: number;
   eastHcpMax?: number;
   notes: string;
+  /** Detected contract string, e.g. "4♠", "3NT", "6♣x" */
+  contract?: string;
+  /** Contract trick target (level + 6, e.g. 10 for 4♠) */
+  target?: number;
+  /** Rotated auction (dealer rotated so South = Declarer) */
+  auction?: ShowcaseAuction | null;
   /** Original compass seat of declarer in the source diagram before rotating to South */
   originalDeclarer?: PlayerName;
   /** Original compass hands extracted from the image (allows switching declarer to any seat) */
@@ -20,6 +26,65 @@ export interface ScannedDeal {
   rawLead?: PlayerName;
   /** Original pinned cards by compass seat before rotation */
   rawPins?: Partial<Record<PlayerName, string[]>>;
+  /** Original unrotated auction before seat rotation */
+  rawAuction?: ShowcaseAuction | null;
+}
+
+export function parseContractTarget(contract?: string): number | undefined {
+  if (!contract) return undefined;
+  const m = contract.trim().match(/^([1-7])/);
+  return m ? Number(m[1]) + 6 : undefined;
+}
+
+export function sanitizeContract(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  let s = raw.trim().toUpperCase().replace(/\s+/g, '');
+  if (!s) return undefined;
+  s = s
+    .replace(/NOTRUMP|NO-TRUMP/g, 'NT')
+    .replace(/SPADES?|♠/g, '♠')
+    .replace(/HEARTS?|♥/g, '♥')
+    .replace(/DIAMONDS?|♦/g, '♦')
+    .replace(/CLUBS?|♣/g, '♣');
+  const m = s.match(/^([1-7])(NT|S|H|D|C|♠|♥|♦|♣)(XX|X)?$/);
+  if (!m) return undefined;
+  const strainMap: Record<string, string> = {
+    S: '♠',
+    H: '♥',
+    D: '♦',
+    C: '♣',
+    NT: 'NT',
+    '♠': '♠',
+    '♥': '♥',
+    '♦': '♦',
+    '♣': '♣',
+  };
+  const dbl = m[3] ? m[3].toLowerCase() : '';
+  return `${m[1]}${strainMap[m[2]]}${dbl}`;
+}
+
+export function sanitizeBid(raw: string): string | null {
+  let s = raw.trim();
+  if (!s) return null;
+  const up = s.toUpperCase().replace(/\s+/g, '');
+  if (up === 'P' || up === 'PASS' || up === '-') return 'Pass';
+  if (up === 'X' || up === 'DBL' || up === 'DOUBLE') return 'X';
+  if (up === 'XX' || up === 'RDBL' || up === 'REDOUBLE') return 'XX';
+  const m = up.match(/^([1-7])(NT|N|S|H|D|C|♠|♥|♦|♣)$/);
+  if (!m) return null;
+  const map: Record<string, string> = {
+    NT: 'NT',
+    N: 'NT',
+    S: '♠',
+    H: '♥',
+    D: '♦',
+    C: '♣',
+    '♠': '♠',
+    '♥': '♥',
+    '♦': '♦',
+    '♣': '♣',
+  };
+  return `${m[1]}${map[m[2]]}`;
 }
 
 const COMPASS: PlayerName[] = ['N', 'E', 'S', 'W'];
@@ -51,11 +116,12 @@ export interface RotatedDealView {
   lead: PlayerName;
   pinnedEast: string[];
   pinnedWest: string[];
+  auction: ShowcaseAuction | null;
   rotationSummary: string | null;
 }
 
 /**
- * Deterministically rotates extracted compass hands, lead, and defender pins
+ * Deterministically rotates extracted compass hands, lead, defender pins, and auction dealer
  * so that `declarer` sits South and dummy sits North.
  */
 export function projectDealForDeclarer(
@@ -63,6 +129,7 @@ export function projectDealForDeclarer(
   declarer: PlayerName,
   rawLead?: PlayerName,
   rawPins?: Partial<Record<PlayerName, string[]>>,
+  rawAuction?: ShowcaseAuction | null,
 ): RotatedDealView {
   const partner = seatPartner(declarer);
   const lho = seatLho(declarer);
@@ -73,6 +140,13 @@ export function projectDealForDeclarer(
   const lead = rawLead ? rotateSeatToSouthDeclarer(rawLead, declarer) : 'W';
   const pinnedWest = rawPins?.[lho] ? [...rawPins[lho]!] : [];
   const pinnedEast = rawPins?.[rho] ? [...rawPins[rho]!] : [];
+  const auction: ShowcaseAuction | null =
+    rawAuction && rawAuction.bids.length > 0
+      ? {
+          dealer: rotateSeatToSouthDeclarer(rawAuction.dealer, declarer),
+          bids: [...rawAuction.bids],
+        }
+      : null;
 
   const seatFull: Record<PlayerName, string> = {
     N: 'North',
@@ -91,6 +165,7 @@ export function projectDealForDeclarer(
     lead,
     pinnedEast,
     pinnedWest,
+    auction,
     rotationSummary,
   };
 }
@@ -345,7 +420,9 @@ CRITICAL RULES:
 - If the image shows a partial endgame (fewer than 13 cards per hand, e.g. 5-card ending):
   - Transcribe all visible hands with their remaining cards (equal count).
   - If defender hands are listed as a combined pool rather than separate E/W hands, put them in "oppCards" in S.H.D.C format.
+- Identify "contract" (e.g. "4S", "3NT", "6Cx", "7D") if visible in the image or implied by the auction; otherwise empty string "".
 - Identify "trump" ("NT", "S", "H", "D", or "C") from the contract (e.g. 3NT -> "NT", 4♠ -> "S"). Default to "NT" if no contract is shown.
+- If a bidding/auction table is clearly visible in the image, extract "auctionDealer" ("N", "E", "S", or "W" in ORIGINAL compass coordinates — the seat of the first bid) and "auctionBids" (ordered array of calls like ["1S", "Pass", "2C", "X", "4S", "Pass", "Pass", "Pass"]). If no auction is visible, set "auctionBids" to [].
 - Identify "lead" ("N", "E", "S", or "W") in ORIGINAL compass coordinates: who is on lead next (for a fresh deal, the player to declarer's left: W if S declares, E if N declares, N if W declares, S if E declares).
 - "pinnedNorth", "pinnedEast", "pinnedSouth", "pinnedWest": ONLY include specific known/led defender cards (formatted like "SK", "HA", "DT", "C2") if a card is visibly led on the table or explicitly noted as a clue. Do NOT pin all 13 cards of a full visible defender hand (the single-dummy solver needs defender cards unpinned unless actually played/known).
 - "notes": Give a brief 1-2 sentence summary of what you read (e.g. "Detected 4♠ by West; North led ♥K") and flag any blurry or uncertain cards.`;
@@ -378,10 +455,24 @@ const RESPONSE_SCHEMA = {
       type: 'STRING',
       description: 'Optional. Only for partial endgames (<13 cards per hand) if opponent cards are given as a combined pool',
     },
+    contract: {
+      type: 'STRING',
+      description: 'Final contract if visible, e.g. "4S", "3NT", "6Cx", or empty string ""',
+    },
     trump: {
       type: 'STRING',
       enum: ['NT', 'S', 'H', 'D', 'C'],
       description: 'Trump suit or NT',
+    },
+    auctionDealer: {
+      type: 'STRING',
+      enum: ['N', 'E', 'S', 'W'],
+      description: 'Original compass seat of dealer (first bidder) if an auction is visible',
+    },
+    auctionBids: {
+      type: 'ARRAY',
+      items: { type: 'STRING' },
+      description: 'Ordered auction calls if visible (e.g. ["1S", "Pass", "4S", "Pass", "Pass", "Pass"]), else []',
     },
     lead: {
       type: 'STRING',
@@ -564,7 +655,22 @@ export async function scanDealFromImage(
     W: sanitizeCardList(parsed.pinnedWest),
   };
 
-  const projected = projectDealForDeclarer(rawHands, declarer, rawLead, rawPins);
+  const rawAuctionBids = Array.isArray(parsed.auctionBids)
+    ? parsed.auctionBids
+        .map((b) => (typeof b === 'string' ? sanitizeBid(b) : null))
+        .filter((b): b is string => Boolean(b))
+    : [];
+  const rawAuction: ShowcaseAuction | null =
+    rawAuctionBids.length > 0
+      ? {
+          dealer: parsed.auctionDealer ? sanitizePlayer(parsed.auctionDealer) : 'N',
+          bids: rawAuctionBids,
+        }
+      : null;
+
+  const contract = sanitizeContract(parsed.contract);
+  const target = parseContractTarget(contract);
+  const projected = projectDealForDeclarer(rawHands, declarer, rawLead, rawPins, rawAuction);
 
   const rawOpp = typeof parsed.oppCards === 'string' && parsed.oppCards.trim()
     ? sanitizePbnHand(parsed.oppCards)
@@ -602,9 +708,13 @@ export async function scanDealFromImage(
     pinnedEast: projected.pinnedEast,
     pinnedWest: projected.pinnedWest,
     notes,
+    ...(contract ? { contract } : {}),
+    ...(target !== undefined ? { target } : {}),
+    ...(projected.auction ? { auction: projected.auction } : {}),
     originalDeclarer: declarer,
     rawHands,
     rawLead,
     rawPins,
+    rawAuction,
   };
 }

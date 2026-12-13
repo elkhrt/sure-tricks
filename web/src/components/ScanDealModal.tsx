@@ -19,7 +19,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import type { PlayerName, SuitName, TrumpName } from '../types';
+import type { PlayerName, ShowcaseAuction, SuitName, TrumpName } from '../types';
 import {
   SUITS,
   SUIT_SYMBOL,
@@ -34,8 +34,10 @@ import {
   type VisionSettings,
   hasVisionCredentials,
   loadVisionSettings,
+  parseContractTarget,
   projectDealForDeclarer,
   rotateSeatToSouthDeclarer,
+  sanitizeContract,
   saveVisionSettings,
   scanDealFromImage,
 } from '../vision';
@@ -108,6 +110,10 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
   const [rawHands, setRawHands] = useState<Partial<Record<PlayerName, string>> | null>(null);
   const [rawLead, setRawLead] = useState<PlayerName | undefined>(undefined);
   const [rawPins, setRawPins] = useState<Partial<Record<PlayerName, string[]>> | undefined>(undefined);
+  const [rawAuction, setRawAuction] = useState<ShowcaseAuction | null>(null);
+  const [auction, setAuction] = useState<ShowcaseAuction | null>(null);
+  const [contract, setContract] = useState('');
+  const [showAllFourSeats, setShowAllFourSeats] = useState(false);
   const [rotationSummary, setRotationSummary] = useState<string | null>(null);
   const [north, setNorth] = useState('');
   const [south, setSouth] = useState('');
@@ -161,16 +167,23 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
         setRawHands(result.rawHands ?? null);
         setRawLead(result.rawLead);
         setRawPins(result.rawPins);
+        setRawAuction(result.rawAuction ?? null);
+        setContract(result.contract ?? '');
+        const hasFour = Boolean(result.rawHands?.E || result.rawHands?.W);
+        setShowAllFourSeats(hasFour);
         if (result.rawHands) {
           const proj = projectDealForDeclarer(
             result.rawHands,
             origDeclarer,
             result.rawLead,
             result.rawPins,
+            result.rawAuction,
           );
           setRotationSummary(proj.rotationSummary);
+          setAuction(proj.auction);
         } else {
           setRotationSummary(null);
+          setAuction(result.auction ?? null);
         }
         setNorth(result.north);
         setSouth(result.south);
@@ -335,14 +348,15 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
 
   const handleSelectDeclarer = (nextDeclarer: PlayerName) => {
     if (nextDeclarer === declarer) return;
-    if (rawHands && rawHands[nextDeclarer]) {
-      const proj = projectDealForDeclarer(rawHands, nextDeclarer, rawLead, rawPins);
+    if (rawHands && (rawHands[nextDeclarer] || showAllFourSeats)) {
+      const proj = projectDealForDeclarer(rawHands, nextDeclarer, rawLead, rawPins, rawAuction);
       setDeclarer(nextDeclarer);
       setNorth(proj.north);
       setSouth(proj.south);
       setLead(proj.lead);
       setPinnedEast(proj.pinnedEast);
       setPinnedWest(proj.pinnedWest);
+      setAuction(proj.auction);
       setRotationSummary(proj.rotationSummary);
       return;
     }
@@ -354,6 +368,12 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
       setLead(rotateSeatToSouthDeclarer(lead, 'N'));
       setPinnedEast(pinnedWest);
       setPinnedWest(pinnedEast);
+      if (rawAuction) {
+        setAuction({
+          dealer: rotateSeatToSouthDeclarer(rawAuction.dealer, nextDeclarer),
+          bids: [...rawAuction.bids],
+        });
+      }
       setRotationSummary(
         nextDeclarer === 'N'
           ? 'Rotated North → South (Declarer), South → North (Dummy), East → West (LHO)'
@@ -362,10 +382,27 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
     }
   };
 
+  const handleEditRawSeat = (seat: PlayerName, value: string) => {
+    const nextRaw: Partial<Record<PlayerName, string>> = {
+      N: rawHands?.N ?? north,
+      S: rawHands?.S ?? south,
+      E: rawHands?.E ?? '',
+      W: rawHands?.W ?? '',
+      [seat]: value,
+    };
+    setRawHands(nextRaw);
+    const proj = projectDealForDeclarer(nextRaw, declarer, rawLead, rawPins, rawAuction);
+    setNorth(proj.north);
+    setSouth(proj.south);
+    setRotationSummary(proj.rotationSummary);
+  };
+
   const handleApply = () => {
     if (!validation?.valid) return;
     const cleanedEast = pinnedEast.filter((c) => oppSet.has(c));
     const cleanedWest = pinnedWest.filter((c) => oppSet.has(c) && !cleanedEast.includes(c));
+    const cleanContract = sanitizeContract(contract);
+    const parsedTarget = parseContractTarget(cleanContract);
     onApplyDeal({
       north: north.trim(),
       south: south.trim(),
@@ -376,6 +413,9 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
       pinnedWest: cleanedWest,
       ...(eastHcpMin !== undefined ? { eastHcpMin } : {}),
       ...(eastHcpMax !== undefined ? { eastHcpMax } : {}),
+      ...(cleanContract ? { contract: cleanContract } : {}),
+      ...(parsedTarget !== undefined ? { target: parsedTarget } : {}),
+      ...(auction && auction.bids.length > 0 ? { auction } : {}),
       notes,
     });
     onClose();
@@ -941,21 +981,37 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
                 </div>
               )}
 
-              {/* Declarer Rotation Selector (rotates chosen seat to South) */}
+              {/* Declarer & Dummy Rotation Selector (rotates chosen seat to South) */}
               <div>
                 <div className="field-label">
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
                     <RotateCw size={12} />
-                    Declarer in Diagram (rotates to South)
+                    Declarer &amp; Dummy (rotates to S / N)
                   </span>
-                  {declarer !== 'S' && (
-                    <span className="badge badge-emerald">Rotated</span>
-                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    style={{ fontSize: '11px', padding: '2px 7px' }}
+                    onClick={() => setShowAllFourSeats((v) => !v)}
+                  >
+                    {showAllFourSeats ? 'Hide E/W inputs' : 'Edit all 4 seats (N/E/S/W)'}
+                  </button>
                 </div>
                 <div className="segmented">
-                  {(['S', 'N', 'E', 'W'] as PlayerName[]).map((seat) => {
+                  {(
+                    [
+                      { seat: 'S' as PlayerName, label: 'S (N)' },
+                      { seat: 'N' as PlayerName, label: 'N (S)' },
+                      { seat: 'E' as PlayerName, label: 'E (W)' },
+                      { seat: 'W' as PlayerName, label: 'W (E)' },
+                    ] as const
+                  ).map(({ seat, label }) => {
                     const seatAvailable =
-                      seat === 'S' || seat === 'N' || hasEwHands || Boolean(rawHands?.[seat]);
+                      showAllFourSeats ||
+                      seat === 'S' ||
+                      seat === 'N' ||
+                      hasEwHands ||
+                      Boolean(rawHands?.[seat]);
                     return (
                       <button
                         key={seat}
@@ -966,10 +1022,10 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
                         title={
                           seatAvailable
                             ? `Rotate so ${LEAD_SHORT[seat]} is Declarer (South)`
-                            : `${LEAD_SHORT[seat]} hand was not in the scanned image`
+                            : `Toggle "Edit all 4 seats" or scan a 4-hand diagram to declare as ${LEAD_SHORT[seat]}`
                         }
                       >
-                        {LEAD_SHORT[seat]}
+                        {label}
                       </button>
                     );
                   })}
@@ -986,6 +1042,103 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
                   </p>
                 )}
               </div>
+
+              {/* Optional Full 4-Seat Compass Editor (N, E, S, W as printed) */}
+              {showAllFourSeats && (
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'rgba(10, 16, 29, 0.72)',
+                    border: '1px solid var(--border-subtle)',
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+                    gap: '8px',
+                  }}
+                >
+                  {(['N', 'E', 'S', 'W'] as PlayerName[]).map((seat) => (
+                    <div key={seat}>
+                      <div className="field-label" style={{ marginBottom: '3px' }}>
+                        <label htmlFor={`raw-seat-${seat}`}>
+                          {LEAD_SHORT[seat]}
+                          {declarer === seat ? ' (Declarer)' : ''}
+                        </label>
+                      </div>
+                      <input
+                        id={`raw-seat-${seat}`}
+                        type="text"
+                        className="text-input mono"
+                        value={rawHands?.[seat] ?? (seat === 'N' ? north : seat === 'S' ? south : '')}
+                        onChange={(e) => handleEditRawSeat(seat, e.target.value)}
+                        placeholder="S.H.D.C"
+                        spellCheck={false}
+                        autoCapitalize="characters"
+                        autoCorrect="off"
+                        autoComplete="off"
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Imported Contract & Auction Summary (if visible in image) */}
+              {(contract || (auction && auction.bids.length > 0)) && (
+                <div
+                  style={{
+                    padding: '9px 11px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'rgba(15, 23, 42, 0.65)',
+                    border: '1px solid var(--border-subtle)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                    <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                      Contract &amp; Auction
+                    </span>
+                    <input
+                      type="text"
+                      className="text-input mono"
+                      style={{ width: '88px', padding: '3px 7px', fontSize: '12px' }}
+                      value={contract}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setContract(val);
+                        const clean = sanitizeContract(val);
+                        if (clean) {
+                          if (clean.includes('NT')) setTrump('NT');
+                          else if (clean.includes('♠')) setTrump('S');
+                          else if (clean.includes('♥')) setTrump('H');
+                          else if (clean.includes('♦')) setTrump('D');
+                          else if (clean.includes('♣')) setTrump('C');
+                        }
+                      }}
+                      placeholder="e.g. 4♠"
+                      aria-label="Contract"
+                    />
+                  </div>
+                  {auction && auction.bids.length > 0 && (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', fontSize: '12px', color: 'var(--text-secondary)' }}>
+                      <span>
+                        Dealer {auction.dealer}: {auction.bids.join(' – ')}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        style={{ padding: '1px 6px', fontSize: '11px' }}
+                        onClick={() => {
+                          setAuction(null);
+                          setRawAuction(null);
+                        }}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* North Hand */}
               <div>

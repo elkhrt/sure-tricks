@@ -531,9 +531,63 @@ export const App: React.FC = () => {
     setEastHcpMax(deal.eastHcpMax ?? 40);
     setExcludedShapes([]);
     setPlayedCards([]);
+    setReplayTargetCards(null);
+    setReplayPausedAtTrickEnd(false);
     setResult(null);
     setResultKey(null);
+    setMaxProbResult(null);
+    setMaxProbResultKey(null);
     setError(null);
+    if (deal.target !== undefined) {
+      setProbTarget(deal.target);
+    }
+    if (deal.contract || (deal.auction && deal.auction.bids.length > 0)) {
+      const targetVal = deal.target ?? probTarget;
+      setActiveShowcaseDeal({
+        id: `scanned-${Date.now()}`,
+        title: deal.contract ? `Scanned Deal — ${deal.contract}` : 'Scanned Deal',
+        category: 'Scanned',
+        difficulty: 'Custom',
+        contract: deal.contract ?? (deal.trump === 'NT' ? 'NT' : deal.trump),
+        target: targetVal,
+        north: deal.north,
+        south: deal.south,
+        oppCards: deal.oppCards ?? '',
+        trump: deal.trump,
+        lead: deal.lead,
+        pinnedEast: deal.pinnedEast,
+        pinnedWest: deal.pinnedWest,
+        allowedEastShapes: null,
+        playedCards: [],
+        auction: deal.auction ?? null,
+        biddingNote: deal.notes || 'Scanned from image.',
+        concept: '',
+        attribution: { author: 'Scanned Deal', source: 'Image Scan', url: '' },
+        totalLayouts: '0',
+        ddWinPct: 0,
+        ddDeadPct: 0,
+        ddUnknownPct: 0,
+        isSureTricks: false,
+        elapsedMs: 0,
+        bestLine: {
+          probPct: 0,
+          layouts: '0',
+          leads: [],
+          clauses: [],
+          phoneNarrative: {
+            headline: '',
+            shortSummary: '',
+            plan: '',
+            whenItMakes: '',
+            watchOut: '',
+          },
+        },
+        altLines: [],
+      });
+    } else {
+      setActiveShowcaseDeal(null);
+    }
+    setConstraintsModified(false);
     lastDispatchedKeyRef.current = null;
     setScanOpen(false);
     setSharedImage(null);
