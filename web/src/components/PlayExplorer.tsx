@@ -229,7 +229,9 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
     setAiError(null);
   }, [activeDeal?.id, probTarget, playedCards.length, constraintsModified]);
   const [showDetails, setShowDetails] = useState(false);
-  const [showTweakOpps, setShowTweakOpps] = useState(false);
+  const [showTweakOpps, setShowTweakOpps] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth < 900,
+  );
 
   const playState = useMemo(
     () =>
@@ -1561,7 +1563,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
           <div className="play-tools-left">
             <button
               type="button"
-              className={`quiet-tool-btn ${showTweakOpps ? 'is-open' : ''}`}
+              className={`quiet-tool-btn tweak-toggle-desktop-only ${showTweakOpps ? 'is-open' : ''}`}
               onClick={() => setShowTweakOpps((v) => !v)}
               aria-expanded={showTweakOpps}
               title="Pin opposing honors or adjust suit-split frequencies"
@@ -1605,7 +1607,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                 onClick={onOpenAiSettings}
                 title="AI provider & key settings"
               >
-                <span>AI Key</span>
+                <span>AI Settings</span>
               </button>
             )}
           </div>
@@ -1637,7 +1639,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                 <div className="tweak-section">
                   <div className="tweak-section-head">
                     <span>Pin Honors</span>
-                    <span className="tweak-hint">Click to cycle Any / East / West</span>
+                    <span className="tweak-hint">Tap to cycle Any / E / W</span>
                   </div>
                   <div className="tweak-honors-row">
                     {honors.map((card) => {
@@ -1671,7 +1673,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
               <div className="tweak-section">
                 <div className="tweak-section-head">
                   <span>Suit-Split Frequencies</span>
-                  <span className="tweak-hint">Click split: 1× → 3× → 10× → 0×</span>
+                  <span className="tweak-hint">Tap split: 1× → 3× → 10× → 0×</span>
                 </div>
                 <div className="tweak-splits-list">
                   {(['S', 'H', 'D', 'C'] as const).map((suit, sIdx) => {

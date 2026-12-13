@@ -148,7 +148,7 @@ export const ConstraintsPanel: React.FC<ConstraintsPanelProps> = ({
         </div>
 
         <div className="pin-legend">
-          <span>Click to cycle:</span>
+          <span>Tap to cycle:</span>
           <span>
             <span className="legend-dot" style={{ background: '#64748b' }} />
             Floating

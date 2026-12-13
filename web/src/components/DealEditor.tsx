@@ -109,6 +109,9 @@ export const DealEditor: React.FC<DealEditorProps> = ({
           onChange={(e) => onChangeNorth(e.target.value)}
           placeholder="AKQ2.JT9.876.543"
           spellCheck={false}
+          autoCapitalize="characters"
+          autoCorrect="off"
+          autoComplete="off"
         />
         <div className="hand-preview" aria-label="North hand visual preview">
           {SUITS.map((s) => {
@@ -143,6 +146,9 @@ export const DealEditor: React.FC<DealEditorProps> = ({
           onChange={(e) => onChangeSouth(e.target.value)}
           placeholder="543.AK2.KQ2.AK2"
           spellCheck={false}
+          autoCapitalize="characters"
+          autoCorrect="off"
+          autoComplete="off"
         />
         <div className="hand-preview" aria-label="South hand visual preview">
           {SUITS.map((s) => {

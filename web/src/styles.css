@@ -81,7 +81,7 @@ select {
 .app-shell {
   max-width: 1380px;
   margin: 0 auto;
-  padding: 8px 8px calc(68px + env(safe-area-inset-bottom, 0px));
+  padding: calc(8px + env(safe-area-inset-top, 0px)) 8px calc(72px + env(safe-area-inset-bottom, 0px));
   min-height: 100dvh;
 }
 
@@ -209,7 +209,7 @@ select {
   color: var(--text-secondary);
 }
 
-/* Mobile Bottom Navigation Bar */
+/* Mobile Bottom Navigation Bar (3 peer full-screen tabs) */
 .mobile-bottom-nav {
   position: fixed;
   left: 0;
@@ -217,7 +217,7 @@ select {
   bottom: 0;
   z-index: 60;
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   background: rgba(11, 18, 32, 0.92);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
@@ -4615,4 +4615,54 @@ select {
 
 .pwa-install-banner {
   font-size: 0.84rem;
+}
+
+/* Mobile Ergonomics & Touch Polish */
+button,
+.pcard-playable {
+  touch-action: manipulation;
+}
+
+@media (max-width: 899px) {
+  /* Prevent iOS Safari auto-zoom when tapping inputs/selects */
+  .text-input,
+  .select-input,
+  .num-input,
+  .sc-search-input,
+  .sc-ai-input {
+    font-size: 16px !important;
+  }
+
+  /* On mobile, Pin Honors & Suit-Split Frequencies are shown directly inline when scrolling */
+  .tweak-toggle-desktop-only {
+    display: none !important;
+  }
+
+  /* Comfortable finger tap targets for chips & pills */
+  .tweak-honor-chip,
+  .tweak-split-pill,
+  .card-chip {
+    min-height: 36px;
+    padding: 5px 10px;
+    font-size: 0.86rem;
+  }
+
+  .mp-mini-play {
+    min-height: 30px;
+    padding: 4px 10px;
+    font-size: 0.8rem;
+  }
+
+  .tweak-section-head {
+    font-size: 0.82rem;
+  }
+
+  .tweak-hint {
+    font-size: 0.74rem;
+  }
+
+  /* Ensure modals respect notch & home indicator on phones */
+  .dp-backdrop {
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 10px calc(10px + env(safe-area-inset-bottom, 0px));
+  }
 }
