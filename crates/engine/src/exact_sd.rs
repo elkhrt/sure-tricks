@@ -11027,6 +11027,7 @@ pub struct TopDownSdResult {
 
 #[derive(Clone)]
 struct TdSdQueueItem {
+    has_win_hint: bool,
     weight: u128,
     seq: u32,
     state: State,
@@ -11036,13 +11037,16 @@ struct TdSdQueueItem {
 impl Eq for TdSdQueueItem {}
 impl PartialEq for TdSdQueueItem {
     fn eq(&self, other: &Self) -> bool {
-        self.weight == other.weight && self.seq == other.seq
+        self.has_win_hint == other.has_win_hint
+            && self.weight == other.weight
+            && self.seq == other.seq
     }
 }
 impl Ord for TdSdQueueItem {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.weight
-            .cmp(&other.weight)
+        self.has_win_hint
+            .cmp(&other.has_win_hint)
+            .then_with(|| self.weight.cmp(&other.weight))
             .then_with(|| other.seq.cmp(&self.seq))
     }
 }
@@ -11121,6 +11125,7 @@ pub fn solve_top_down_sd_coalesce(
     let mut heap = std::collections::BinaryHeap::new();
     let mut seq = 0u32;
     heap.push(TdSdQueueItem {
+        has_win_hint: true,
         weight: total_layouts,
         seq,
         state: *root,
@@ -11214,6 +11219,7 @@ pub fn solve_top_down_sd_coalesce(
                 let l_cl = item.clause.with_pred(pred, true, ctx);
                 let r_cl = item.clause.with_pred(pred, false, ctx);
                 heap.push(TdSdQueueItem {
+                    has_win_hint: true,
                     weight: wl,
                     seq,
                     state: left,
@@ -11221,6 +11227,7 @@ pub fn solve_top_down_sd_coalesce(
                 });
                 seq += 1;
                 heap.push(TdSdQueueItem {
+                    has_win_hint: true,
                     weight: wr,
                     seq,
                     state: right,
@@ -12197,7 +12204,7 @@ fn sym_suitplay_leaf_front(
                 }
                 if !sp.solver.aborted() {
                     dead_ids.insert(cand.0);
-                } else if cluster_idx == 0 {
+                } else {
                     aborted_w = aborted_w.saturating_add(cand.2);
                 }
                 checked_idx += 1;
@@ -12249,9 +12256,7 @@ fn sym_suitplay_leaf_front(
                     c_aborted_w = c_aborted_w.saturating_add(w);
                 }
             }
-            if cluster_idx == 0 {
-                aborted_w = aborted_w.saturating_add(c_aborted_w);
-            }
+            aborted_w = aborted_w.saturating_add(c_aborted_w);
             pareto_insert_bs(&mut front, acc_mask.clone(), acc_w);
             certified_groups.push((acc_mask.clone(), acc_w, acc_st));
             uncovered.retain(|&(id, _, _)| !acc_mask.contains(id) && id != seed.0);
@@ -12338,7 +12343,9 @@ fn sym_suitplay_leaf_front(
         pareto_insert_bs(&mut front, base_mask.clone(), base_w);
 
         // Extend `base_st` with any compatible shape-disjoint single-pin group via native
-        // `try_build_native_cond_union` + `Solver::can_make`!
+        // `try_build_native_cond_union`, or fall back to `can_make_union` for same-shape /
+        // multi-pin combined chances (e.g. `♦J in W OR ♣K in W` on the same shape!).
+        let mut union_fallbacks = 0usize;
         for (other_mask, other_w, other_st) in certified_groups.iter().skip(1) {
             if sp.budget_hit() {
                 break;
@@ -12357,13 +12364,29 @@ fn sym_suitplay_leaf_front(
                 if !sp.solver.aborted() && ok {
                     let combined_mask = base_mask.or(other_mask);
                     pareto_insert_bs(&mut front, combined_mask, base_w + other_w);
+                } else if sp.solver.aborted() {
+                    aborted_w = aborted_w.saturating_add(*other_w);
+                }
+            } else if union_fallbacks < 3 {
+                union_fallbacks += 1;
+                let union_b = (sp.leaf_budget / 2)
+                    .min(150_000)
+                    .min(sp.node_budget.saturating_sub(sp.nodes))
+                    .max(1);
+                let res = can_make_union(&[base_st, *other_st], sp.ctx, sp.target, sp.solver, union_b);
+                sp.nodes = sp.nodes.saturating_add(sp.solver.nodes());
+                if res == Some(true) {
+                    let combined_mask = base_mask.or(other_mask);
+                    pareto_insert_bs(&mut front, combined_mask, base_w + other_w);
+                } else if res.is_none() {
+                    aborted_w = aborted_w.saturating_add(*other_w);
                 }
             }
         }
     }
 
     pareto_cap_bs(&mut front, sp.max_front);
-    let truncated = sp.budget_hit() || (active_w > 0 && aborted_w.saturating_mul(5) > active_w);
+    let truncated = sp.budget_hit() || (active_w > 0 && aborted_w.saturating_mul(20) > active_w);
     (front, truncated)
 }
 
@@ -12740,7 +12763,23 @@ pub fn run_symbolic_suitplay_dp(
     total_layouts: u128,
     cfg: &SymbolicSuitPlayConfig,
 ) -> (Vec<SingleDummyCombination>, u64, bool) {
-    run_symbolic_suitplay_dp_with_seed(regions, ctx, target, total_layouts, cfg, None)
+    let mut solver = Solver::new(SolveConfig {
+        tt_mb: cfg.tt_mb,
+        max_nodes: Some(cfg.dp_leaf_node_budget),
+        use_quick_tricks: true,
+        use_dd_upper_bound: true,
+    });
+    let (combos, nodes, aborted, _) = run_symbolic_suitplay_dp_with_seed(
+        regions,
+        ctx,
+        target,
+        total_layouts,
+        cfg,
+        None,
+        &mut solver,
+        None,
+    );
+    (combos, nodes, aborted)
 }
 
 fn run_symbolic_suitplay_dp_with_seed(
@@ -12750,12 +12789,14 @@ fn run_symbolic_suitplay_dp_with_seed(
     total_layouts: u128,
     cfg: &SymbolicSuitPlayConfig,
     initial_best_covered: Option<WorldBitSet>,
-) -> (Vec<SingleDummyCombination>, u64, bool) {
+    solver: &mut Solver,
+    candidate_moves: Option<&[Card]>,
+) -> (Vec<SingleDummyCombination>, u64, bool, Vec<Card>) {
     use crate::dominance::coalesce_flat_clauses;
 
     let k = regions.len();
     if k == 0 || total_layouts == 0 {
-        return (Vec::new(), 0, false);
+        return (Vec::new(), 0, false, Vec::new());
     }
     let weights: Vec<u128> = regions.iter().map(|r| r.layouts).collect();
     let active: Vec<(usize, State)> = regions
@@ -12765,12 +12806,6 @@ fn run_symbolic_suitplay_dp_with_seed(
         .collect();
     let full_mask = WorldBitSet::full(k);
 
-    let mut solver = Solver::new(SolveConfig {
-        tt_mb: cfg.tt_mb,
-        max_nodes: Some(cfg.dp_leaf_node_budget),
-        use_quick_tricks: true,
-        use_dd_upper_bound: true,
-    });
     // Warm `hint_tt` on the single heaviest region so move ordering starts sharp!
     solver.reset_search_limits(Some(cfg.dp_leaf_node_budget));
     let _ = solver.can_make(&regions[0].state, ctx, target);
@@ -12788,11 +12823,12 @@ fn run_symbolic_suitplay_dp_with_seed(
         deadline,
         max_front: cfg.max_front_size.max(1),
         nodes: 0,
-        solver: &mut solver,
+        solver,
         memo: HashMap::new(),
         best_covered: initial_best_covered.clone(),
     };
 
+    let mut aborted_moves: Vec<Card> = Vec::new();
     // If the root is a Declarer OR node, expand the root moves here so EVERY Pareto combination
     // directly records its exact winning opening lead `Option<Card>` (never `Leads: (none)`!).
     let (mut front_with_lead, aborted): (Vec<(WorldBitSet, u128, Option<Card>)>, bool) =
@@ -12805,6 +12841,18 @@ fn run_symbolic_suitplay_dp_with_seed(
             moves.sort_by(|a, b| b.rank().cmp(&a.rank()));
             let hint = sp.solver.probe_strategy_hint(&s0);
             sp.solver.order_moves(&s0, ctx, ply, hint, &mut moves);
+            if let Some(filter) = candidate_moves {
+                if !filter.is_empty() {
+                    let filtered: Vec<Card> = moves
+                        .iter()
+                        .copied()
+                        .filter(|c| filter.contains(c))
+                        .collect();
+                    if !filtered.is_empty() {
+                        moves = filtered;
+                    }
+                }
+            }
 
             let mut root_front: Vec<(WorldBitSet, u128, Option<Card>, bool)> = Vec::new();
             let mut best_root_w: u128 = 0;
@@ -12814,6 +12862,7 @@ fn run_symbolic_suitplay_dp_with_seed(
             for (m_idx, &c) in moves.iter().enumerate() {
                 if sp.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                     any_aborted = true;
+                    aborted_moves.push(c);
                     break;
                 }
                 let remaining_moves = (num_moves - m_idx as u64).max(1);
@@ -12834,6 +12883,7 @@ fn run_symbolic_suitplay_dp_with_seed(
                 let (child_front, child_ab) = sym_suitplay_rec(&next_active, &next_mask, &mut sp);
                 if child_ab {
                     any_aborted = true;
+                    aborted_moves.push(c);
                 }
                 let mut won_all = false;
                 for (m, w) in child_front {
@@ -12904,7 +12954,7 @@ fn run_symbolic_suitplay_dp_with_seed(
                         &probe_st,
                         ctx,
                         target,
-                        &mut solver,
+                        solver,
                         cfg.dp_leaf_node_budget.min(120_000),
                     )
                 })
@@ -12924,7 +12974,7 @@ fn run_symbolic_suitplay_dp_with_seed(
         })
         .collect();
 
-    (combos, dp_nodes, aborted)
+    (combos, dp_nodes, aborted, aborted_moves)
 }
 
 /// Computes the exact non-forced explicit pin masks `(extra_e, extra_w)` of `st` relative to `root`.
@@ -13014,7 +13064,7 @@ fn capture_failure_leaves_by_splitting(
         tt_mb: cfg.tt_mb,
         max_nodes: Some(cap_budget),
         use_quick_tricks: true,
-        use_dd_upper_bound: false,
+        use_dd_upper_bound: true,
     });
     // Verify & warm `cap_solver` on `base_st`.
     cap_solver.reset_search_limits(Some(cap_budget));
@@ -13405,6 +13455,30 @@ pub fn extend_combination_over_uncovered(
     node_budget: u64,
     tt_mb: usize,
 ) -> Option<SingleDummyCombination> {
+    extend_combination_over_uncovered_with_dead(
+        root,
+        ctx,
+        target,
+        total_layouts,
+        combo,
+        time_budget,
+        node_budget,
+        tt_mb,
+        ShapeSet::EMPTY,
+    )
+}
+
+fn extend_combination_over_uncovered_with_dead(
+    root: &State,
+    ctx: &RootContext,
+    target: u8,
+    total_layouts: u128,
+    combo: &SingleDummyCombination,
+    time_budget: Option<std::time::Duration>,
+    node_budget: u64,
+    tt_mb: usize,
+    dead_shapes: ShapeSet,
+) -> Option<SingleDummyCombination> {
     use crate::dominance::{coalesce_flat_clauses, FlatClause};
 
     if combo.states.is_empty() || combo.layouts >= total_layouts {
@@ -13541,8 +13615,11 @@ pub fn extend_combination_over_uncovered(
     }
 
     // If `base_st` STILL has explicit pins (e.g. 2 shapes needed `♦Q in West`, blocking full
-    // unpinning of 36 shapes that win unpinned!), test an unpinned challenger seeded from the
-    // heaviest shape in `base_st.valid_shapes` and adopt it if it covers strictly more layouts!
+    // unpinning of 36 shapes that win unpinned!), build an unpinned challenger seeded from the
+    // heaviest shape in `base_st.valid_shapes`. IMPORTANT: Do NOT discard it before Pass 5b
+    // just because `unp_w <= cur_w` — an unpinned base + Pass 5b (e.g. `♥J in East`) can
+    // dramatically beat a pinned base + Pass 5b (fixes #53 non-monotonicity!).
+    let mut unpinned_challenger: Option<State> = None;
     if (base_pe != [0; 4] || base_pw != [0; 4]) && !expired() {
         let mut ranked_b: Vec<(u128, usize)> = base_st
             .valid_shapes
@@ -13578,7 +13655,7 @@ pub fn extend_combination_over_uncovered(
             let mut all_sh: Vec<(u128, usize)> = root
                 .valid_shapes
                 .iter_ones()
-                .filter(|&sidx| !unp_st.valid_shapes.contains(sidx))
+                .filter(|&sidx| !unp_st.valid_shapes.contains(sidx) && !dead_shapes.contains(sidx))
                 .map(|sidx| {
                     let mut one = *root;
                     one.valid_shapes = ShapeSet::EMPTY;
@@ -13609,19 +13686,25 @@ pub fn extend_combination_over_uncovered(
                 base_pe = zero;
                 base_pw = zero;
                 pinned_groups.clear();
+            } else if unp_w > 0 {
+                unpinned_challenger = Some(unp_st);
             }
         }
     }
 
-    let build_all_states = |b_st: &State, p_grps: &[(Card, bool, ShapeSet)]| -> Option<Vec<State>> {
+    let build_all_states_with_pins = |b_st: &State,
+                                      b_pe: &[u16; 4],
+                                      b_pw: &[u16; 4],
+                                      p_grps: &[(Card, bool, ShapeSet)]|
+     -> Option<Vec<State>> {
         let mut out = Vec::with_capacity(1 + p_grps.len());
         out.push(*b_st);
         for &(c, is_e, sh) in p_grps {
             if sh.is_empty() {
                 continue;
             }
-            let mut pe = base_pe;
-            let mut pw = base_pw;
+            let mut pe = *b_pe;
+            let mut pw = *b_pw;
             if is_e {
                 pe[c.suit_idx()] |= c.bit();
             } else {
@@ -13633,10 +13716,12 @@ pub fn extend_combination_over_uncovered(
         Some(out)
     };
 
-    let verify_combo = |b_st: &State,
-                        p_grps: &[(Card, bool, ShapeSet)],
-                        solver: &mut Solver,
-                        budget: u64|
+    let verify_combo_with_pins = |b_st: &State,
+                                  b_pe: &[u16; 4],
+                                  b_pw: &[u16; 4],
+                                  p_grps: &[(Card, bool, ShapeSet)],
+                                  solver: &mut Solver,
+                                  budget: u64|
      -> bool {
         let active_p: Vec<(Card, bool, ShapeSet)> =
             p_grps.iter().copied().filter(|x| !x.2.is_empty()).collect();
@@ -13653,177 +13738,199 @@ pub fn extend_combination_over_uncovered(
                 return !solver.aborted() && ok;
             }
         }
-        let Some(all_st) = build_all_states(b_st, &active_p) else {
+        let Some(all_st) = build_all_states_with_pins(b_st, b_pe, b_pw, &active_p) else {
             return false;
         };
         can_make_union(&all_st, ctx, target, solver, budget) == Some(true)
     };
 
-    // ---- Pass 5a: Sweep ALL remaining uncovered shapes in `root.valid_shapes` UNPINNED! ----
-    // (Catches Stage 1 unknown shapes, Stage 4 timeouts, and upgrades any `S_1` pinned shape
-    // that actually wins unpinned!)
-    let mut unc_shapes: Vec<(u128, usize)> = root
-        .valid_shapes
-        .iter_ones()
-        .filter(|&sidx| !base_st.valid_shapes.contains(sidx))
-        .map(|sidx| {
-            let mut one = *root;
-            one.valid_shapes = ShapeSet::EMPTY;
-            one.valid_shapes.set(sidx);
-            (count_layouts(&one, ctx), sidx)
-        })
-        .filter(|&(w, _)| w > 0)
-        .collect();
-    unc_shapes.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let run_pass5a_5b = |mut b_st: State,
+                         b_pe: [u16; 4],
+                         b_pw: [u16; 4],
+                         mut p_grps: Vec<(Card, bool, ShapeSet)>,
+                         run_5a: bool,
+                         solver: &mut Solver|
+     -> Option<(u128, State, [u16; 4], [u16; 4], Vec<(Card, bool, ShapeSet)>, Vec<State>)> {
+        if run_5a {
+            let mut unc_shapes: Vec<(u128, usize)> = root
+                .valid_shapes
+                .iter_ones()
+                .filter(|&sidx| !b_st.valid_shapes.contains(sidx) && !dead_shapes.contains(sidx))
+                .map(|sidx| {
+                    let mut one = *root;
+                    one.valid_shapes = ShapeSet::EMPTY;
+                    one.valid_shapes.set(sidx);
+                    (count_layouts(&one, ctx), sidx)
+                })
+                .filter(|&(w, _)| w > 0)
+                .collect();
+            unc_shapes.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
-    for (_, sidx) in unc_shapes {
-        if p5a_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            break;
+            for (_, sidx) in unc_shapes {
+                if p5a_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    break;
+                }
+                let mut next_sh = b_st.valid_shapes;
+                next_sh.set(sidx);
+                let Some(trial_b) = build_state_with_explicit_pins(root, ctx, next_sh, &b_pe, &b_pw)
+                else {
+                    continue;
+                };
+                let mut trial_p = p_grps.clone();
+                for (_, _, sh) in &mut trial_p {
+                    sh.clear(sidx);
+                }
+                if verify_combo_with_pins(&trial_b, &b_pe, &b_pw, &trial_p, solver, node_budget) {
+                    b_st = trial_b;
+                    p_grps = trial_p;
+                }
+            }
+            p_grps.retain(|x| !x.2.is_empty());
         }
-        let mut next_sh = base_st.valid_shapes;
-        next_sh.set(sidx);
-        let Some(trial_b) = build_state_with_explicit_pins(root, ctx, next_sh, &base_pe, &base_pw)
-        else {
-            continue;
-        };
-        let mut trial_p = pinned_groups.clone();
-        for (_, _, sh) in &mut trial_p {
-            sh.clear(sidx);
-        }
-        if verify_combo(&trial_b, &trial_p, &mut solver, node_budget) {
-            base_st = trial_b;
-            pinned_groups = trial_p;
-        }
-    }
-    pinned_groups.retain(|x| !x.2.is_empty());
 
-    // ---- Pass 5b: Extend existing `S_1` AND add up to 2 extra distinct card pins (`S_2`, `S_3`) ----
-    // over remaining uncovered shapes in `root.valid_shapes` via `can_make_union`!
-    let mut covered = base_st.valid_shapes;
-    for &(_, _, sh) in &pinned_groups {
-        covered = covered.or(sh);
-    }
-    let mut rem_shapes: Vec<(u128, usize)> = root
-        .valid_shapes
-        .iter_ones()
-        .filter(|&sidx| !covered.contains(sidx))
-        .map(|sidx| {
-            let mut one = *root;
-            one.valid_shapes = ShapeSet::EMPTY;
-            one.valid_shapes.set(sidx);
-            (count_layouts(&one, ctx), sidx)
-        })
-        .filter(|&(w, _)| w > 0)
-        .collect();
-    rem_shapes.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        // ---- Pass 5b: Extend existing `S_1` AND add up to 2 extra distinct card pins (`S_2`, `S_3`) ----
+        let mut covered = b_st.valid_shapes;
+        for &(_, _, sh) in &p_grps {
+            covered = covered.or(sh);
+        }
+        let mut rem_shapes: Vec<(u128, usize)> = root
+            .valid_shapes
+            .iter_ones()
+            .filter(|&sidx| !covered.contains(sidx) && !dead_shapes.contains(sidx))
+            .map(|sidx| {
+                let mut one = *root;
+                one.valid_shapes = ShapeSet::EMPTY;
+                one.valid_shapes.set(sidx);
+                (count_layouts(&one, ctx), sidx)
+            })
+            .filter(|&(w, _)| w > 0)
+            .collect();
+        rem_shapes.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
-    // Candidate floating honors (highest rank floating card per suit, rank >= 8).
-    let mut cand_cards: Vec<Card> = Vec::new();
-    for s in 0..4 {
-        let fl = base_st.floating[s];
-        if fl != 0 {
-            let r = top_rank(fl);
-            if r >= 8 {
+        // Candidate floating honors: top 2 floating cards per suit with rank >= 8 (T, J, Q, K, A).
+        let mut cand_cards: Vec<Card> = Vec::new();
+        for s in 0..4 {
+            let mut fl = b_st.floating[s];
+            for _ in 0..2 {
+                if fl == 0 {
+                    break;
+                }
+                let r = top_rank(fl);
+                if r < 8 {
+                    break;
+                }
                 cand_cards.push(Card::new(Suit::from_usize(s), r));
+                fl &= !(1u16 << r);
             }
         }
-    }
-    cand_cards.sort_unstable_by(|a, b| b.rank().cmp(&a.rank()));
+        cand_cards.sort_unstable_by(|a, b| b.rank().cmp(&a.rank()));
 
-    // First, try expanding `pinned_groups[0]` (if present) across `rem_shapes` using fast native
-    // `State::with_cond_union`!
-    if !pinned_groups.is_empty() && !expired() {
-        let (c0, e0, _) = pinned_groups[0];
-        for &(_, sidx) in rem_shapes.iter().take(32) {
+        if !p_grps.is_empty() && !expired() {
+            let (c0, e0, _) = p_grps[0];
+            for &(_, sidx) in rem_shapes.iter().take(32) {
+                if expired() {
+                    break;
+                }
+                if covered.contains(sidx) {
+                    continue;
+                }
+                let mut trial_p = p_grps.clone();
+                trial_p[0].2.set(sidx);
+                let mut raw = *root;
+                raw.valid_shapes = ShapeSet::EMPTY;
+                raw.valid_shapes.set(sidx);
+                let ok_pin = if e0 {
+                    pin_card_to_east(&raw, ctx, c0)
+                } else {
+                    pin_card_to_west(&raw, ctx, c0)
+                };
+                if ok_pin.is_none() {
+                    continue;
+                }
+                if verify_combo_with_pins(&b_st, &b_pe, &b_pw, &trial_p, solver, node_budget) {
+                    p_grps = trial_p;
+                    covered.set(sidx);
+                }
+            }
+        }
+
+        let union_budget = (node_budget / 2).max(120_000);
+        for &(_, sidx) in rem_shapes.iter().take(24) {
             if expired() {
                 break;
             }
             if covered.contains(sidx) {
                 continue;
             }
-            let mut trial_p = pinned_groups.clone();
-            trial_p[0].2.set(sidx);
-            // Verify `sidx` is compatible with `(c0, e0)`!
-            let mut raw = *root;
-            raw.valid_shapes = ShapeSet::EMPTY;
-            raw.valid_shapes.set(sidx);
-            let ok_pin = if e0 {
-                pin_card_to_east(&raw, ctx, c0)
-            } else {
-                pin_card_to_west(&raw, ctx, c0)
-            };
-            if ok_pin.is_none() {
-                continue;
-            }
-            if verify_combo(&base_st, &trial_p, &mut solver, node_budget) {
-                pinned_groups = trial_p;
-                covered.set(sidx);
+            let mut matched_side = false;
+            for &card in &cand_cards {
+                if expired() || matched_side {
+                    break;
+                }
+                for is_east in [true, false] {
+                    if expired() {
+                        break;
+                    }
+                    let existing_pos = p_grps
+                        .iter()
+                        .position(|&(c, e, _)| c == card && e == is_east);
+                    if existing_pos.is_none() && p_grps.len() >= 3 {
+                        continue;
+                    }
+                    let mut raw = *root;
+                    raw.valid_shapes = ShapeSet::EMPTY;
+                    raw.valid_shapes.set(sidx);
+                    let ok_pin = if is_east {
+                        pin_card_to_east(&raw, ctx, card)
+                    } else {
+                        pin_card_to_west(&raw, ctx, card)
+                    };
+                    if ok_pin.is_none() {
+                        continue;
+                    }
+                    let mut trial_p = p_grps.clone();
+                    if let Some(pos) = existing_pos {
+                        trial_p[pos].2.set(sidx);
+                    } else {
+                        let mut sh = ShapeSet::EMPTY;
+                        sh.set(sidx);
+                        trial_p.push((card, is_east, sh));
+                    }
+                    let b = if trial_p.len() <= 1 {
+                        node_budget
+                    } else {
+                        union_budget
+                    };
+                    if verify_combo_with_pins(&b_st, &b_pe, &b_pw, &trial_p, solver, b) {
+                        p_grps = trial_p;
+                        covered.set(sidx);
+                        matched_side = true;
+                        break;
+                    }
+                }
             }
         }
-    }
 
-    // Second, try adding extra distinct card pins (`S_2`, `S_3`, up to 3 total pinned groups)
-    // via `can_make_union` on the heaviest still-uncovered shapes!
-    let union_budget = (node_budget / 2).max(120_000);
-    for &(_, sidx) in rem_shapes.iter().take(24) {
-        if expired() {
-            break;
-        }
-        if covered.contains(sidx) {
-            continue;
-        }
-        let mut matched_side = false;
-        for &card in &cand_cards {
-            if expired() || matched_side {
-                break;
-            }
-            for is_east in [true, false] {
-                if expired() {
-                    break;
-                }
-                let existing_pos = pinned_groups
-                    .iter()
-                    .position(|&(c, e, _)| c == card && e == is_east);
-                if existing_pos.is_none() && pinned_groups.len() >= 3 {
-                    continue;
-                }
-                let mut raw = *root;
-                raw.valid_shapes = ShapeSet::EMPTY;
-                raw.valid_shapes.set(sidx);
-                let ok_pin = if is_east {
-                    pin_card_to_east(&raw, ctx, card)
-                } else {
-                    pin_card_to_west(&raw, ctx, card)
-                };
-                if ok_pin.is_none() {
-                    continue;
-                }
-                let mut trial_p = pinned_groups.clone();
-                if let Some(pos) = existing_pos {
-                    trial_p[pos].2.set(sidx);
-                } else {
-                    let mut sh = ShapeSet::EMPTY;
-                    sh.set(sidx);
-                    trial_p.push((card, is_east, sh));
-                }
-                let b = if trial_p.len() <= 1 {
-                    node_budget
-                } else {
-                    union_budget
-                };
-                if verify_combo(&base_st, &trial_p, &mut solver, b) {
-                    pinned_groups = trial_p;
-                    covered.set(sidx);
-                    matched_side = true;
-                    break;
+        let final_states = build_all_states_with_pins(&b_st, &b_pe, &b_pw, &p_grps)?;
+        let new_total: u128 = final_states.iter().map(|st| count_layouts(st, ctx)).sum();
+        Some((new_total, b_st, b_pe, b_pw, p_grps, final_states))
+    };
+
+    let mut best_res = run_pass5a_5b(base_st, base_pe, base_pw, pinned_groups, true, &mut solver);
+    if let Some(unp_st) = unpinned_challenger {
+        if !expired() {
+            solver.clear_move_ordering();
+            let zero = [0u16; 4];
+            if let Some(cand) = run_pass5a_5b(unp_st, zero, zero, Vec::new(), false, &mut solver) {
+                let take = best_res.as_ref().map_or(true, |b| cand.0 > b.0);
+                if take {
+                    best_res = Some(cand);
                 }
             }
         }
     }
 
-    // Recompute exact total concrete layouts and exact coalesced `FlatClause`s!
-    let final_states = build_all_states(&base_st, &pinned_groups)?;
-    let new_total: u128 = final_states.iter().map(|st| count_layouts(st, ctx)).sum();
+    let (new_total, base_st, base_pe, base_pw, pinned_groups, final_states) = best_res?;
     if new_total <= combo.layouts {
         return None;
     }
@@ -13883,6 +13990,7 @@ fn extend_combination_fixed_lead(
     time_budget: Option<std::time::Duration>,
     node_budget: u64,
     tt_mb: usize,
+    dead_shapes: ShapeSet,
 ) -> Option<SingleDummyCombination> {
     let first_lead = combo.leads.first().copied()?;
     if !root.current_player().is_declarer_side() {
@@ -13922,7 +14030,7 @@ fn extend_combination_fixed_lead(
         states: states_after,
         clauses: combo.clauses.clone(),
     };
-    let ext = extend_combination_over_uncovered(
+    let ext = extend_combination_over_uncovered_with_dead(
         &root_after,
         ctx,
         target,
@@ -13931,6 +14039,7 @@ fn extend_combination_fixed_lead(
         time_budget,
         node_budget,
         tt_mb,
+        dead_shapes,
     )?;
     let mut pre_states: Vec<State> = Vec::with_capacity(ext.states.len());
     for st_after in &ext.states {
@@ -14039,7 +14148,10 @@ fn solve_symbolic_suitplay_core<F>(
 where
     F: FnMut(&SymbolicSuitPlayResult, bool, &str),
 {
-    use crate::dominance::{can_ever_make_fast, coalesce_flat_clauses, split_dd_region, FlatClause};
+    use crate::dominance::{
+        can_ever_make_fast, coalesce_flat_clauses, enumerate_concrete_layouts_exact,
+        sample_diverse_witnesses, split_dd_region_guided, FlatClause,
+    };
 
     let total_layouts = count_layouts(root, ctx);
     let empty_combo = SingleDummyCombination {
@@ -14179,7 +14291,7 @@ where
         tt_mb: cfg.tt_mb,
         max_nodes: Some(cfg.dd_win_node_budget),
         use_quick_tricks: true,
-        use_dd_upper_bound: false,
+        use_dd_upper_bound: true,
     });
     let mut dd_solver = DdSolver::new(cfg.tt_mb.clamp(4, 16));
     let dd_deadline = cfg.dd_time_budget.map(|d| std::time::Instant::now() + d);
@@ -14188,6 +14300,7 @@ where
     let mut heap = std::collections::BinaryHeap::new();
     let mut seq = 0u32;
     heap.push(TdSdQueueItem {
+        has_win_hint: true,
         weight: total_layouts,
         seq,
         state: *root,
@@ -14196,6 +14309,7 @@ where
     seq += 1;
 
     let mut raw_leaves: Vec<CoalescedSdBlock> = Vec::new();
+    let mut dead_shapes = ShapeSet::EMPTY;
     let mut dd_win_layouts = 0u128;
     let mut dd_dead_layouts = 0u128;
     let mut dd_unknown_layouts = 0u128;
@@ -14235,9 +14349,9 @@ where
         if !(item.seq == 0 && root_proven_not_100_pct) {
             let n_sh = st.valid_shapes.0.iter().map(|x| x.count_ones()).sum::<u32>();
             let eff_budget = if n_sh > 32 {
-                (cfg.dd_win_node_budget / 5).max(20_000)
+                (cfg.dd_win_node_budget / 2).max(60_000)
             } else if n_sh > 8 {
-                (cfg.dd_win_node_budget / 2).max(50_000)
+                (cfg.dd_win_node_budget * 3 / 4).max(80_000)
             } else {
                 cfg.dd_win_node_budget
             };
@@ -14254,30 +14368,80 @@ where
             }
         }
 
-        let mut witness_dead = false;
-        if let Some((ew, ww)) = st.extract_witness_layout(ctx) {
+        let mut w_win: Option<[SuitMask; 4]> = None;
+        let mut w_dead: Option<[SuitMask; 4]> = None;
+        let witnesses = sample_diverse_witnesses(&st, ctx, 4);
+        for (ew, ww) in witnesses {
             let dd = DdState::from_concrete(&st, ctx, ew, ww);
             dd_solver.reset_search_limits(Some(100_000));
             let (w_ok, _, _) = dd_solver.can_make_full(&dd, target);
-            if !dd_solver.aborted() && !w_ok {
-                witness_dead = true;
+            if !dd_solver.aborted() {
+                if w_ok {
+                    if w_win.is_none() {
+                        w_win = Some(ew);
+                    }
+                } else if w_dead.is_none() {
+                    w_dead = Some(ew);
+                }
+                if w_win.is_some() && w_dead.is_some() {
+                    break;
+                }
             }
         }
-        if witness_dead {
-            let (can_ever, ab) =
-                can_ever_make_fast(&st, ctx, target, cfg.dd_dead_node_budget, &mut dd_solver);
-            if !ab && !can_ever {
-                dd_dead_layouts += w;
-                continue;
+        // Only attempt dead certification if 0 sampled witnesses won (`w_win.is_none() && w_dead.is_some()`).
+        if w_win.is_none() && w_dead.is_some() {
+            if w <= 64 {
+                // Exact concrete DD enumeration for small dead-looking regions: certifies
+                // 100% DD-dead in 0 further splits, or finds a winning witness for guided splitting!
+                let layouts = enumerate_concrete_layouts_exact(&st, ctx, 65);
+                if layouts.len() as u128 == w {
+                    let mut any_aborted = false;
+                    for (ew, ww) in layouts {
+                        let dd = DdState::from_concrete(&st, ctx, ew, ww);
+                        dd_solver.reset_search_limits(Some(100_000));
+                        let (ok, _, _) = dd_solver.can_make_full(&dd, target);
+                        if dd_solver.aborted() {
+                            any_aborted = true;
+                            break;
+                        }
+                        if ok {
+                            w_win = Some(ew);
+                            break;
+                        }
+                    }
+                    if !any_aborted && w_win.is_none() {
+                        if explicit_pins_relative_to_root(&st, root, ctx) == ([0; 4], [0; 4]) {
+                            dead_shapes = dead_shapes.or(st.valid_shapes);
+                        }
+                        dd_dead_layouts += w;
+                        continue;
+                    }
+                }
+            } else {
+                let (can_ever, ab) =
+                    can_ever_make_fast(&st, ctx, target, cfg.dd_dead_node_budget, &mut dd_solver);
+                if !ab && !can_ever {
+                    if explicit_pins_relative_to_root(&st, root, ctx) == ([0; 4], [0; 4]) {
+                        dead_shapes = dead_shapes.or(st.valid_shapes);
+                    }
+                    dd_dead_layouts += w;
+                    continue;
+                }
             }
         }
 
-        if let Some((pred, left, right)) = split_dd_region(&st, ctx) {
+        let sep_pair = match (&w_win, &w_dead) {
+            (Some(win_e), Some(dead_e)) => Some((win_e, dead_e)),
+            _ => None,
+        };
+        let child_win_hint = w_win.is_some();
+        if let Some((pred, left, right)) = split_dd_region_guided(&st, ctx, sep_pair) {
             let wl = count_layouts(&left, ctx);
             let wr = count_layouts(&right, ctx);
             if wl > 0 && wr > 0 && wl + wr == w {
                 dd_splits_used += 1;
                 heap.push(TdSdQueueItem {
+                    has_win_hint: child_win_hint,
                     weight: wl,
                     seq,
                     state: left,
@@ -14285,6 +14449,7 @@ where
                 });
                 seq += 1;
                 heap.push(TdSdQueueItem {
+                    has_win_hint: child_win_hint,
                     weight: wr,
                     seq,
                     state: right,
@@ -14328,7 +14493,7 @@ where
         tt_mb: cfg.tt_mb,
         max_nodes: Some(flat_budget),
         use_quick_tricks: true,
-        use_dd_upper_bound: false,
+        use_dd_upper_bound: true,
     });
 
     let mut by_shape: HashMap<ShapeSet, Vec<CoalescedSdBlock>> = HashMap::new();
@@ -14415,7 +14580,9 @@ where
     // ---- Stage 3–5: Option A Pareto DP (+ Failure Splitting & Extension), Anytime Progressive ----
     let cards_left = ctx.cards_per_hand.saturating_sub(root.tricks_played);
     let dd_ceiling = total_layouts.saturating_sub(dd_dead_layouts);
-    let rounds: Vec<(u8, u64, u64, &'static str)> = if !anytime || cards_left <= 8 {
+    let tiny_full_dp = cards_left <= 10
+        && (total_layouts <= 1_000 || (total_layouts <= 5_000 && regions.len() <= 12));
+    let rounds: Vec<(u8, u64, u64, &'static str)> = if !anytime || cards_left <= 7 {
         vec![(
             if cards_left <= 8 {
                 u8::MAX
@@ -14426,33 +14593,74 @@ where
             cfg.dp_leaf_node_budget,
             "Finalizing…",
         )]
-    } else if cards_left <= 10 {
-        vec![
-            (0, 6_000_000, 250_000, "Refining alternatives…"),
-            (0, 20_000_000, 450_000, "Deepening 1-trick search…"),
-            (1, 24_000_000, 400_000, "Finalizing…"),
-        ]
+    } else if cards_left == 8 {
+        if regions.len() >= 2 {
+            vec![
+                (0, cfg.dp_node_budget.min(4_000_000), cfg.dp_leaf_node_budget.min(250_000), "Deepening exact search…"),
+                (u8::MAX, cfg.dp_node_budget, cfg.dp_leaf_node_budget, "Finalizing…"),
+            ]
+        } else {
+            vec![(u8::MAX, cfg.dp_node_budget, cfg.dp_leaf_node_budget, "Finalizing…")]
+        }
     } else {
-        vec![
-            (0, 6_000_000, 250_000, "Refining alternatives…"),
-            (0, 20_000_000, 450_000, "Finalizing…"),
-        ]
+        let r1_dp = cfg.dp_node_budget.min(6_000_000);
+        let r1_leaf = cfg.dp_leaf_node_budget.min(250_000);
+        let r2_dp = cfg.dp_node_budget.max(20_000_000);
+        let r2_leaf = cfg.dp_leaf_node_budget.max(500_000);
+        let r3_dp = cfg.dp_node_budget.max(24_000_000);
+        let r3_leaf = cfg.dp_leaf_node_budget.max(600_000);
+        let mut rs = vec![
+            (0, r1_dp, r1_leaf, "Refining alternatives…"),
+            (0, r2_dp, r2_leaf, "Deepening 1-trick search…"),
+            (1, r3_dp, r3_leaf, "Finalizing…"),
+        ];
+        // On 9–10c, add a monotonic deeper round AFTER Rounds 1–3:
+        // - Tiny-layout deals (`<= 1,000` layouts, or `<= 5,000` with `<= 12` regions) get exact full DP.
+        // - Compact deals (`<= 12` regions, or 9c with `<= 16` regions) get focused 2-trick DP.
+        if cards_left <= 10 {
+            if tiny_full_dp {
+                rs[2].3 = "Deepening exact search…";
+                rs.push((u8::MAX, cfg.dp_node_budget.max(24_000_000), r3_leaf, "Finalizing…"));
+            } else if regions.len() <= 12
+                || (cards_left == 9 && (regions.len() <= 16 || cfg.dp_node_budget >= 20_000_000))
+            {
+                rs[2].3 = "Deepening 2-trick search…";
+                rs.push((2, cfg.dp_node_budget.max(24_000_000), r3_leaf, "Finalizing…"));
+            }
+        }
+        rs
     };
+
+    // Reuse a single Solver (TT + `hint_tt`) across all Stage 3 rounds!
+    let mut dp_solver = Solver::new(SolveConfig {
+        tt_mb: cfg.tt_mb,
+        max_nodes: Some(cfg.dp_leaf_node_budget),
+        use_quick_tricks: true,
+        use_dd_upper_bound: true,
+    });
 
     let mut all_combos: Vec<SingleDummyCombination> = Vec::new();
     let mut best_combination = empty_combo.clone();
+    let mut best_raw_dp_layouts = 0u128;
+    let mut last_ext_leaf_budget = 0u64;
     let mut total_dp_nodes = 0u64;
     let mut last_dp_aborted = false;
     let mut last_pareto_front_size = 0usize;
     let mut last_pareto_best_layouts = 0u128;
     let mut last_extra_uncovered = 0u128;
     let mut last_failure_captures: Vec<FailureLeafCapture> = Vec::new();
+    let mut seen_aborted_moves: Vec<Card> = Vec::new();
 
     for (r_idx, &(r_max_dp_tricks, r_dp_budget, r_leaf_budget, next_label)) in
         rounds.iter().enumerate()
     {
-        // Skip Round 2 (higher-budget leaf pass) if Round 1 already finished with zero aborts!
-        if anytime && r_idx == 1 && r_max_dp_tricks == 0 && !last_dp_aborted {
+        // Skip Round 2 (higher-budget leaf pass) only if Round 1 had zero aborts AND didn't cap leaf budget!
+        if anytime
+            && r_idx == 1
+            && r_max_dp_tricks == 0
+            && !last_dp_aborted
+            && r_leaf_budget <= rounds[0].2
+        {
             continue;
         }
         let r_cfg = SymbolicSuitPlayConfig {
@@ -14461,40 +14669,74 @@ where
             max_dp_tricks: r_max_dp_tricks,
             ..cfg.clone()
         };
-        let seed_mask: Option<WorldBitSet> = if r_idx > 0 && best_combination.layouts > 0 {
-            let mut m = WorldBitSet::empty(regions.len());
-            for (i, r) in regions.iter().enumerate() {
-                let covered = r.state.valid_shapes.iter_ones().all(|s_idx| {
-                    best_combination.states.iter().any(|sb| {
-                        sb.valid_shapes.contains(s_idx)
-                            && (0..4).all(|s| {
-                                (sb.pinned_e[s] & !r.state.pinned_e[s]) == 0
-                                    && (sb.pinned_w[s] & !r.state.pinned_w[s]) == 0
-                            })
-                    })
-                });
-                if covered {
-                    m.set(i);
+
+        // For 1-trick / 2-trick DP on 9–11c, cap active regions so micro-regions don't blow up
+        // `diff_cards` / AND-branching (Stage 4/5 still sweeps ALL regions!).
+        let dp_regions: &[CoalescedSdBlock] =
+            if cards_left >= 9 && r_max_dp_tricks == 2 && regions.len() > 12 {
+                &regions[..12]
+            } else if cards_left >= 9 && r_max_dp_tricks == 1 && regions.len() > 16 {
+                &regions[..16]
+            } else {
+                &regions[..]
+            };
+
+        // For 1-trick DP on 11c OR 2-trick DP on 9–10c, focus on top candidate moves (top 4
+        // from prior rounds + aborted moves) so each candidate gets a generous node slice.
+        let mut focus_moves: Vec<Card> = Vec::new();
+        let cand_filter: Option<&[Card]> =
+            if (cards_left >= 11 && r_max_dp_tricks == 1) || r_max_dp_tricks == 2 {
+                let top_k = if r_max_dp_tricks == 2 { 4 } else { 3 };
+                for c in &all_combos {
+                    if let Some(&l0) = c.leads.first() {
+                        if !focus_moves.contains(&l0) {
+                            focus_moves.push(l0);
+                            if focus_moves.len() >= top_k {
+                                break;
+                            }
+                        }
+                    }
                 }
-            }
-            if !m.is_empty() {
-                Some(m)
+                for &am in &seen_aborted_moves {
+                    if !focus_moves.contains(&am) {
+                        focus_moves.push(am);
+                        if focus_moves.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+                if !focus_moves.is_empty() {
+                    Some(&focus_moves)
+                } else {
+                    None
+                }
             } else {
                 None
+            };
+
+        // Do NOT pass `seed_mask` from a prior lower-budget round into a deeper round:
+        // blocking regions inside `best_covered` prevented the winning move from re-seeding
+        // and expanding with the larger budget (e.g. #47)! Within each round, `best_covered`
+        // still updates dynamically across moves for fast complementary pruning.
+        let (combos, dp_nodes, dp_aborted, round_aborted_moves) =
+            run_symbolic_suitplay_dp_with_seed(
+                dp_regions,
+                ctx,
+                target,
+                total_layouts,
+                &r_cfg,
+                None,
+                &mut dp_solver,
+                cand_filter,
+            );
+        for am in round_aborted_moves {
+            if !seen_aborted_moves.contains(&am) {
+                seen_aborted_moves.push(am);
             }
-        } else {
-            None
-        };
-        let (combos, dp_nodes, dp_aborted) = run_symbolic_suitplay_dp_with_seed(
-            &regions,
-            ctx,
-            target,
-            total_layouts,
-            &r_cfg,
-            seed_mask,
-        );
+        }
         total_dp_nodes = total_dp_nodes.saturating_add(dp_nodes);
         last_dp_aborted = dp_aborted;
+        let round_top_raw = combos.first().map_or(0, |c| c.layouts);
         if !combos.is_empty() {
             last_pareto_front_size = combos.len();
             if combos[0].layouts > last_pareto_best_layouts {
@@ -14521,52 +14763,76 @@ where
         }
         all_combos.sort_by(|a, b| b.layouts.cmp(&a.layouts));
 
+        let raw_improved = round_top_raw > best_raw_dp_layouts;
+        if raw_improved {
+            best_raw_dp_layouts = round_top_raw;
+        }
         let best_improved = all_combos
             .first()
             .is_some_and(|top| top.layouts > best_combination.layouts);
-        if best_improved {
-            best_combination = all_combos[0].clone();
+        let budget_upgraded =
+            r_leaf_budget > last_ext_leaf_budget && best_combination.layouts < dd_ceiling;
+        if best_improved || raw_improved || budget_upgraded {
+            if best_improved {
+                best_combination = all_combos[0].clone();
+            }
+            let prev_best = best_combination.clone();
+            let seed_for_ext = if best_improved {
+                best_combination.clone()
+            } else if raw_improved {
+                all_combos.first().cloned().unwrap_or_else(|| best_combination.clone())
+            } else {
+                best_combination.clone()
+            };
+            let mut candidate_best = seed_for_ext;
 
             // Stage 4: Split Failure Leaves & Capture Compatible Sub-Leaves
-            let (upgraded, failure_captures) = if best_combination.layouts > 0 {
+            let (upgraded, failure_captures) = if candidate_best.layouts > 0 {
                 capture_failure_leaves_by_splitting(
                     root,
                     ctx,
                     target,
                     total_layouts,
                     &regions,
-                    &best_combination,
+                    &candidate_best,
                     &r_cfg,
                 )
             } else {
                 (None, Vec::new())
             };
             if let Some(better) = upgraded {
-                best_combination = better;
+                candidate_best = better;
             }
-            last_failure_captures = failure_captures;
 
             // Stage 5: Play Out / Extend Winning Line Over ALL Remaining Uncovered Layouts
-            let pre_s5_layouts = best_combination.layouts;
-            if best_combination.layouts > 0 && best_combination.layouts < total_layouts {
+            let pre_s5_layouts = candidate_best.layouts;
+            if candidate_best.layouts > 0 && candidate_best.layouts < total_layouts {
                 let ext_time = r_cfg
                     .dp_time_budget
                     .map(|d| d.mul_f64(0.4).max(std::time::Duration::from_secs(4)));
                 let ext_budget = r_cfg.dp_leaf_node_budget.max(300_000);
-                if let Some(extended) = extend_combination_over_uncovered(
+                last_ext_leaf_budget = r_leaf_budget;
+                if let Some(extended) = extend_combination_over_uncovered_with_dead(
                     root,
                     ctx,
                     target,
                     total_layouts,
-                    &best_combination,
+                    &candidate_best,
                     ext_time,
                     ext_budget,
                     r_cfg.tt_mb,
+                    dead_shapes,
                 ) {
-                    best_combination = extended;
+                    candidate_best = extended;
                 }
             }
-            last_extra_uncovered = best_combination.layouts.saturating_sub(pre_s5_layouts);
+            if candidate_best.layouts > prev_best.layouts {
+                last_extra_uncovered = candidate_best.layouts.saturating_sub(pre_s5_layouts);
+                last_failure_captures = failure_captures;
+                best_combination = candidate_best;
+            } else {
+                best_combination = prev_best;
+            }
         }
 
         let mut alt_combinations = select_pareto_alts(&best_combination, all_combos.clone());
@@ -14604,6 +14870,7 @@ where
                         ext_time,
                         ext_budget,
                         r_cfg.tt_mb,
+                        dead_shapes,
                     ) {
                         if ext.layouts > best_combination.layouts {
                             let old_best = std::mem::replace(&mut best_combination, ext);
@@ -15288,6 +15555,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
 
                 // Initialize persistent Stage 1 DD heap with `root`.
                 self.dd_heap.push(TdSdQueueItem {
+                    has_win_hint: true,
                     weight: self.total_layouts,
                     seq: self.dd_seq,
                     state: self.root,
@@ -15385,6 +15653,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                             self.dd_splits_used += 1;
                             splits_this_step += 1;
                             self.dd_heap.push(TdSdQueueItem {
+                                has_win_hint: true,
                                 weight: wl,
                                 seq: self.dd_seq,
                                 state: left,
@@ -15392,6 +15661,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                             });
                             self.dd_seq += 1;
                             self.dd_heap.push(TdSdQueueItem {
+                                has_win_hint: true,
                                 weight: wr,
                                 seq: self.dd_seq,
                                 state: right,

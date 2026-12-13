@@ -321,7 +321,12 @@ fn order_moves_optimistic(
             } else if Some(c.suit()) == ctx.trump {
                 300 + c.rank() as i32
             } else {
-                c.rank() as i32
+                // Non-trump discards: when defending (`prefer_strong`), prefer pitching LOW cards!
+                if prefer_strong {
+                    100 - c.rank() as i32
+                } else {
+                    c.rank() as i32
+                }
             }
         } else {
             c.rank() as i32 * 4
@@ -778,6 +783,130 @@ pub fn can_ever_make_fast(
     can_ever_make_fast_inner(state, ctx, target, node_budget, &mut nodes, &mut memo, dd_solver)
 }
 
+/// Exact universal lower bound on EW's unavoidable trump tricks across ALL `L ∈ S(state)`.
+/// 100% sound for existential `can_ever_make_fast`: returns `k` only if EVERY concrete layout
+/// in `state` gives EW at least `k` tricks.
+#[inline]
+fn universal_min_ew_trump_tricks(state: &State, ctx: &RootContext) -> u8 {
+    let Some(tr) = ctx.trump else {
+        return 0;
+    };
+    let ti = tr.index();
+    let opp_t = state.pinned_e[ti] | state.pinned_w[ti] | state.floating[ti];
+    if opp_t == 0 {
+        return 0;
+    }
+    let total_opp_t = opp_t.count_ones() as u8;
+    let ns_t = state.ns_cards[0][ti] | state.ns_cards[1][ti];
+
+    // Minimum over active shapes of max(east_rem_trumps, west_rem_trumps).
+    let mut min_max_def_t = u8::MAX;
+    for k in 0..=ctx.opp_counts[ti] {
+        if !state.valid_shapes.and(ctx.mask_eq[ti][k as usize]).is_empty() {
+            let e_rem = k.saturating_sub(state.played_e[ti]);
+            let w_rem = (ctx.opp_counts[ti] - k).saturating_sub(state.played_w[ti]);
+            let mx = e_rem.max(w_rem);
+            if mx < min_max_def_t {
+                min_max_def_t = mx;
+            }
+        }
+    }
+    if min_max_def_t == u8::MAX {
+        return 0;
+    }
+
+    let mut min_ew = 0u8;
+    let mut tmp = opp_t;
+    while tmp != 0 {
+        let r = tmp.trailing_zeros() as u8;
+        tmp &= tmp - 1;
+        let ge_mask = (!((1u16 << r) - 1)) & 0x1FFF;
+        let gt_mask = if r >= 12 {
+            0
+        } else {
+            (!((1u16 << (r + 1)) - 1)) & 0x1FFF
+        };
+        let opp_ge = (opp_t & ge_mask).count_ones() as u8;
+        let ns_gt = (ns_t & gt_mask).count_ones() as u8;
+        let p_ge = opp_ge
+            .saturating_sub(total_opp_t.saturating_sub(min_max_def_t))
+            .max((state.pinned_e[ti] & ge_mask).count_ones() as u8)
+            .max((state.pinned_w[ti] & ge_mask).count_ones() as u8);
+        min_ew = min_ew.max(p_ge.saturating_sub(ns_gt));
+    }
+
+    // Top opponent trumps strictly above all NS trumps: at least ceil(h/2) sit in one hand.
+    let h = if ns_t == 0 {
+        total_opp_t
+    } else {
+        let top_ns = 15 - ns_t.leading_zeros() as u8;
+        let gt_mask = if top_ns >= 12 {
+            0
+        } else {
+            (!((1u16 << (top_ns + 1)) - 1)) & 0x1FFF
+        };
+        (opp_t & gt_mask).count_ones() as u8
+    };
+    min_ew = min_ew.max((h + 1) / 2);
+    min_ew
+}
+
+/// Minimum remaining cards `player` (East or West) holds in suit `s` across all `shapes`.
+#[inline]
+fn min_rem_len_for_shapes(
+    state: &State,
+    ctx: &RootContext,
+    shapes: ShapeSet,
+    player: Player,
+    s: usize,
+) -> u8 {
+    let mut mn = u8::MAX;
+    for k in 0..=ctx.opp_counts[s] {
+        if !shapes.and(ctx.mask_eq[s][k as usize]).is_empty() {
+            let rem_s = if player == Player::East {
+                k.saturating_sub(state.played_e[s])
+            } else {
+                (ctx.opp_counts[s] - k).saturating_sub(state.played_w[s])
+            };
+            if rem_s < mn {
+                mn = rem_s;
+            }
+        }
+    }
+    if mn == u8::MAX { 0 } else { mn }
+}
+
+/// Keeps the lowest `n` set bits of `mask`.
+#[inline]
+fn lowest_n_bits(mut mask: u16, n: u8) -> u16 {
+    let mut out = 0u16;
+    for _ in 0..n {
+        if mask == 0 {
+            break;
+        }
+        let lsb = mask & mask.wrapping_neg();
+        out |= lsb;
+        mask ^= lsb;
+    }
+    out
+}
+
+/// Keeps the highest `n` set bits of `mask`.
+#[inline]
+fn highest_n_bits(mut mask: u16, n: u8) -> u16 {
+    let mut out = 0u16;
+    for _ in 0..n {
+        if mask == 0 {
+            break;
+        }
+        let r = 15 - mask.leading_zeros() as u8;
+        let bit = 1u16 << r;
+        out |= bit;
+        mask ^= bit;
+    }
+    out
+}
+
 fn can_ever_make_fast_inner(
     state: &State,
     ctx: &RootContext,
@@ -819,10 +948,11 @@ fn can_ever_make_fast_inner(
                 return (true, false);
             }
         }
-        // NOTE: Do NOT prune with `quick_tricks_ew_with_ranks` here! `quick_tricks_ew` is an
-        // existential worst-case bound ("there exists a layout in `state` where EW wins `qt`"),
-        // which is sound for universal `Solver::can_make` (∀ layouts) but UNSOUND for existential
-        // `can_ever_make_fast` (∃ layout).
+        // O(1) 100%-universal unavoidable trump-loser lower bound on EW tricks!
+        let min_ew_t = universal_min_ew_trump_tricks(state, ctx);
+        if rem.saturating_sub(min_ew_t) < need_rem {
+            return (false, false);
+        }
         let key = OptimisticKey {
             lead: state.lead,
             ns_cards: state.ns_cards,
@@ -872,36 +1002,49 @@ fn can_ever_make_fast_inner(
         }
         (found, any_aborted)
     } else {
+        // ---- Covering-Set Defender Search (100% Sound!) ----
+        // At a defender node, ANY set `C` guaranteed to intersect `Legal_p(state, L)` for every
+        // concrete layout `L ∈ S(state)` is a valid cover: if EVERY representative `d ∈ C`
+        // returns `(false, false)`, then `state` is 100% proven DD-dead!
         let pinned = if player == Player::East {
             state.pinned_e
         } else {
             state.pinned_w
         };
-        let mut gp_masks = [0u16; 4];
-        if let Some(led_s) = state.led_suit() {
-            let ls = led_s.index();
-            if pinned[ls] != 0 {
-                gp_masks[ls] = pinned[ls];
-            } else if state.floating[ls] == 0 {
-                gp_masks = pinned;
-            }
-        } else {
-            gp_masks = pinned;
-        }
+        let pinned_cnt: u8 = pinned.iter().map(|m| m.count_ones() as u8).sum();
+        let need_float = rem.saturating_sub(pinned_cnt);
 
-        let mut gp_moves = Vec::with_capacity(16);
-        for s in 0..4 {
-            if gp_masks[s] != 0 {
-                push_pinned_equiv(state, s, gp_masks[s], &mut gp_moves);
-            }
-        }
+        // Memoize per-move outcomes at this node so no card is searched twice across covers.
+        let mut known_true = [0u16; 4];
+        let mut known_false = [0u16; 4];
+        let mut any_aborted = false;
 
-        if !gp_moves.is_empty() {
-            order_moves_optimistic(state, ctx, &mut gp_moves, true);
-            let mut any_aborted = false;
-            let mut refuted = false;
-            for &c in &gp_moves {
+        let eval_cover = |cover: &[Card],
+                              known_true: &mut [u16; 4],
+                              known_false: &mut [u16; 4],
+                              any_aborted: &mut bool,
+                              nodes: &mut u64,
+                              memo: &mut HashMap<OptimisticKey, bool>,
+                              dd_solver: &mut DdSolver|
+         -> bool {
+            if cover.is_empty() {
+                return false;
+            }
+            for &c in cover {
+                if (known_true[c.suit_idx()] & c.bit()) != 0 {
+                    return false;
+                }
+            }
+            for &c in cover {
+                if (known_false[c.suit_idx()] & c.bit()) != 0 {
+                    continue;
+                }
+                if *nodes >= node_budget {
+                    *any_aborted = true;
+                    return false;
+                }
                 let Some(next) = state.apply_move(ctx, c) else {
+                    known_false[c.suit_idx()] |= c.bit();
                     continue;
                 };
                 let (ok, ab) = can_ever_make_fast_inner(
@@ -914,47 +1057,495 @@ fn can_ever_make_fast_inner(
                     dd_solver,
                 );
                 if ab {
-                    any_aborted = true;
-                    continue;
+                    *any_aborted = true;
+                    return false;
                 }
-                if !ok {
+                if ok {
+                    known_true[c.suit_idx()] |= c.bit();
+                    return false;
+                }
+                known_false[c.suit_idx()] |= c.bit();
+            }
+            true // EVERY rep in this valid cover returned `(false, false)` -> 100% DD-dead!
+        };
+
+        // Helper: collapse a subset of `pinned[s]` (partner holds NONE of `pinned[s]`, so
+        // `push_pinned_equiv` is 100% exact!).
+        let push_pin_reps = |s: usize, mask: u16, out: &mut Vec<Card>| {
+            if mask == 0 {
+                return;
+            }
+            if state.cond_card.is_none() {
+                push_pinned_equiv(state, s, mask, out);
+            } else {
+                let mut m = mask;
+                while m != 0 {
+                    let r = m.trailing_zeros() as u8;
+                    m &= m - 1;
+                    out.push(Card::new(Suit::from_usize(s), r));
+                }
+            }
+        };
+
+        // Helper: collapse a subset of `state.floating[s]` by touching equivalence runs.
+        // CRITICAL SOUNDNESS: when `state.trick_len <= 1`, partner has NOT played yet and
+        // may hold cards from the SAME floating run (`partner_can_compare == true`!), so
+        // playing the top vs bottom of a run changes WHICH defender wins the trick!
+        // Emit `{run_top, run_second_lowest, run_last}` (at most 3 cards per run) when
+        // `trick_len <= 1`, and 1 rep per run when `trick_len >= 2`.
+        let push_subset_reps = |s: usize, mask: u16, out: &mut Vec<Card>| {
+            if mask == 0 {
+                return;
+            }
+            if state.cond_card.is_some() {
+                let mut m = mask;
+                while m != 0 {
+                    let r = m.trailing_zeros() as u8;
+                    m &= m - 1;
+                    out.push(Card::new(Suit::from_usize(s), r));
+                }
+                return;
+            }
+            if state.trick_len >= 2 {
+                push_pinned_equiv(state, s, mask, out);
+                return;
+            }
+            let suit = Suit::from_usize(s);
+            let mut live = state.live_cards_in_suit(s);
+            let mut run_len = 0u8;
+            let mut run_top = 0u8;
+            let mut run_second_low = 0u8;
+            let mut run_last = 0u8;
+            let flush = |run_len: u8,
+                         run_top: u8,
+                         run_second_low: u8,
+                         run_last: u8,
+                         out: &mut Vec<Card>| {
+                if run_len == 0 {
+                    return;
+                }
+                out.push(Card::new(suit, run_last));
+                if run_len >= 2 {
+                    out.push(Card::new(suit, run_top));
+                }
+                if run_len >= 3 && run_second_low != run_top && run_second_low != run_last {
+                    out.push(Card::new(suit, run_second_low));
+                }
+            };
+            while live != 0 {
+                let r = top_rank(live);
+                let bit = 1u16 << r;
+                live &= !bit;
+                if (mask & bit) != 0 {
+                    if run_len == 0 {
+                        run_top = r;
+                    } else {
+                        run_second_low = run_last;
+                    }
+                    run_last = r;
+                    run_len += 1;
+                } else {
+                    flush(run_len, run_top, run_second_low, run_last, out);
+                    run_len = 0;
+                }
+            }
+            flush(run_len, run_top, run_second_low, run_last, out);
+        };
+
+        let mut refuted = false;
+        let led_suit = state.led_suit();
+
+        if let Some(ls_enum) = led_suit {
+            let ls = ls_enum.index();
+            let min_ls = min_rem_len_for_shapes(state, ctx, state.valid_shapes, player, ls);
+            let must_follow = pinned[ls] != 0 || min_ls >= 1;
+            let guaranteed_void = pinned[ls] == 0 && state.floating[ls] == 0;
+
+            if must_follow {
+                // Case 1: Following suit guaranteed!
+                // 1a. Singleton covers from `pinned[ls]`
+                let mut pin_moves = Vec::with_capacity(8);
+                push_pin_reps(ls, pinned[ls], &mut pin_moves);
+                order_moves_optimistic(state, ctx, &mut pin_moves, true);
+                for &c in &pin_moves {
+                    if eval_cover(
+                        &[c],
+                        &mut known_true,
+                        &mut known_false,
+                        &mut any_aborted,
+                        nodes,
+                        memo,
+                        dd_solver,
+                    ) {
+                        refuted = true;
+                        break;
+                    }
+                }
+                // 1b. Pigeonhole covers in `floating[ls]` when `min_float(ls) >= 1`
+                if !refuted && state.floating[ls] != 0 {
+                    let k_fl = min_ls.saturating_sub(pinned[ls].count_ones() as u8);
+                    let m_fl = state.floating[ls].count_ones() as u8;
+                    if k_fl >= 1 && m_fl >= k_fl {
+                        let cov_sz = m_fl - k_fl + 1;
+                        let mut c_low = Vec::with_capacity(8);
+                        push_subset_reps(ls, lowest_n_bits(state.floating[ls], cov_sz), &mut c_low);
+                        if eval_cover(
+                            &c_low,
+                            &mut known_true,
+                            &mut known_false,
+                            &mut any_aborted,
+                            nodes,
+                            memo,
+                            dd_solver,
+                        ) {
+                            refuted = true;
+                        } else if k_fl >= 2 {
+                            let mut c_high = Vec::with_capacity(8);
+                            push_subset_reps(
+                                ls,
+                                highest_n_bits(state.floating[ls], cov_sz),
+                                &mut c_high,
+                            );
+                            if eval_cover(
+                                &c_high,
+                                &mut known_true,
+                                &mut known_false,
+                                &mut any_aborted,
+                                nodes,
+                                memo,
+                                dd_solver,
+                            ) {
+                                refuted = true;
+                            }
+                        }
+                    }
+                }
+            } else if guaranteed_void {
+                // Case 2b: Guaranteed void in `ls` (discard or ruff).
+                let mut pin_moves = Vec::with_capacity(12);
+                for s in 0..4 {
+                    push_pin_reps(s, pinned[s], &mut pin_moves);
+                }
+                order_moves_optimistic(state, ctx, &mut pin_moves, true);
+                for &c in &pin_moves {
+                    if eval_cover(
+                        &[c],
+                        &mut known_true,
+                        &mut known_false,
+                        &mut any_aborted,
+                        nodes,
+                        memo,
+                        dd_solver,
+                    ) {
+                        refuted = true;
+                        break;
+                    }
+                }
+                // Per-suit pigeonhole low-discard covers
+                if !refuted {
+                    for s in 0..4 {
+                        if state.floating[s] == 0 {
+                            continue;
+                        }
+                        let min_s =
+                            min_rem_len_for_shapes(state, ctx, state.valid_shapes, player, s);
+                        let k_fl = min_s.saturating_sub(pinned[s].count_ones() as u8);
+                        let m_fl = state.floating[s].count_ones() as u8;
+                        if k_fl >= 1 && m_fl >= k_fl {
+                            let cov_sz = m_fl - k_fl + 1;
+                            let mut c_low = Vec::with_capacity(8);
+                            push_subset_reps(
+                                s,
+                                lowest_n_bits(state.floating[s], cov_sz),
+                                &mut c_low,
+                            );
+                            if eval_cover(
+                                &c_low,
+                                &mut known_true,
+                                &mut known_false,
+                                &mut any_aborted,
+                                nodes,
+                                memo,
+                                dd_solver,
+                            ) {
+                                refuted = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Cross-suit safe-discard cover `C_safe = Floating \ top(need_float - 1)`
+                if !refuted && need_float >= 1 {
+                    let mut all_fl: Vec<(bool, u8, usize)> = Vec::with_capacity(26);
+                    for s in 0..4 {
+                        let is_tr = ctx.trump.map_or(false, |t| t.index() == s);
+                        let mut m = state.floating[s];
+                        while m != 0 {
+                            let r = m.trailing_zeros() as u8;
+                            m &= m - 1;
+                            all_fl.push((is_tr, r, s));
+                        }
+                    }
+                    if all_fl.len() >= need_float as usize {
+                        all_fl.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                        let skip = (need_float as usize).saturating_sub(1);
+                        let mut safe_masks = [0u16; 4];
+                        for &(_, r, s) in all_fl.iter().skip(skip) {
+                            safe_masks[s] |= 1u16 << r;
+                        }
+                        let mut c_safe = Vec::with_capacity(16);
+                        for s in 0..4 {
+                            push_subset_reps(s, safe_masks[s], &mut c_safe);
+                        }
+                        if eval_cover(
+                            &c_safe,
+                            &mut known_true,
+                            &mut known_false,
+                            &mut any_aborted,
+                            nodes,
+                            memo,
+                            dd_solver,
+                        ) {
+                            refuted = true;
+                        }
+                    }
+                }
+            } else {
+                // Case 3: Uncertain void (`pinned[ls] == 0`, `floating[ls] != 0`, `min_ls == 0`).
+                // First test all equiv reps of `floating[ls]`; if ANY succeeds, return immediately!
+                let mut fl_ls = Vec::with_capacity(8);
+                push_subset_reps(ls, state.floating[ls], &mut fl_ls);
+                let follow_dead = eval_cover(
+                    &fl_ls,
+                    &mut known_true,
+                    &mut known_false,
+                    &mut any_aborted,
+                    nodes,
+                    memo,
+                    dd_solver,
+                );
+                if follow_dead {
+                    // Following suit is 100% dead! Now test covers valid on `void_shapes`!
+                    let void_k = if player == Player::East {
+                        state.played_e[ls] as usize
+                    } else {
+                        ctx.opp_counts[ls].saturating_sub(state.played_w[ls]) as usize
+                    };
+                    let void_shapes = if void_k <= ctx.opp_counts[ls] as usize {
+                        state.valid_shapes.and(ctx.mask_eq[ls][void_k])
+                    } else {
+                        ShapeSet::EMPTY
+                    };
+                    if void_shapes.is_empty() {
+                        refuted = true;
+                    } else {
+                        // 3a. Singleton `pinned[s]` for `s != ls`
+                        let mut pin_moves = Vec::with_capacity(12);
+                        for s in 0..4 {
+                            if s != ls {
+                                push_pin_reps(s, pinned[s], &mut pin_moves);
+                            }
+                        }
+                        order_moves_optimistic(state, ctx, &mut pin_moves, true);
+                        for &c in &pin_moves {
+                            if eval_cover(
+                                &[c],
+                                &mut known_true,
+                                &mut known_false,
+                                &mut any_aborted,
+                                nodes,
+                                memo,
+                                dd_solver,
+                            ) {
+                                refuted = true;
+                                break;
+                            }
+                        }
+                        // 3b. Per-suit `C_low(s)` for `s != ls` over `void_shapes`
+                        if !refuted {
+                            for s in 0..4 {
+                                if s == ls || state.floating[s] == 0 {
+                                    continue;
+                                }
+                                let min_s =
+                                    min_rem_len_for_shapes(state, ctx, void_shapes, player, s);
+                                let k_fl = min_s.saturating_sub(pinned[s].count_ones() as u8);
+                                let m_fl = state.floating[s].count_ones() as u8;
+                                if k_fl >= 1 && m_fl >= k_fl {
+                                    let cov_sz = m_fl - k_fl + 1;
+                                    let mut c_low = Vec::with_capacity(8);
+                                    push_subset_reps(
+                                        s,
+                                        lowest_n_bits(state.floating[s], cov_sz),
+                                        &mut c_low,
+                                    );
+                                    if eval_cover(
+                                        &c_low,
+                                        &mut known_true,
+                                        &mut known_false,
+                                        &mut any_aborted,
+                                        nodes,
+                                        memo,
+                                        dd_solver,
+                                    ) {
+                                        refuted = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        // 3c. Cross-suit safe-discard cover over `Floating_{!= ls}`
+                        if !refuted && need_float >= 1 {
+                            let mut other_fl: Vec<(bool, u8, usize)> = Vec::with_capacity(26);
+                            for s in 0..4 {
+                                if s == ls {
+                                    continue;
+                                }
+                                let is_tr = ctx.trump.map_or(false, |t| t.index() == s);
+                                let mut m = state.floating[s];
+                                while m != 0 {
+                                    let r = m.trailing_zeros() as u8;
+                                    m &= m - 1;
+                                    other_fl.push((is_tr, r, s));
+                                }
+                            }
+                            if other_fl.len() >= need_float as usize {
+                                other_fl.sort_unstable_by(|a, b| {
+                                    b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+                                });
+                                let skip = (need_float as usize).saturating_sub(1);
+                                let mut safe_masks = [0u16; 4];
+                                for &(_, r, s) in other_fl.iter().skip(skip) {
+                                    safe_masks[s] |= 1u16 << r;
+                                }
+                                let mut c_safe = Vec::with_capacity(16);
+                                for s in 0..4 {
+                                    push_subset_reps(s, safe_masks[s], &mut c_safe);
+                                }
+                                if eval_cover(
+                                    &c_safe,
+                                    &mut known_true,
+                                    &mut known_false,
+                                    &mut any_aborted,
+                                    nodes,
+                                    memo,
+                                    dd_solver,
+                                ) {
+                                    refuted = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Case 2a: Defender on lead (`led_suit == None`).
+            let mut pin_moves = Vec::with_capacity(12);
+            for s in 0..4 {
+                push_pin_reps(s, pinned[s], &mut pin_moves);
+            }
+            order_moves_optimistic(state, ctx, &mut pin_moves, true);
+            for &c in &pin_moves {
+                if eval_cover(
+                    &[c],
+                    &mut known_true,
+                    &mut known_false,
+                    &mut any_aborted,
+                    nodes,
+                    memo,
+                    dd_solver,
+                ) {
                     refuted = true;
                     break;
                 }
             }
-            (!refuted, !refuted && any_aborted)
-        } else {
-            let mut moves = Vec::with_capacity(16);
-            state.legal_moves_equiv(ctx, &mut moves);
-            order_moves_optimistic(state, ctx, &mut moves, false);
-
-            let mut any_aborted = false;
-            let mut found = false;
-            for &c in &moves {
-                let Some(next) = state.apply_move(ctx, c) else {
-                    continue;
-                };
-                let (ok, ab) = can_ever_make_fast_inner(
-                    &next,
-                    ctx,
-                    target,
-                    node_budget,
-                    nodes,
-                    memo,
-                    dd_solver,
-                );
-                if ab {
-                    any_aborted = true;
-                    found = true;
-                    break;
-                }
-                if ok {
-                    found = true;
-                    break;
+            // Per-suit pigeonhole covers when leading
+            if !refuted {
+                for s in 0..4 {
+                    if state.floating[s] == 0 {
+                        continue;
+                    }
+                    let min_s = min_rem_len_for_shapes(state, ctx, state.valid_shapes, player, s);
+                    let k_fl = min_s.saturating_sub(pinned[s].count_ones() as u8);
+                    let m_fl = state.floating[s].count_ones() as u8;
+                    if k_fl >= 1 && m_fl >= k_fl {
+                        let cov_sz = m_fl - k_fl + 1;
+                        let mut c_low = Vec::with_capacity(8);
+                        push_subset_reps(s, lowest_n_bits(state.floating[s], cov_sz), &mut c_low);
+                        if eval_cover(
+                            &c_low,
+                            &mut known_true,
+                            &mut known_false,
+                            &mut any_aborted,
+                            nodes,
+                            memo,
+                            dd_solver,
+                        ) {
+                            refuted = true;
+                            break;
+                        }
+                        if k_fl >= 2 {
+                            let mut c_high = Vec::with_capacity(8);
+                            push_subset_reps(
+                                s,
+                                highest_n_bits(state.floating[s], cov_sz),
+                                &mut c_high,
+                            );
+                            if eval_cover(
+                                &c_high,
+                                &mut known_true,
+                                &mut known_false,
+                                &mut any_aborted,
+                                nodes,
+                                memo,
+                                dd_solver,
+                            ) {
+                                refuted = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
-            (found, any_aborted)
+            // Cross-suit cover over all floating cards when `need_float >= 1`
+            if !refuted && need_float >= 1 {
+                let mut all_fl: Vec<(bool, u8, usize)> = Vec::with_capacity(26);
+                for s in 0..4 {
+                    let is_tr = ctx.trump.map_or(false, |t| t.index() == s);
+                    let mut m = state.floating[s];
+                    while m != 0 {
+                        let r = m.trailing_zeros() as u8;
+                        m &= m - 1;
+                        all_fl.push((is_tr, r, s));
+                    }
+                }
+                if all_fl.len() >= need_float as usize {
+                    all_fl.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                    let skip = (need_float as usize).saturating_sub(1);
+                    let mut safe_masks = [0u16; 4];
+                    for &(_, r, s) in all_fl.iter().skip(skip) {
+                        safe_masks[s] |= 1u16 << r;
+                    }
+                    let mut c_safe = Vec::with_capacity(16);
+                    for s in 0..4 {
+                        push_subset_reps(s, safe_masks[s], &mut c_safe);
+                    }
+                    if eval_cover(
+                        &c_safe,
+                        &mut known_true,
+                        &mut known_false,
+                        &mut any_aborted,
+                        nodes,
+                        memo,
+                        dd_solver,
+                    ) {
+                        refuted = true;
+                    }
+                }
+            }
         }
+
+        (!refuted, !refuted && any_aborted)
     };
 
     if !aborted {
@@ -1835,6 +2426,226 @@ fn is_isolated_floating(state: &State, c: Card) -> bool {
 /// Splits `state` into `(pred, left, right)` where `left` satisfies `pred`, `right` satisfies `!pred`,
 /// and `count_layouts(left) + count_layouts(right) == count_layouts(state)`.
 pub(crate) fn split_dd_region(state: &State, ctx: &RootContext) -> Option<(DdSplitPred, State, State)> {
+    split_dd_region_guided(state, ctx, None)
+}
+
+/// Enumerates all concrete `(east, west)` layouts in `state` in O(count_layouts(state)) time
+/// (only call when `count_layouts(state, ctx) <= cap`).
+pub(crate) fn enumerate_concrete_layouts_exact(
+    state: &State,
+    ctx: &RootContext,
+    cap: usize,
+) -> Vec<([SuitMask; 4], [SuitMask; 4])> {
+    fn gen_suit_masks(cards: &[u8], choose: usize, start: usize, cur: u16, out: &mut Vec<u16>, cap: usize) {
+        if out.len() >= cap {
+            return;
+        }
+        if choose == 0 {
+            out.push(cur);
+            return;
+        }
+        if start + choose > cards.len() {
+            return;
+        }
+        for i in start..=(cards.len() - choose) {
+            gen_suit_masks(cards, choose - 1, i + 1, cur | (1u16 << cards[i]), out, cap);
+            if out.len() >= cap {
+                return;
+            }
+        }
+    }
+
+    let mut fl_ranks: [Vec<u8>; 4] = Default::default();
+    for s in 0..4 {
+        let mut fl = state.floating[s];
+        while fl != 0 {
+            let r = fl.trailing_zeros() as u8;
+            fl &= fl - 1;
+            fl_ranks[s].push(r);
+        }
+    }
+
+    let mut out = Vec::new();
+    for s_idx in state.valid_shapes.iter_ones() {
+        let sh = ctx.shapes[s_idx];
+        let mut need = [0usize; 4];
+        let mut feasible = true;
+        for s in 0..4 {
+            let have_e = state.played_e[s] + state.pinned_e[s].count_ones() as u8;
+            if sh[s] < have_e {
+                feasible = false;
+                break;
+            }
+            let n = (sh[s] - have_e) as usize;
+            if n > fl_ranks[s].len() {
+                feasible = false;
+                break;
+            }
+            need[s] = n;
+        }
+        if !feasible {
+            continue;
+        }
+        let mut suit_choices: [Vec<u16>; 4] = Default::default();
+        for s in 0..4 {
+            gen_suit_masks(&fl_ranks[s], need[s], 0, 0, &mut suit_choices[s], cap);
+        }
+        for &m0 in &suit_choices[0] {
+            for &m1 in &suit_choices[1] {
+                for &m2 in &suit_choices[2] {
+                    for &m3 in &suit_choices[3] {
+                        let e_add = [m0, m1, m2, m3];
+                        let mut east = state.pinned_e;
+                        let mut west = state.pinned_w;
+                        for s in 0..4 {
+                            east[s] |= e_add[s];
+                            west[s] |= state.floating[s] & !e_add[s];
+                        }
+                        out.push((east, west));
+                        if out.len() >= cap {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Samples up to `max_k` diverse concrete `(east, west)` witnesses from `state`
+/// (varying both shapes and high-vs-low floating card allocations).
+pub(crate) fn sample_diverse_witnesses(
+    state: &State,
+    ctx: &RootContext,
+    max_k: usize,
+) -> Vec<([SuitMask; 4], [SuitMask; 4])> {
+    let mut out: Vec<([SuitMask; 4], [SuitMask; 4])> = Vec::with_capacity(max_k);
+    if max_k == 0 {
+        return out;
+    }
+    let shapes: Vec<usize> = state.valid_shapes.iter_ones().collect();
+    if shapes.is_empty() {
+        return out;
+    }
+    // Helper to build a concrete layout for shape `s_idx` using allocation mode `mode` (0..4).
+    let build_for = |s_idx: usize, mode: usize| -> Option<([SuitMask; 4], [SuitMask; 4])> {
+        let sh = ctx.shapes[s_idx];
+        let mut east = state.pinned_e;
+        let mut west = state.pinned_w;
+        for s in 0..4 {
+            let have_e = state.played_e[s] + state.pinned_e[s].count_ones() as u8;
+            if sh[s] < have_e {
+                return None;
+            }
+            let need = (sh[s] - have_e) as usize;
+            let mut ranks = Vec::new();
+            let mut fl = state.floating[s];
+            while fl != 0 {
+                let r = fl.trailing_zeros() as u8;
+                fl &= fl - 1;
+                ranks.push(r);
+            }
+            if need > ranks.len() {
+                return None;
+            }
+            // mode 0: East gets lowest; mode 1: East gets highest;
+            // mode 2: alternating (even indices to East); mode 3: alternating (odd indices to East)
+            let mut e_mask = 0u16;
+            match mode {
+                0 => {
+                    for &r in ranks.iter().take(need) {
+                        e_mask |= 1u16 << r;
+                    }
+                }
+                1 => {
+                    for &r in ranks.iter().rev().take(need) {
+                        e_mask |= 1u16 << r;
+                    }
+                }
+                2 => {
+                    let mut picked = 0usize;
+                    for (i, &r) in ranks.iter().enumerate() {
+                        if i % 2 == 0 && picked < need {
+                            e_mask |= 1u16 << r;
+                            picked += 1;
+                        }
+                    }
+                    for &r in &ranks {
+                        if picked >= need {
+                            break;
+                        }
+                        if (e_mask & (1u16 << r)) == 0 {
+                            e_mask |= 1u16 << r;
+                            picked += 1;
+                        }
+                    }
+                }
+                _ => {
+                    let mut picked = 0usize;
+                    for (i, &r) in ranks.iter().rev().enumerate() {
+                        if i % 2 == 0 && picked < need {
+                            e_mask |= 1u16 << r;
+                            picked += 1;
+                        }
+                    }
+                    for &r in ranks.iter().rev() {
+                        if picked >= need {
+                            break;
+                        }
+                        if (e_mask & (1u16 << r)) == 0 {
+                            e_mask |= 1u16 << r;
+                            picked += 1;
+                        }
+                    }
+                }
+            }
+            east[s] |= e_mask;
+            west[s] |= state.floating[s] & !e_mask;
+        }
+        Some((east, west))
+    };
+
+    let shape_picks: [usize; 4] = [
+        shapes[0],
+        shapes[shapes.len() - 1],
+        shapes[shapes.len() / 2],
+        shapes[shapes.len() / 3],
+    ];
+    for i in 0..4 {
+        if out.len() >= max_k {
+            break;
+        }
+        if let Some(w) = build_for(shape_picks[i], i) {
+            if !out.contains(&w) {
+                out.push(w);
+            }
+        }
+    }
+    if out.len() < max_k {
+        for mode in 0..4 {
+            if out.len() >= max_k {
+                break;
+            }
+            if let Some(w) = build_for(shapes[0], mode) {
+                if !out.contains(&w) {
+                    out.push(w);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Counterexample-guided symbolic DD region splitter.
+/// When `sep_pair = Some((w_win_east, w_dead_east))` is provided, prefers a predicate that
+/// strictly separates the winning witness from the losing witness, and never prefers a low
+/// isolated spot card (`rank < 8`) over a touching honor (`rank >= 8`).
+pub(crate) fn split_dd_region_guided(
+    state: &State,
+    ctx: &RootContext,
+    sep_pair: Option<(&[SuitMask; 4], &[SuitMask; 4])>,
+) -> Option<(DdSplitPred, State, State)> {
     let shape_ids: Vec<usize> = state.valid_shapes.iter_ones().collect();
     let n_shapes = shape_ids.len();
 
@@ -1914,6 +2725,89 @@ pub(crate) fn split_dd_region(state: &State, ctx: &RootContext) -> Option<(DdSpl
         }
     };
 
+    // 0. Counterexample-guided split when both a DD-win witness and DD-dead witness are known!
+    if let Some((w_win_e, w_dead_e)) = sep_pair {
+        // 0a. If `n_shapes <= 24`, prefer the highest-rank isolated floating honor (`rank >= 8`)
+        //     that differs between `w_win_e` and `w_dead_e`.
+        if n_shapes <= 24 {
+            let mut best_sep_iso: Option<Card> = None;
+            for s in 0..4 {
+                let mut diff = (w_win_e[s] ^ w_dead_e[s]) & state.floating[s];
+                while diff != 0 {
+                    let r = top_rank(diff);
+                    diff &= !(1u16 << r);
+                    if r >= 8 {
+                        let c = Card::new(Suit::from_usize(s), r);
+                        if is_isolated_floating(state, c)
+                            && best_sep_iso.map_or(true, |b| r > b.rank())
+                        {
+                            best_sep_iso = Some(c);
+                        }
+                    }
+                }
+            }
+            if let Some(c) = best_sep_iso {
+                if let (Some(e), Some(w)) = (
+                    pin_card_side(state, ctx, c, true),
+                    pin_card_side(state, ctx, c, false),
+                ) {
+                    if count_layouts(&e, ctx) > 0 && count_layouts(&w, ctx) > 0 {
+                        return Some((DdSplitPred::CardInEast(c), e, w));
+                    }
+                }
+            }
+        }
+        // 0b. If `n_shapes > 1` and the two witnesses differ in East's length in some suit,
+        //     split on that suit (preferring trump, then most balanced split separating them).
+        if n_shapes > 1 {
+            let mut best_sep_suit: Option<(bool, u128, DdSplitPred, State, State)> = None;
+            for s in 0..4 {
+                let lw = w_win_e[s].count_ones();
+                let ld = w_dead_e[s].count_ones();
+                if lw != ld {
+                    if let Some((pred, left, right)) = try_split_suit_len(s) {
+                        let is_tr = ctx.trump.map_or(false, |t| t.index() == s);
+                        let min_side = count_layouts(&left, ctx).min(count_layouts(&right, ctx));
+                        if best_sep_suit
+                            .as_ref()
+                            .map_or(true, |b| (is_tr, min_side) > (b.0, b.1))
+                        {
+                            best_sep_suit = Some((is_tr, min_side, pred, left, right));
+                        }
+                    }
+                }
+            }
+            if let Some((_, _, pred, left, right)) = best_sep_suit {
+                return Some((pred, left, right));
+            }
+        }
+        // 0c. Otherwise split on the highest-scoring floating card differing between `w_win_e`
+        //     and `w_dead_e` by `(rank >= 8, is_isolated, rank)`.
+        let mut best_sep_card: Option<((bool, bool, u8), Card)> = None;
+        for s in 0..4 {
+            let mut diff = (w_win_e[s] ^ w_dead_e[s]) & state.floating[s];
+            while diff != 0 {
+                let r = top_rank(diff);
+                diff &= !(1u16 << r);
+                let c = Card::new(Suit::from_usize(s), r);
+                let score = (r >= 8, is_isolated_floating(state, c), r);
+                if best_sep_card.map_or(true, |b| score > b.0) {
+                    best_sep_card = Some((score, c));
+                }
+            }
+        }
+        if let Some((_, c)) = best_sep_card {
+            if let (Some(e), Some(w)) = (
+                pin_card_side(state, ctx, c, true),
+                pin_card_side(state, ctx, c, false),
+            ) {
+                if count_layouts(&e, ctx) > 0 && count_layouts(&w, ctx) > 0 {
+                    return Some((DdSplitPred::CardInEast(c), e, w));
+                }
+            }
+        }
+    }
+
     // 1. If `state` spans multiple trump-split counts, split by trump count first!
     if n_shapes > 1 {
         if let Some(tr) = ctx.trump {
@@ -1923,20 +2817,22 @@ pub(crate) fn split_dd_region(state: &State, ctx: &RootContext) -> Option<(DdSpl
         }
     }
 
-    // 2. If `n_shapes <= 24`, prefer splitting on the highest-rank barrier-isolated floating honor
-    //    (e.g. DK, HQ) so entire shape families certify at once!
+    // 2. Score all floating cards by `(rank >= 8, is_isolated_floating, rank)` so we NEVER
+    //    prefer a low isolated spot card (`rank < 8`) over a touching honor (`rank >= 8`)!
     let mut best_iso_honor: Option<Card> = None;
-    let mut best_any_card: Option<Card> = None;
+    let mut best_scored_card: Option<((bool, bool, u8), Card)> = None;
     for s in 0..4 {
         let mut fl = state.floating[s];
         while fl != 0 {
             let r = top_rank(fl);
             fl &= !(1u16 << r);
             let c = Card::new(Suit::from_usize(s), r);
-            if best_any_card.map_or(true, |b| r > b.rank()) {
-                best_any_card = Some(c);
+            let iso = is_isolated_floating(state, c);
+            let score = (r >= 8, iso, r);
+            if best_scored_card.map_or(true, |b| score > b.0) {
+                best_scored_card = Some((score, c));
             }
-            if is_isolated_floating(state, c) && best_iso_honor.map_or(true, |b| r > b.rank()) {
+            if iso && r >= 8 && best_iso_honor.map_or(true, |b| r > b.rank()) {
                 best_iso_honor = Some(c);
             }
         }
@@ -1944,14 +2840,12 @@ pub(crate) fn split_dd_region(state: &State, ctx: &RootContext) -> Option<(DdSpl
 
     if n_shapes <= 24 {
         if let Some(c) = best_iso_honor {
-            if c.rank() >= 8 || n_shapes == 1 {
-                if let (Some(e), Some(w)) = (
-                    pin_card_side(state, ctx, c, true),
-                    pin_card_side(state, ctx, c, false),
-                ) {
-                    if count_layouts(&e, ctx) > 0 && count_layouts(&w, ctx) > 0 {
-                        return Some((DdSplitPred::CardInEast(c), e, w));
-                    }
+            if let (Some(e), Some(w)) = (
+                pin_card_side(state, ctx, c, true),
+                pin_card_side(state, ctx, c, false),
+            ) {
+                if count_layouts(&e, ctx) > 0 && count_layouts(&w, ctx) > 0 {
+                    return Some((DdSplitPred::CardInEast(c), e, w));
                 }
             }
         }
@@ -1973,8 +2867,8 @@ pub(crate) fn split_dd_region(state: &State, ctx: &RootContext) -> Option<(DdSpl
         }
     }
 
-    // 4. Fallback: split on highest-rank isolated card, or highest-rank floating card.
-    for cand in [best_iso_honor, best_any_card].into_iter().flatten() {
+    // 4. Fallback: split on highest-scoring floating card `(rank >= 8, is_isolated, rank)`.
+    if let Some((_, cand)) = best_scored_card {
         if let (Some(e), Some(w)) = (
             pin_card_side(state, ctx, cand, true),
             pin_card_side(state, ctx, cand, false),

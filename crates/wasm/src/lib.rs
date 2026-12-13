@@ -1223,9 +1223,9 @@ fn solve_max_prob_inner(
     //   - >=9 cards: streams fast Round 1 immediately, then refines with higher budget & 1-trick DP
     let cfg = SymbolicSuitPlayConfig {
         root_sure_tricks_budget: Some(if is_large { 600_000 } else { 400_000 }),
-        max_splits: req.max_splits.unwrap_or(if cards_left >= 10 { 96 } else { 256 }),
-        dd_win_node_budget: 250_000,
-        dd_dead_node_budget: 120_000,
+        max_splits: req.max_splits.unwrap_or(if cards_left >= 10 { 192 } else { 256 }),
+        dd_win_node_budget: 350_000,
+        dd_dead_node_budget: 180_000,
         dd_time_budget: None,
         flatten_time_budget: None,
         max_regions: None,
