@@ -98,12 +98,15 @@ def build_table_story(entry: dict) -> str:
     w_res = c.get("winnerResult")
     l_res = c.get("loserResult")
 
+    m_lvl = re.match(r"^([1-7])", contract)
+    contract_tricks = int(m_lvl.group(1)) + 6 if m_lvl else target
+
     def res_str(r):
         if r is None:
             return ""
-        diff = r - target
+        diff = r - contract_tricks
         if diff == 0:
-            return f"made {contract}"
+            return f"made {contract} ({r} tricks)"
         if diff > 0:
             return f"made {contract} +{diff} ({r} tricks)"
         return f"went down {-diff} ({r} tricks)"
@@ -137,26 +140,28 @@ def build_table_story(entry: dict) -> str:
     if cat == "sure_tricks_miss":
         extra = ""
         if wt is not None and lt is not None and lt > 0:
-            extra = f" {w_card} is 100% guaranteed for {target} tricks, whereas {l_card} makes only {lt:.1f}%."
+            extra = f" {w_card} is 100% guaranteed for {target} tricks, whereas {l_card} scores {lt:.1f}% under uniform layout weights."
         else:
-            extra = f" {w_card} is 100% guaranteed against every legal distribution."
+            extra = f" {w_card} is 100% guaranteed for {target} tricks against every legal distribution."
         if wt1 is not None and lt1 is not None:
-            if lt1 > wt1 + 2.0:
-                extra += f" Overtrick check: {l_card} did offer better odds of {target + 1} tricks ({lt1:.1f}% vs {wt1:.1f}%), trading contract safety for an overtrick."
-            elif lt1 < wt1 - 1.0:
-                extra += f" Overtrick check: {l_card} was strictly dominated — {w_card} also beats it for {target + 1} tricks ({wt1:.1f}% vs {lt1:.1f}%)."
+            if lt1 == 0.0:
+                extra += f" At {target + 1} tricks, {l_card} has 0.0% chance (vs {wt1:.1f}% for {w_card}), so {l_card} is genuinely strictly dominated here."
+            elif lt1 > wt1 + 0.5:
+                extra += f" Overtrick check: {l_card} did offer higher uniform odds of {target + 1} tricks ({lt1:.1f}% vs {wt1:.1f}%), trading guaranteed {target} tricks for an extra trick."
+            elif lt1 < wt1 - 0.5:
+                extra += f" Overtrick check: under uniform layout weights, {w_card} also scores higher for {target + 1} tricks ({wt1:.1f}% vs {lt1:.1f}%), though {l_card} could still win an extra trick on specific layouts."
             else:
-                extra += f" Overtrick check: {l_card} gained no extra chance of {target + 1} tricks ({lt1:.1f}% vs {wt1:.1f}%), making it strictly suboptimal."
+                extra += f" Overtrick check: both lines score similarly for {target + 1} tricks ({wt1:.1f}% vs {lt1:.1f}%) under uniform weights."
         return base + extra
     if cat in ("strict_swing", "overtrick_tradeoff"):
         extra = ""
         if wt is not None and lt is not None and wt > 0 and lt > 0:
-            extra = f" At Target {target}, {w_card} scores {wt:.1f}% vs {l_card}'s {lt:.1f}%."
+            extra = f" Under uniform layout weights at Target {target}, {w_card} scores {wt:.1f}% vs {l_card}'s {lt:.1f}%."
         if wt1 is not None and lt1 is not None:
-            if lt1 > wt1 + 2.0:
-                extra += f" Overtrick check: {l_card} offered a higher chance of {target + 1} tricks ({lt1:.1f}% vs {wt1:.1f}%)."
-            elif wt1 > lt1 + 2.0:
-                extra += f" Overtrick check: {w_card} also led for {target + 1} tricks ({wt1:.1f}% vs {lt1:.1f}%)."
+            if lt1 > wt1 + 0.5:
+                extra += f" Overtrick check: {l_card} offered higher uniform odds of {target + 1} tricks ({lt1:.1f}% vs {wt1:.1f}%)."
+            elif wt1 > lt1 + 0.5:
+                extra += f" Overtrick check: {w_card} also scored higher for {target + 1} tricks ({wt1:.1f}% vs {lt1:.1f}%) under uniform weights."
             elif wt1 == 0.0 and lt1 == 0.0:
                 extra += f" Neither line has any single-dummy chance for {target + 1} tricks (0.0%)."
         return base + extra
