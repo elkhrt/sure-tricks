@@ -91,7 +91,7 @@ export default {
           ok: true,
           service: 'sure-tricks-ai-proxy',
           configured: Boolean(env.GEMINI_API_KEY),
-          model: env.GEMINI_MODEL || 'gemini-2.5-flash',
+          model: env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
         },
         200,
         cors,
@@ -162,7 +162,7 @@ export default {
       return jsonResponse({ error: 'Invalid JSON body.' }, 400, cors);
     }
 
-    const model = (env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
+    const model = (env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
     const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
 
     let geminiBody: Record<string, unknown>;

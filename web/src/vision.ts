@@ -105,12 +105,11 @@ const STORAGE_KEY_API = 'sure_tricks_gemini_key';
 const STORAGE_KEY_MODEL = 'sure_tricks_gemini_model';
 const STORAGE_KEY_PROXY = 'sure_tricks_gemini_proxy';
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 export const GEMINI_MODEL_OPTIONS = [
-  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Fast & Accurate)' },
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Fast & Accurate)' },
   { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (Best for Difficult Photos)' },
-  { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
 ] as const;
 
 const BUILTIN_SCAN_PROXY_URL = (
@@ -414,7 +413,18 @@ const RESPONSE_SCHEMA = {
       description: 'Brief explanation of what was read, source type, and any assumptions',
     },
   },
-  required: ['declarer', 'north', 'south', 'trump', 'lead', 'notes'],
+  required: [
+    'declarer',
+    'north',
+    'south',
+    'trump',
+    'lead',
+    'pinnedNorth',
+    'pinnedEast',
+    'pinnedSouth',
+    'pinnedWest',
+    'notes',
+  ],
 };
 
 interface GeminiApiResponse {
@@ -559,8 +569,22 @@ export async function scanDealFromImage(
   const rawOpp = typeof parsed.oppCards === 'string' && parsed.oppCards.trim()
     ? sanitizePbnHand(parsed.oppCards)
     : undefined;
-  // If partial endgame and both defenders' hands were transcribed separately, combine them into oppCards
-  const oppCards = rawOpp && rawOpp !== '...' ? rawOpp : undefined;
+  // If partial endgame (<13 cards) and both defenders' hands were transcribed separately, combine them into oppCards
+  let oppCards = rawOpp && rawOpp !== '...' ? rawOpp : undefined;
+  const southCount = projected.south.replace(/\./g, '').length;
+  if (!oppCards && southCount > 0 && southCount < 13) {
+    const lhoHand = rawHands[seatLho(declarer)];
+    const rhoHand = rawHands[seatRho(declarer)];
+    if (lhoHand && rhoHand) {
+      const lp = lhoHand.split('.');
+      const rp = rhoHand.split('.');
+      const merged = [0, 1, 2, 3]
+        .map((i) => `${lp[i] ?? ''}${rp[i] ?? ''}`)
+        .join('.');
+      const cleanMerged = sanitizePbnHand(merged);
+      if (cleanMerged !== '...') oppCards = cleanMerged;
+    }
+  }
 
   const trump = sanitizeTrump(parsed.trump);
 

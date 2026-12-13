@@ -10,7 +10,7 @@
     }
   },
   "vars": {
-    "GEMINI_MODEL": "gemini-2.5-flash",
+    "GEMINI_MODEL": "gemini-3.5-flash-lite",
     "ALLOWED_ORIGINS": "https://elkhrt.github.io,http://localhost:5173,http://localhost:5174,capacitor://localhost,http://localhost,https://localhost",
     "EXPLAIN_LIMIT_PER_10M": "30",
     "SCAN_LIMIT_PER_10M": "15"
