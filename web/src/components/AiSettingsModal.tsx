@@ -5,6 +5,7 @@ import {
   type AiConfig,
   type AiProvider,
   clearAiKey,
+  hasBuiltinAiProxy,
   isAiConfigured,
   saveAiConfig,
 } from '../llmNarrator';
@@ -98,8 +99,9 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
 
         <div className="ai-settings-body">
           <p className="ai-settings-intro">
-            The exact bridge solver runs 100% locally in WebAssembly with no AI needed. Add your own
-            API key to generate natural-language line explanations for mid-hand and custom deals.
+            {hasBuiltinAiProxy()
+              ? 'Built-in AI is already active (free rate-limited quota) — no API key needed. Only add your own key below if you want unlimited use or a different model.'
+              : 'The exact bridge solver runs 100% locally in WebAssembly with no AI needed. Add your own API key to generate natural-language line explanations for mid-hand and custom deals.'}
           </p>
 
           <div className="ai-field">

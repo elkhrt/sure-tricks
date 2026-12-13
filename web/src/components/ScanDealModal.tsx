@@ -27,6 +27,7 @@ import {
   isRedSuit,
   validateDeal,
 } from '../bridge';
+import { hasBuiltinAiProxy } from '../llmNarrator';
 import {
   GEMINI_MODEL_OPTIONS,
   type ScannedDeal,
@@ -492,6 +493,8 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
           }}
         >
           {/* Collapsible Gemini API Settings */}
+          {/* Collapsible Gemini Vision Settings (hidden by default when built-in proxy is active) */}
+          {(!hasBuiltinAiProxy() || settingsOpen) && (
           <div
             style={{
               background: 'rgba(9, 15, 28, 0.72)',
@@ -669,6 +672,7 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
               </div>
             )}
           </div>
+          )}
 
           {/* Hidden File Inputs */}
           <input
@@ -773,7 +777,7 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
               <kbd style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)' }}>⌘V</kbd> or drag &amp; drop a screenshot anywhere here.
             </p>
             {!hasScanned && (
-              <div style={{ marginTop: '10px', display: 'flex', justifyContent: 'center' }}>
+              <div style={{ marginTop: '10px', display: 'flex', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -783,6 +787,16 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
                   <Keyboard size={14} />
                   <span>Enter Deal Manually (no AI needed)</span>
                 </button>
+                {hasBuiltinAiProxy() && !settingsOpen && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setSettingsOpen(true)}
+                    style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}
+                  >
+                    Use own API key
+                  </button>
+                )}
               </div>
             )}
           </div>

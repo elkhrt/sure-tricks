@@ -35,7 +35,9 @@ import { PRESET_DEALS } from '../presets';
 import {
   AI_PROVIDER_PRESETS,
   explainPositionWithAi,
+  hasBuiltinAiProxy,
   isAiConfigured,
+  isUsingBuiltinProxy,
   type AiConfig,
   type LiveAiExplanation,
 } from '../llmNarrator';
@@ -590,7 +592,10 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
   };
 
   const aiConfigured = isAiConfigured(aiConfig);
-  const aiProviderLabel = AI_PROVIDER_PRESETS[aiConfig.provider].shortLabel;
+  const usingBuiltinProxy = isUsingBuiltinProxy(aiConfig);
+  const aiProviderLabel = usingBuiltinProxy
+    ? 'AI'
+    : AI_PROVIDER_PRESETS[aiConfig.provider].shortLabel;
 
   const handleRunAiExplain = async () => {
     if (!aiConfigured) {
@@ -1600,7 +1605,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                 <span>{aiLoading ? `Asking ${aiProviderLabel}…` : 'AI Explain'}</span>
               </button>
             )}
-            {aiConfigured && (
+            {aiConfigured && !hasBuiltinAiProxy() && (
               <button
                 type="button"
                 className="quiet-tool-btn"
@@ -1775,6 +1780,15 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
               ) : (
                 <span>{activePreset ? activePreset.subtitle : 'Custom Deal'}</span>
               )}
+              <span style={{ flex: 1 }} />
+              <button
+                type="button"
+                className="details-edit-btn"
+                onClick={onOpenAiSettings}
+              >
+                <Sparkles size={11} />
+                <span>{usingBuiltinProxy ? 'Custom AI Key' : 'AI Settings'}</span>
+              </button>
             </div>
 
             {activePreset && (

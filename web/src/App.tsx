@@ -9,6 +9,7 @@ import { PlayExplorer } from './components/PlayExplorer';
 import { ScanDealModal } from './components/ScanDealModal';
 import {
   AI_PROVIDER_PRESETS,
+  hasBuiltinAiProxy,
   isAiConfigured,
   loadAiConfig,
   type AiConfig,
@@ -1250,21 +1251,23 @@ export const App: React.FC = () => {
               <span>Install App</span>
             </button>
           )}
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setAiSettingsOpen(true)}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
-            title="Configure Bring-Your-Own-AI (Gemini, OpenAI, Claude, or local Ollama)"
-          >
-            <Sparkles size={15} />
-            <span>
-              {isAiConfigured(aiConfig)
-                ? `AI · ${AI_PROVIDER_PRESETS[aiConfig.provider].shortLabel}`
-                : 'AI Settings'}
-            </span>
-            {isAiConfigured(aiConfig) && <span className="tweak-active-dot" aria-hidden="true" />}
-          </button>
+          {!hasBuiltinAiProxy() && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setAiSettingsOpen(true)}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+              title="Configure Bring-Your-Own-AI (Gemini, OpenAI, Claude, or local Ollama)"
+            >
+              <Sparkles size={15} />
+              <span>
+                {isAiConfigured(aiConfig)
+                  ? `AI · ${AI_PROVIDER_PRESETS[aiConfig.provider].shortLabel}`
+                  : 'AI Settings'}
+              </span>
+              {isAiConfigured(aiConfig) && <span className="tweak-active-dot" aria-hidden="true" />}
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-primary"
