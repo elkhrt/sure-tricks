@@ -598,7 +598,7 @@ export const App: React.FC = () => {
     if (isSolving) cancelSolve();
     const pinMap = buildPinMap(deal.pinnedEast, deal.pinnedWest);
     const v = validateDeal(deal.north, deal.south, deal.oppCards ?? '');
-    const maxBounds: [number, number, number, number] = v.valid
+    const defaultMaxBounds: [number, number, number, number] = v.valid
       ? [
           v.oppBySuit.S.length,
           v.oppBySuit.H.length,
@@ -606,6 +606,17 @@ export const App: React.FC = () => {
           v.oppBySuit.C.length,
         ]
       : [13, 13, 13, 13];
+    const minBounds: [number, number, number, number] = deal.eastSuitMin
+      ? [...deal.eastSuitMin]
+      : [0, 0, 0, 0];
+    const maxBounds: [number, number, number, number] = deal.eastSuitMax
+      ? [
+          Math.min(deal.eastSuitMax[0], defaultMaxBounds[0]),
+          Math.min(deal.eastSuitMax[1], defaultMaxBounds[1]),
+          Math.min(deal.eastSuitMax[2], defaultMaxBounds[2]),
+          Math.min(deal.eastSuitMax[3], defaultMaxBounds[3]),
+        ]
+      : defaultMaxBounds;
     let nextExcluded: string[] = [];
     if (v.valid && deal.allowedEastShapes && deal.allowedEastShapes.length > 0) {
       const allowedKeys = new Set(deal.allowedEastShapes.map((s) => s.join('-')));
@@ -613,7 +624,7 @@ export const App: React.FC = () => {
         v.handSize,
         v.oppBySuit,
         pinMap,
-        [0, 0, 0, 0],
+        minBounds,
         maxBounds,
       );
       nextExcluded = allShapes.filter((s) => !allowedKeys.has(s.key)).map((s) => s.key);
@@ -625,7 +636,7 @@ export const App: React.FC = () => {
     setTrump(deal.trump);
     setLead(deal.lead);
     setPins(pinMap);
-    setEastSuitMin([0, 0, 0, 0]);
+    setEastSuitMin(minBounds);
     setEastSuitMax(maxBounds);
     setEastHcpMin(0);
     setEastHcpMax(40);

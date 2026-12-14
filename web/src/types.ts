@@ -141,6 +141,9 @@ export interface ShowcaseDeal {
   lead: PlayerName;
   pinnedEast: string[];
   pinnedWest: string[];
+  eastSuitMin?: [number, number, number, number];
+  eastSuitMax?: [number, number, number, number];
+  constraintNote?: string;
   allowedEastShapes: [number, number, number, number][] | null;
   playedCards: string[];
   auction?: ShowcaseAuction | null;
