@@ -432,11 +432,20 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [replayTargetCards, playedCards.length, replayPausedAtTrickEnd]);
 
+  const awaitingOpeningLead =
+    validation.valid &&
+    !replayTargetCards &&
+    playedCards.length === 0 &&
+    (lead === 'W' || lead === 'E');
+
   useEffect(() => {
-    if (!validation.valid || allowedShapesCount === 0) {
+    if (!validation.valid || allowedShapesCount === 0 || awaitingOpeningLead) {
       if (autoSolveTimerRef.current !== null) {
         window.clearTimeout(autoSolveTimerRef.current);
         autoSolveTimerRef.current = null;
+      }
+      if (awaitingOpeningLead && isSolving) {
+        cancelSolve();
       }
       return;
     }
@@ -464,7 +473,7 @@ export const App: React.FC = () => {
         autoSolveTimerRef.current = null;
       }
     };
-  }, [validation.valid, allowedShapesCount, currentRequest, currentRequestKey, playedCards.length, replayTargetCards, dispatchSolve]);
+  }, [validation.valid, allowedShapesCount, awaitingOpeningLead, isSolving, cancelSolve, currentRequest, currentRequestKey, playedCards.length, replayTargetCards, dispatchSolve]);
 
   const invalidateAnalysis = useCallback(
     (resetPlay = false) => {
@@ -520,7 +529,7 @@ export const App: React.FC = () => {
     setEastSuitMin([0, 0, 0, 0]);
     setEastSuitMax([13, 13, 13, 13]);
     setExcludedShapes([]);
-    setPlayedCards([]);
+    setPlayedCards(deal.openingLead ? [deal.openingLead] : []);
     setReplayTargetCards(null);
     setReplayPausedAtTrickEnd(false);
     setResult(null);
@@ -548,7 +557,7 @@ export const App: React.FC = () => {
         pinnedEast: deal.pinnedEast,
         pinnedWest: deal.pinnedWest,
         allowedEastShapes: null,
-        playedCards: [],
+        playedCards: deal.openingLead ? [deal.openingLead] : [],
         auction: deal.auction ?? null,
         biddingNote: deal.notes || 'Scanned from image.',
         concept: '',
@@ -1195,6 +1204,7 @@ export const App: React.FC = () => {
     if (
       !validation.valid ||
       allowedShapesCount === 0 ||
+      awaitingOpeningLead ||
       endPlayState.isComplete ||
       !isDeclarerSide(maxProbActivePlayer)
     ) {
@@ -1211,6 +1221,7 @@ export const App: React.FC = () => {
     currentMaxProbKey,
     validation.valid,
     allowedShapesCount,
+    awaitingOpeningLead,
     endPlayState.isComplete,
     maxProbActivePlayer,
     maxProbIsFresh,
@@ -1409,6 +1420,7 @@ export const App: React.FC = () => {
             eastSuitMin={eastSuitMin}
             eastSuitMax={eastSuitMax}
             playedCards={playedCards}
+            awaitingOpeningLead={awaitingOpeningLead}
             isSolving={isSolving}
             progress={progress}
             result={result}

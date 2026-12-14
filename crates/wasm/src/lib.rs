@@ -54,6 +54,7 @@ pub struct SolveResponse {
     pub best_move: Option<String>, // e.g. "SA", "HT", "C2"
     pub legal_moves: Vec<String>,
     pub move_scores: BTreeMap<String, u8>,
+    pub aborted: bool,
     pub error: Option<String>,
 }
 
@@ -537,6 +538,7 @@ pub fn solve_deal(req_js: JsValue, on_progress: Option<Function>) -> Result<JsVa
                 best_move: None,
                 legal_moves: Vec::new(),
                 move_scores: BTreeMap::new(),
+                aborted: false,
                 error: Some(err),
             };
             return to_js_value(&resp);
@@ -547,8 +549,16 @@ pub fn solve_deal(req_js: JsValue, on_progress: Option<Function>) -> Result<JsVa
     state.legal_moves_all(&ctx, &mut legal_cards);
     let legal_moves: Vec<String> = legal_cards.into_iter().map(format_card).collect();
 
+    let cards_left = ctx.cards_per_hand.saturating_sub(state.tricks_played);
+    let default_max_nodes = if cards_left >= 10 {
+        Some(2_500_000)
+    } else if cards_left == 9 {
+        Some(4_500_000)
+    } else {
+        None
+    };
     let config = SolveConfig {
-        max_nodes: req.max_nodes,
+        max_nodes: req.max_nodes.or(default_max_nodes),
         ..SolveConfig::default()
     };
     let mut solver = Solver::new(config);
@@ -598,6 +608,7 @@ pub fn solve_deal(req_js: JsValue, on_progress: Option<Function>) -> Result<JsVa
         best_move: chosen_best_move.map(format_card),
         legal_moves,
         move_scores,
+        aborted: result.aborted,
         error: None,
     };
 

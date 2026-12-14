@@ -118,6 +118,7 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
   const [north, setNorth] = useState('');
   const [south, setSouth] = useState('');
   const [oppCards, setOppCards] = useState('');
+  const [openingLeadInput, setOpeningLeadInput] = useState('');
   const [trump, setTrump] = useState<TrumpName>('NT');
   const [lead, setLead] = useState<PlayerName>('W');
   const [pinnedEast, setPinnedEast] = useState<string[]>([]);
@@ -333,6 +334,36 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
     [validation],
   );
 
+  const parsedOpeningLead = useMemo<{ code: string | null; error: string | null }>(() => {
+    const raw = openingLeadInput.trim().toUpperCase();
+    if (!raw) return { code: null, error: null };
+    const norm = raw
+      .replace(/♠/g, 'S')
+      .replace(/♥/g, 'H')
+      .replace(/♦/g, 'D')
+      .replace(/♣/g, 'C')
+      .replace(/10/g, 'T')
+      .replace(/\s+/g, '');
+    let suit: string | null = null;
+    let rank: string | null = null;
+    const m1 = norm.match(/^([SHDC])([AKQJT2-9])$/);
+    const m2 = norm.match(/^([AKQJT2-9])([SHDC])$/);
+    if (m1) {
+      suit = m1[1];
+      rank = m1[2];
+    } else if (m2) {
+      rank = m2[1];
+      suit = m2[2];
+    } else {
+      return { code: null, error: 'Use a card like S4, ♠4, HK, or ♦T' };
+    }
+    const code = `${suit}${rank}`;
+    if (validation?.valid && !oppSet.has(code)) {
+      return { code: null, error: `${code} is in North/South (must be an opponent card)` };
+    }
+    return { code, error: null };
+  }, [openingLeadInput, validation?.valid, oppSet]);
+
   const handleOpenManualEntry = () => {
     setScanError(null);
     setSettingsOpen(false);
@@ -395,16 +426,21 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
 
   const handleApply = () => {
     if (!validation?.valid) return;
+    if (parsedOpeningLead.error) return;
     const cleanedEast = pinnedEast.filter((c) => oppSet.has(c));
     const cleanedWest = pinnedWest.filter((c) => oppSet.has(c) && !cleanedEast.includes(c));
     const cleanContract = sanitizeContract(contract);
     const parsedTarget = parseContractTarget(cleanContract);
+    const openingLead = parsedOpeningLead.code ?? undefined;
+    const effectiveLead: PlayerName =
+      openingLead && lead !== 'W' && lead !== 'E' ? 'W' : lead;
     onApplyDeal({
       north: north.trim(),
       south: south.trim(),
       ...(oppCards.trim() ? { oppCards: oppCards.trim() } : {}),
       trump,
-      lead,
+      lead: effectiveLead,
+      ...(openingLead ? { openingLead } : {}),
       pinnedEast: cleanedEast,
       pinnedWest: cleanedWest,
       ...(cleanContract ? { contract: cleanContract } : {}),
@@ -1259,6 +1295,51 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
                       </button>
                     ))}
                   </div>
+                </div>
+              </div>
+
+              {/* Optional Opening Lead Card */}
+              <div>
+                <div className="field-label">
+                  <span>Opening Lead (optional)</span>
+                  <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                    e.g. S4, ♠4, HK (or pick on table)
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <input
+                    type="text"
+                    className="text-input mono"
+                    value={openingLeadInput}
+                    onChange={(e) => setOpeningLeadInput(e.target.value)}
+                    placeholder="S4"
+                    spellCheck={false}
+                    style={{ maxWidth: '120px' }}
+                  />
+                  {parsedOpeningLead.code && (() => {
+                    const f = formatCardDisplay(parsedOpeningLead.code);
+                    const red = isRedSuit(f.suit);
+                    const leader = lead === 'E' ? 'East' : 'West';
+                    return (
+                      <span
+                        className="card-chip pin-west"
+                        style={{ height: '26px', fontSize: '12px', cursor: 'default' }}
+                      >
+                        <span className={red ? 'suit-red' : 'suit-black'}>
+                          {f.symbol}
+                          {f.rank}
+                        </span>
+                        <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
+                          led by {leader}
+                        </span>
+                      </span>
+                    );
+                  })()}
+                  {parsedOpeningLead.error && (
+                    <span style={{ fontSize: '11.5px', color: 'var(--rose-400)' }}>
+                      {parsedOpeningLead.error}
+                    </span>
+                  )}
                 </div>
               </div>
 

@@ -7,6 +7,8 @@ export interface ScannedDeal {
   oppCards?: string; // only for partial endgames with fewer than 13 cards per hand
   trump: TrumpName;
   lead: PlayerName;
+  /** Optional opening lead card (e.g. "S4"), played immediately by the opening leader */
+  openingLead?: string;
   pinnedEast: string[]; // e.g. ["HA"]
   pinnedWest: string[]; // e.g. ["SK"]
   notes: string;

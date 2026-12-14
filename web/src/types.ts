@@ -34,6 +34,7 @@ export interface SolveResponse {
   bestMove: string | null;
   legalMoves: string[];
   moveScores?: Record<string, number>;
+  aborted?: boolean;
   error?: string;
 }
 

@@ -120,6 +120,7 @@ function normalizeResponse(raw: unknown): SolveResponse {
       ? ((rec.legalMoves ?? rec.legal_moves) as string[])
       : [],
     moveScores,
+    aborted: Boolean(rec.aborted),
     error: typeof rec.error === 'string' && rec.error.length > 0 ? rec.error : undefined,
   };
 }

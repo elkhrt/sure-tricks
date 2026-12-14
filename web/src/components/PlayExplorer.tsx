@@ -62,6 +62,7 @@ interface PlayExplorerProps {
   eastSuitMin: [number, number, number, number];
   eastSuitMax: [number, number, number, number];
   playedCards: string[];
+  awaitingOpeningLead?: boolean;
   isSolving: boolean;
   progress: ProgressUpdate | null;
   result: SolveResponse | null;
@@ -163,6 +164,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
   eastSuitMin,
   eastSuitMax,
   playedCards,
+  awaitingOpeningLead = false,
   isSolving,
   progress,
   result,
@@ -1029,6 +1031,13 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                   Skip
                 </button>
               </div>
+            ) : awaitingOpeningLead ? (
+              <span
+                className="hud-sure-pill"
+                title={`Select ${PLAYER_SHORT[activePlayer]}'s opening lead on the table to start analysis`}
+              >
+                <span>Opening lead</span>
+              </span>
             ) : isSolving ? (
               <div className="hud-solving-group">
                 <span className="hud-sure-pill solving">
@@ -1050,10 +1059,17 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
             ) : freshResult ? (
               <span
                 className="hud-sure-pill solved"
-                title={`Guaranteed ${freshResult.sureTricks} sure tricks (${formatNumber(freshResult.nodes)} nodes · ${formatMs(freshResult.elapsedMs)})`}
+                title={
+                  freshResult.aborted
+                    ? `Search budget reached — guaranteed at least ${freshResult.sureTricks} sure tricks (${formatNumber(freshResult.nodes)} nodes · ${formatMs(freshResult.elapsedMs)})`
+                    : `Guaranteed ${freshResult.sureTricks} sure tricks (${formatNumber(freshResult.nodes)} nodes · ${formatMs(freshResult.elapsedMs)})`
+                }
               >
                 <Shield size={11} />
-                <span>{freshResult.sureTricks}/{validation.handSize} Sure</span>
+                <span>
+                  {freshResult.aborted ? '≥' : ''}
+                  {freshResult.sureTricks}/{validation.handSize} Sure
+                </span>
               </span>
             ) : (
               <button
@@ -1186,6 +1202,11 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                 <CheckCircle2 size={13} />
                 {turnPromptText}
               </span>
+            ) : awaitingOpeningLead ? (
+              <span className="status-pill defense">
+                <span className="turn-pulse-dot" />
+                Choose {PLAYER_SHORT[activePlayer]}&apos;s opening lead
+              </span>
             ) : (
               <span className={`status-pill ${declTurn ? 'declarer' : 'defense'}`}>
                 {isDefenseTurn && autoDefense && !autoPlayCard ? (
@@ -1200,8 +1221,8 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
             )}
           </div>
 
-          {/* Manual Defender Play Tray (only shown when Auto-Defense is OFF) */}
-          {isDefenseTurn && !autoDefense && (
+          {/* Manual Defender Play Tray (shown when awaiting opening lead, or when Auto-Defense is OFF) */}
+          {(awaitingOpeningLead || (isDefenseTurn && !autoDefense)) && (
             <div
               className="defender-tray"
               aria-label={`${PLAYER_SHORT[activePlayer]} defense play tray`}
@@ -1209,25 +1230,31 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
               <div className="defender-tray-head">
                 <div className="defender-tray-title">
                   <Shield size={13} />
-                  <span>{PLAYER_SHORT[activePlayer]} Defense</span>
-                </div>
-                <button
-                  type="button"
-                  className="btn-best-defense"
-                  onClick={onPlayBest}
-                  disabled={isSolving || !bestMove}
-                  title={
-                    bestMove
-                      ? `Play strongest defense (${bestMove})`
-                      : 'Waiting for solver recommendation'
-                  }
-                >
-                  <Play size={12} fill="currentColor" />
                   <span>
-                    Best Defense
-                    {bestMoveDisp ? `: ${bestMoveDisp.symbol}${bestMoveDisp.rank}` : ''}
+                    {awaitingOpeningLead
+                      ? `${PLAYER_SHORT[activePlayer]} Opening Lead`
+                      : `${PLAYER_SHORT[activePlayer]} Defense`}
                   </span>
-                </button>
+                </div>
+                {!awaitingOpeningLead && (
+                  <button
+                    type="button"
+                    className="btn-best-defense"
+                    onClick={onPlayBest}
+                    disabled={isSolving || !bestMove}
+                    title={
+                      bestMove
+                        ? `Play strongest defense (${bestMove})`
+                        : 'Waiting for solver recommendation'
+                    }
+                  >
+                    <Play size={12} fill="currentColor" />
+                    <span>
+                      Best Defense
+                      {bestMoveDisp ? `: ${bestMoveDisp.symbol}${bestMoveDisp.rank}` : ''}
+                    </span>
+                  </button>
+                )}
               </div>
 
               <div className="defender-suits">
@@ -1344,8 +1371,8 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
         </div>
       )}
 
-      {/* Max Probability Lines Card (Best + Alt with contrastive summaries; hidden until intro replay reaches the decision point) */}
-      {onSolveMaxProb && validation.valid && !playState.isComplete && !isReplayingIntro && (
+      {/* Max Probability Lines Card (Best + Alt with contrastive summaries; hidden until intro replay reaches the decision point or opening lead is chosen) */}
+      {onSolveMaxProb && validation.valid && !playState.isComplete && !isReplayingIntro && !awaitingOpeningLead && (
         <div className="mp-unified-card">
           {maxProbError && <div className="mp-err">{maxProbError}</div>}
 
