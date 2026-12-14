@@ -1218,13 +1218,28 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                 <span className="mp-sd-badge">
                   {hasCustomWeights ? 'Weighted' : 'SD'} {maxProbResult.bestProbPct.toFixed(1)}%
                 </span>
-                {!hasCustomWeights && (
-                  <span className="mp-dd-badge">
-                    {maxProbResult.ddUnknownPct > 0.05
-                      ? `DD ≤ ${maxProbResult.ddWinPct.toFixed(1)}%`
-                      : `DD ${maxProbResult.ddWinPct.toFixed(1)}%`}
-                  </span>
-                )}
+                {!hasCustomWeights && (() => {
+                  const ddHigh = maxProbResult.ddWinPct;
+                  const ddLow = Math.min(
+                    ddHigh,
+                    Math.max(maxProbResult.bestProbPct, Math.max(0, ddHigh - maxProbResult.ddUnknownPct)),
+                  );
+                  const isExact = maxProbResult.ddUnknownPct <= 0.05 || ddHigh - ddLow < 0.05;
+                  return (
+                    <span
+                      className="mp-dd-badge"
+                      title={
+                        isExact
+                          ? 'Exact double-dummy makeable percentage'
+                          : `Guaranteed double-dummy makeable range (${ddLow.toFixed(1)}% proven makeable to ${ddHigh.toFixed(1)}% upper bound; ${maxProbResult.ddUnknownPct.toFixed(1)}% unresolved)`
+                      }
+                    >
+                      {isExact
+                        ? `DD ${ddHigh.toFixed(1)}%`
+                        : `DD ${ddLow.toFixed(1)}–${ddHigh.toFixed(1)}%`}
+                    </span>
+                  );
+                })()}
                 {maxProbResult.isRefining && isSolvingMaxProb && (
                   <span
                     className="mp-dd-badge"
@@ -1381,11 +1396,28 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                       ? '100% SURE'
                       : `SD ${activeDeal.bestLine.probPct.toFixed(1)}%`}
                   </span>
-                  <span className="mp-dd-badge">
-                    {activeDeal.ddUnknownPct > 0.05
-                      ? `DD ≤ ${activeDeal.ddWinPct.toFixed(1)}%`
-                      : `DD ${activeDeal.ddWinPct.toFixed(1)}%`}
-                  </span>
+                  {(() => {
+                    const ddHigh = activeDeal.ddWinPct;
+                    const ddLow = Math.min(
+                      ddHigh,
+                      Math.max(activeDeal.bestLine.probPct, Math.max(0, ddHigh - activeDeal.ddUnknownPct)),
+                    );
+                    const isExact = activeDeal.ddUnknownPct <= 0.05 || ddHigh - ddLow < 0.05;
+                    return (
+                      <span
+                        className="mp-dd-badge"
+                        title={
+                          isExact
+                            ? 'Exact double-dummy makeable percentage'
+                            : `Guaranteed double-dummy makeable range (${ddLow.toFixed(1)}% proven makeable to ${ddHigh.toFixed(1)}% upper bound; ${activeDeal.ddUnknownPct.toFixed(1)}% unresolved)`
+                        }
+                      >
+                        {isExact
+                          ? `DD ${ddHigh.toFixed(1)}%`
+                          : `DD ${ddLow.toFixed(1)}–${ddHigh.toFixed(1)}%`}
+                      </span>
+                    );
+                  })()}
                   <span className="mp-leads">
                     {activeDeal.bestLine.leads.slice(0, 3).join(', ')}
                   </span>
