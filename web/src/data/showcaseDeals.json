@@ -327,7 +327,7 @@
       "S": "Sælensminde",
       "W": "Blakset L"
     },
-    "tableStory": "In the 1997 European Championships (Board 2), West preempted 3♥ holding ♠A7 ♥QJ987654 ♦Q6 ♣T and started with ♠A and ♠7 to East's ♠K and ♠J. At Trick 3, Sælensminde ruffed high with ♣Q, drew trumps, and dropped West's ♦Q doubleton to make 5♣. At the other table, Slipcevic ruffed low with ♣9 and ran straight into Lanzarotti's ♣T over-ruff for down 1. Ignoring the 3♥ preempt, the solver's unconstrained best-odds line (ruffing low with ♣9, 85.0% vs ♣A's 68.8%) matches Slipcevic's play; in practice, West is very likely out of spades at Trick 3 after preempting 3♥, and setting East ♥ ≤ 3 in Constraints (or weighting West's short-spade shapes higher) shifts the best line to ruffing high.",
+    "tableStory": "In the 1997 European Championships (Board 2), West preempted 3♥ holding ♠A7 ♥QJ987654 ♦Q6 ♣T and started with ♠A and ♠7 to East's ♠K and ♠J. At Trick 3, Sælensminde ruffed high with ♣Q, drew trumps, and dropped West's ♦Q doubleton to make 5♣. At the other table, Slipcevic ruffed low with ♣9 and ran straight into Lanzarotti's ♣T over-ruff for down 1. Ignoring the 3♥–4♥ auction, the solver's unconstrained best-odds line (ruffing low with ♣9, 85.0% vs ♣A's 68.8%) matches Slipcevic's play; in practice, after 3♥–4♥ (typically 7–4 hearts, here 8–3) and the ♠A, ♠7 lead, West is very likely out of spades at Trick 3 — weighting West's 2-spade shapes higher in Opponents shifts the best line to ruffing high.",
     "isSwing": true,
     "isDoubled": false,
     "actualResult": 11,
