@@ -105,6 +105,9 @@ pub struct Solver {
     killers: [[[Option<Card>; 2]; 4]; 52],
     nodes: u64,
     aborted: bool,
+    /// When true, restricts declarer to the single proven move in `hint_tt` whenever a legal
+    /// hint exists (branching factor = 1), and never writes negative bounds to `self.tt`.
+    follow_hints_only: bool,
 }
 
 impl Solver {
@@ -121,6 +124,7 @@ impl Solver {
             killers: [[[None; 2]; 4]; 52],
             nodes: 0,
             aborted: false,
+            follow_hints_only: false,
         }
     }
 
@@ -190,6 +194,23 @@ impl Solver {
         self.pending_hints.clear();
         let legal_mv = mv.filter(|&c| state.apply_move(ctx, c).is_some());
         (ok, legal_mv)
+    }
+
+    /// Fast 100%-sound fixed-strategy verifier: restricts declarer to the proven winning move
+    /// in `hint_tt` whenever a legal hint exists (branching factor = 1), falling back to full
+    /// declarer search only after defender play leaves the hinted envelope.
+    /// Never writes negative/failed bounds to `self.tt`.
+    pub fn can_make_following_hints(
+        &mut self,
+        state: &State,
+        ctx: &RootContext,
+        target_total_ns: u8,
+    ) -> bool {
+        let prev = self.follow_hints_only;
+        self.follow_hints_only = true;
+        let (ok, _) = self.can_make(state, ctx, target_total_ns);
+        self.follow_hints_only = prev;
+        !self.aborted && ok
     }
 
     /// Recursive zero-window alpha-beta search with DDS-style winning-ranks propagation.
@@ -348,6 +369,14 @@ impl Solver {
         if tt_best.is_none() && player.is_declarer_side() {
             tt_best = self.hint_tt[public_strategy_hash(state)];
         }
+        if self.follow_hints_only && player.is_declarer_side() {
+            if let Some(h) = self.hint_tt[public_strategy_hash(state)] {
+                if moves.contains(&h) {
+                    moves.clear();
+                    moves.push(h);
+                }
+            }
+        }
         self.order_moves(state, ctx, ply, tt_best, &mut moves);
 
         if player.is_declarer_side() {
@@ -380,10 +409,12 @@ impl Solver {
                     acc_min_rank[s] = acc_min_rank[s].min(child_min_rank[s]);
                 }
             }
-            if let Some((key, rel_owners, live)) = tt_info {
-                let rel_k = min_rank_to_rel_k(&acc_min_rank, &live);
-                self.tt
-                    .store(key, &rel_owners, rel_k, 0, need_rem - 1, None, rem);
+            if !self.follow_hints_only {
+                if let Some((key, rel_owners, live)) = tt_info {
+                    let rel_k = min_rank_to_rel_k(&acc_min_rank, &live);
+                    self.tt
+                        .store(key, &rel_owners, rel_k, 0, need_rem - 1, None, rem);
+                }
             }
             (false, None, acc_min_rank)
         } else {
@@ -402,10 +433,12 @@ impl Solver {
                 }
                 if !ok {
                     self.record_killer(ply, player.index(), c);
-                    if let Some((key, rel_owners, live)) = tt_info {
-                        let rel_k = min_rank_to_rel_k(&child_min_rank, &live);
-                        self.tt
-                            .store(key, &rel_owners, rel_k, 0, need_rem - 1, Some(c), rem);
+                    if !self.follow_hints_only {
+                        if let Some((key, rel_owners, live)) = tt_info {
+                            let rel_k = min_rank_to_rel_k(&child_min_rank, &live);
+                            self.tt
+                                .store(key, &rel_owners, rel_k, 0, need_rem - 1, Some(c), rem);
+                        }
                     }
                     return (false, Some(c), child_min_rank);
                 }

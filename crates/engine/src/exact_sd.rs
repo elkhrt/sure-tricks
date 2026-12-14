@@ -13767,7 +13767,102 @@ fn extend_combination_over_uncovered_with_dead(
                 .collect();
             unc_shapes.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
-            for (_, sidx) in unc_shapes {
+            // Fast Phase 1: 1-shape fixed-strategy pre-filter (`can_make_following_hints`).
+            // Tests each uncovered shape ALONE (1 shape, declarer branching factor = 1!) in ~200-2000
+            // nodes, immediately discarding shapes that lose under the current line, then verifies
+            // all surviving shapes together in ONE sound `b_st | winners` batch call!
+            let filter_budget = node_budget.min(40_000);
+            let verify_fast = |tb: &State,
+                               tp: &[(Card, bool, ShapeSet)],
+                               solver: &mut Solver,
+                               bgt: u64|
+             -> bool {
+                let active_p: Vec<(Card, bool, ShapeSet)> =
+                    tp.iter().copied().filter(|x| !x.2.is_empty()).collect();
+                if active_p.is_empty() {
+                    solver.reset_search_limits(Some(bgt));
+                    return solver.can_make_following_hints(tb, ctx, target);
+                }
+                if active_p.len() == 1 {
+                    let (c, is_e, sh) = active_p[0];
+                    if let Some(cond_u) = State::with_cond_union(tb, sh, c, is_e, ctx) {
+                        solver.reset_search_limits(Some(bgt));
+                        return solver.can_make_following_hints(&cond_u, ctx, target);
+                    }
+                }
+                false
+            };
+
+            let mut winners: Vec<(u128, usize)> = Vec::new();
+            let mut rest_shapes: Vec<(u128, usize)> = Vec::new();
+            if !unc_shapes.is_empty() && p_grps.len() <= 1 {
+                for &(w, sidx) in &unc_shapes {
+                    if p5a_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        break;
+                    }
+                    let mut one_sh = ShapeSet::EMPTY;
+                    one_sh.set(sidx);
+                    let passed = build_state_with_explicit_pins(root, ctx, one_sh, &b_pe, &b_pw)
+                        .map(|one_st| {
+                            solver.reset_search_limits(Some(filter_budget));
+                            solver.can_make_following_hints(&one_st, ctx, target)
+                        })
+                        .unwrap_or(false);
+                    if passed {
+                        winners.push((w, sidx));
+                    } else {
+                        rest_shapes.push((w, sidx));
+                    }
+                }
+
+                // Soundly verify all `winners` jointly with `b_st` (binary-splitting only on conflict).
+                if !winners.is_empty() {
+                    let mut stack: Vec<Vec<(u128, usize)>> = vec![winners];
+                    while let Some(batch) = stack.pop() {
+                        if p5a_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                            break;
+                        }
+                        if batch.is_empty() {
+                            continue;
+                        }
+                        let mut next_sh = b_st.valid_shapes;
+                        let mut trial_p = p_grps.clone();
+                        for &(_, sidx) in &batch {
+                            next_sh.set(sidx);
+                            for (_, _, sh) in &mut trial_p {
+                                sh.clear(sidx);
+                            }
+                        }
+                        let ok_batch = build_state_with_explicit_pins(root, ctx, next_sh, &b_pe, &b_pw)
+                            .map(|trial_b| {
+                                if verify_fast(&trial_b, &trial_p, solver, node_budget) {
+                                    b_st = trial_b;
+                                    p_grps = trial_p;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !ok_batch {
+                            if batch.len() > 1 {
+                                let mid = batch.len() / 2;
+                                let right = batch[mid..].to_vec();
+                                let left = batch[..mid].to_vec();
+                                stack.push(right);
+                                stack.push(left);
+                            } else {
+                                rest_shapes.push(batch[0]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                rest_shapes = unc_shapes;
+            }
+
+            // Phase 2: Full minimax on remaining shapes where a slight strategy tweak may work.
+            for (_, sidx) in rest_shapes {
                 if p5a_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                     break;
                 }
@@ -14203,7 +14298,8 @@ fn equalize_displayed_lines_on_peer_leaves(
 
         let mut line_changed = false;
         let mut indiv_checks = 0usize;
-        const MAX_INDIV_CHECKS_PER_LINE: usize = 28;
+        const MAX_INDIV_CHECKS_PER_LINE: usize = 12;
+        let solo_budget = node_budget.min(40_000);
 
         for &((pe, pw), group_shapes, _) in &sorted_groups {
             // Keep only shapes in this peer group where `cand(s_idx, pe, pw)` is strictly
@@ -14266,6 +14362,12 @@ fn equalize_displayed_lines_on_peer_leaves(
                 let Some(cand_after) = cand_one.apply_move(ctx, first_lead) else {
                     continue;
                 };
+                // Fast necessary pre-check: if `cand_after` fails even ALONE, it can never join the union.
+                solver.reset_search_limits(Some(solo_budget));
+                let (solo_ok, _) = solver.can_make(&cand_after, ctx, target);
+                if !solo_ok {
+                    continue;
+                }
                 indiv_checks += 1;
                 let mut test_after = acc_after.clone();
                 test_after.push(cand_after);
@@ -15139,11 +15241,11 @@ where
     // the exact same union of peer-solved leaves, preventing approximation-asymmetry inversions
     // (e.g. a weaker line ranking above a stronger line merely because different leaves were
     // resolved for each line on 9+ card deals).
-    if !alt_combinations.is_empty()
-        && root.current_player().is_declarer_side()
-        && (!anytime || is_last_round || is_dd_optimal)
-    {
-        let eq_budget = r_cfg.dp_leaf_node_budget.max(300_000);
+        if !alt_combinations.is_empty()
+            && root.current_player().is_declarer_side()
+            && (!anytime || is_last_round || is_dd_optimal)
+        {
+            let eq_budget = r_cfg.dp_leaf_node_budget.min(120_000);
         let mut displayed: Vec<SingleDummyCombination> = Vec::with_capacity(4);
         displayed.push(best_combination.clone());
         let mut seen_first: Vec<Card> = best_combination.leads.first().copied().into_iter().collect();
