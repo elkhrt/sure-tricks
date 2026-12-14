@@ -649,14 +649,41 @@ export const App: React.FC = () => {
     setConstraintsModified(false);
     lastDispatchedKeyRef.current = null;
     setActiveTab('play');
+    try {
+      const raw = localStorage.getItem('sure_tricks_seen_deals_v1');
+      const seen = new Set<string>(raw ? (JSON.parse(raw) as string[]) : []);
+      seen.add(deal.id);
+      localStorage.setItem('sure_tricks_seen_deals_v1', JSON.stringify(Array.from(seen)));
+      localStorage.setItem('sure_tricks_last_deal_v1', deal.id);
+    } catch {
+      // Ignore storage errors in private browsing
+    }
   };
 
-  // Load Deal #1 (Helgemo 7S Michaels) on initial mount into the unified viewer
+  // Load a different, ideally unseen showcase deal on each visit
   const didInitShowcaseRef = useRef(false);
   useEffect(() => {
     if (!didInitShowcaseRef.current && SHOWCASE_DEALS.length > 0) {
       didInitShowcaseRef.current = true;
-      handleLoadShowcaseDeal(SHOWCASE_DEALS[0]);
+      let pool = SHOWCASE_DEALS;
+      try {
+        const raw = localStorage.getItem('sure_tricks_seen_deals_v1');
+        const lastId = localStorage.getItem('sure_tricks_last_deal_v1');
+        const seen = new Set<string>(raw ? (JSON.parse(raw) as string[]) : []);
+        const unseen = SHOWCASE_DEALS.filter((d) => !seen.has(d.id));
+        if (unseen.length > 0) {
+          pool = unseen;
+        } else {
+          // All deals seen: reset cycle, excluding the immediately previous deal
+          localStorage.removeItem('sure_tricks_seen_deals_v1');
+          const notLast = SHOWCASE_DEALS.filter((d) => d.id !== lastId);
+          pool = notLast.length > 0 ? notLast : SHOWCASE_DEALS;
+        }
+      } catch {
+        // Fallback to full pool if localStorage unavailable
+      }
+      const chosen = pool[Math.floor(Math.random() * pool.length)];
+      handleLoadShowcaseDeal(chosen);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
