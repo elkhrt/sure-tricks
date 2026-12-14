@@ -57,10 +57,6 @@ interface ConstraintsPanelProps {
   onResetShapeWeights: () => void;
   onIncludeAllShapes: () => void;
   onExcludeAllShapes: () => void;
-  eastHcpMin: number;
-  eastHcpMax: number;
-  onChangeEastHcpMin: (val: number) => void;
-  onChangeEastHcpMax: (val: number) => void;
 }
 
 export const ConstraintsPanel: React.FC<ConstraintsPanelProps> = ({
@@ -82,10 +78,6 @@ export const ConstraintsPanel: React.FC<ConstraintsPanelProps> = ({
   onResetShapeWeights,
   onIncludeAllShapes,
   onExcludeAllShapes,
-  eastHcpMin,
-  eastHcpMax,
-  onChangeEastHcpMin,
-  onChangeEastHcpMax,
 }) => {
   const [showAllShapes, setShowAllShapes] = useState(false);
 
@@ -116,12 +108,6 @@ export const ConstraintsPanel: React.FC<ConstraintsPanelProps> = ({
     if (pins[c] === 'E') eastPinCount++;
     else if (pins[c] === 'W') westPinCount++;
   }
-
-  const totalOppHcp = validation.oppHcp;
-  const clampedEastMin = Math.max(0, Math.min(eastHcpMin, 40));
-  const clampedEastMax = Math.max(clampedEastMin, Math.min(eastHcpMax, 40));
-  const westHcpMin = Math.max(0, totalOppHcp - clampedEastMax);
-  const westHcpMax = Math.max(0, totalOppHcp - clampedEastMin);
 
   return (
     <section className="panel">
@@ -424,59 +410,6 @@ export const ConstraintsPanel: React.FC<ConstraintsPanelProps> = ({
             )}
           </div>
         )}
-      </div>
-
-      {/* (c) East HCP Range */}
-      <div className="constraint-block">
-        <div className="constraint-subhead">
-          <h3>HCP Range</h3>
-          <span style={{ fontSize: 11.5, color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}>
-            Total E+W: {totalOppHcp} HCP
-          </span>
-        </div>
-
-        <div className="hcp-grid">
-          <div className="hcp-box">
-            <div className="hcp-box-title" style={{ color: 'var(--east-color)' }}>
-              <span>East HCP</span>
-              <span style={{ fontFamily: 'var(--font-mono)' }}>0–40</span>
-            </div>
-            <div className="hcp-inputs">
-              <input
-                type="number"
-                className="num-input"
-                min={0}
-                max={40}
-                value={eastHcpMin}
-                aria-label="East minimum HCP"
-                onChange={(e) =>
-                  onChangeEastHcpMin(Math.max(0, Math.min(40, Number(e.target.value) || 0)))
-                }
-              />
-              <span style={{ color: 'var(--text-muted)' }}>to</span>
-              <input
-                type="number"
-                className="num-input"
-                min={0}
-                max={40}
-                value={eastHcpMax}
-                aria-label="East maximum HCP"
-                onChange={(e) =>
-                  onChangeEastHcpMax(Math.max(0, Math.min(40, Number(e.target.value) || 0)))
-                }
-              />
-            </div>
-          </div>
-
-          <div className="hcp-box">
-            <div className="hcp-box-title" style={{ color: 'var(--west-color)' }}>
-              <span>West HCP (Mirrored)</span>
-            </div>
-            <div className="hcp-mirror-val">
-              {westHcpMin} – {westHcpMax} HCP
-            </div>
-          </div>
-        </div>
       </div>
     </section>
   );

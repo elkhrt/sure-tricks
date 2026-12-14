@@ -61,8 +61,6 @@ interface PlayExplorerProps {
   pins: Record<string, PinOwner>;
   eastSuitMin: [number, number, number, number];
   eastSuitMax: [number, number, number, number];
-  eastHcpMin: number;
-  eastHcpMax: number;
   playedCards: string[];
   isSolving: boolean;
   progress: ProgressUpdate | null;
@@ -164,8 +162,6 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
   pins,
   eastSuitMin,
   eastSuitMax,
-  eastHcpMin,
-  eastHcpMax,
   playedCards,
   isSolving,
   progress,
@@ -310,11 +306,6 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
       );
     }
 
-    if (eastHcpMin === eastHcpMax) {
-      parts.push(`E ${eastHcpMin} HCP`);
-    } else {
-      parts.push(`E ${eastHcpMin}–${eastHcpMax} HCP`);
-    }
     if (pinCount > 0) {
       parts.push(`${pinCount} ${pinCount === 1 ? 'pin' : 'pins'}`);
     }
@@ -326,8 +317,6 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
     pins,
     eastSuitMin,
     eastSuitMax,
-    eastHcpMin,
-    eastHcpMax,
   ]);
 
   // Keep the last completed trick visible on the felt until the next trick starts
@@ -1815,7 +1804,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                   onClick={onOpenConstraints}
                 >
                   <SlidersHorizontal size={11} />
-                  <span>Full Shape Weights &amp; HCP</span>
+                  <span>Full Shape Weights</span>
                 </button>
               </div>
             )}

@@ -122,8 +122,6 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
   const [lead, setLead] = useState<PlayerName>('W');
   const [pinnedEast, setPinnedEast] = useState<string[]>([]);
   const [pinnedWest, setPinnedWest] = useState<string[]>([]);
-  const [eastHcpMin, setEastHcpMin] = useState<number | undefined>(undefined);
-  const [eastHcpMax, setEastHcpMax] = useState<number | undefined>(undefined);
   const [notes, setNotes] = useState('');
 
   const cameraInputRef = useRef<HTMLInputElement>(null);
@@ -192,8 +190,6 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
         setLead(result.lead);
         setPinnedEast(result.pinnedEast);
         setPinnedWest(result.pinnedWest);
-        setEastHcpMin(result.eastHcpMin);
-        setEastHcpMax(result.eastHcpMax);
         setNotes(result.notes);
         setHasScanned(true);
         setSettingsOpen(false);
@@ -411,8 +407,6 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
       lead,
       pinnedEast: cleanedEast,
       pinnedWest: cleanedWest,
-      ...(eastHcpMin !== undefined ? { eastHcpMin } : {}),
-      ...(eastHcpMax !== undefined ? { eastHcpMax } : {}),
       ...(cleanContract ? { contract: cleanContract } : {}),
       ...(parsedTarget !== undefined ? { target: parsedTarget } : {}),
       ...(auction && auction.bids.length > 0 ? { auction } : {}),
@@ -1268,11 +1262,8 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
                 </div>
               </div>
 
-              {/* Detected Pinned Cards & HCP Bounds */}
-              {(pinnedEast.length > 0 ||
-                pinnedWest.length > 0 ||
-                eastHcpMin !== undefined ||
-                eastHcpMax !== undefined) && (
+              {/* Detected Pinned Cards */}
+              {(pinnedEast.length > 0 || pinnedWest.length > 0) && (
                 <div
                   style={{
                     padding: '9px 11px',
@@ -1333,26 +1324,6 @@ export const ScanDealModal: React.FC<ScanDealModalProps> = ({
                         </button>
                       );
                     })}
-
-                    {(eastHcpMin !== undefined || eastHcpMax !== undefined) && (
-                      <button
-                        type="button"
-                        className="badge"
-                        onClick={() => {
-                          setEastHcpMin(undefined);
-                          setEastHcpMax(undefined);
-                        }}
-                        title="Clear detected East HCP range"
-                        style={{
-                          cursor: 'pointer',
-                          background: 'var(--east-bg)',
-                          borderColor: 'var(--east-border)',
-                          color: 'var(--east-color)',
-                        }}
-                      >
-                        East HCP: {eastHcpMin ?? 0}–{eastHcpMax ?? 40} ×
-                      </button>
-                    )}
                   </div>
                 </div>
               )}

@@ -13,8 +13,6 @@ export interface SolveRequest {
   eastSuitMin: [number, number, number, number]; // [S, H, D, C]
   eastSuitMax: [number, number, number, number]; // [S, H, D, C]
   allowedEastShapes?: [number, number, number, number][];
-  eastHcpMin: number;
-  eastHcpMax: number;
   playedCards?: string[]; // sequence of cards already played from root (for interactive play-tree stepping)
   includeMoveScores?: boolean;
   maxNodes?: number;

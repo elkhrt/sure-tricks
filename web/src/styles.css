@@ -2057,50 +2057,6 @@ select {
   font-size: 11.5px;
 }
 
-.hcp-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-}
-
-@media (max-width: 420px) {
-  .hcp-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-.hcp-box {
-  background: rgba(10, 16, 29, 0.7);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-  padding: 10px 12px;
-}
-
-.hcp-box-title {
-  font-size: 11.5px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  margin-bottom: 7px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.hcp-inputs {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.hcp-mirror-val {
-  font-family: var(--font-mono);
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--west-color);
-  margin-top: 2px;
-}
-
 .badge {
   display: inline-flex;
   align-items: center;

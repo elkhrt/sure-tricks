@@ -9,8 +9,6 @@ export interface ScannedDeal {
   lead: PlayerName;
   pinnedEast: string[]; // e.g. ["HA"]
   pinnedWest: string[]; // e.g. ["SK"]
-  eastHcpMin?: number;
-  eastHcpMax?: number;
   notes: string;
   /** Detected contract string, e.g. "4♠", "3NT", "6♣x" */
   contract?: string;

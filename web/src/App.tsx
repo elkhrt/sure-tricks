@@ -69,8 +69,6 @@ export const App: React.FC = () => {
   const [eastSuitMax, setEastSuitMax] = useState<[number, number, number, number]>(
     initialPreset.request.eastSuitMax,
   );
-  const [eastHcpMin, setEastHcpMin] = useState<number>(initialPreset.request.eastHcpMin);
-  const [eastHcpMax, setEastHcpMax] = useState<number>(initialPreset.request.eastHcpMax);
   const [excludedShapes, setExcludedShapes] = useState<string[]>([]);
   const [shapeWeights, setShapeWeights] = useState<Record<string, number>>({});
   const [suitSplitWeights, setSuitSplitWeights] = useState<Record<string, number>>({});
@@ -281,8 +279,6 @@ export const App: React.FC = () => {
       pinnedWest,
       eastSuitMin: clampedMin,
       eastSuitMax: clampedMax,
-      eastHcpMin,
-      eastHcpMax,
       playedCards: solvePlayedCards,
       includeMoveScores: true,
     };
@@ -306,8 +302,6 @@ export const App: React.FC = () => {
     oppCards,
     trump,
     lead,
-    eastHcpMin,
-    eastHcpMax,
     playedCards,
     replayTargetCards,
   ]);
@@ -506,8 +500,6 @@ export const App: React.FC = () => {
     setPins(buildPinMap(preset.request.pinnedEast, preset.request.pinnedWest));
     setEastSuitMin([...preset.request.eastSuitMin]);
     setEastSuitMax([...preset.request.eastSuitMax]);
-    setEastHcpMin(preset.request.eastHcpMin);
-    setEastHcpMax(preset.request.eastHcpMax);
     setExcludedShapes([]);
     setPlayedCards([...(preset.request.playedCards ?? [])]);
     setResult(null);
@@ -527,8 +519,6 @@ export const App: React.FC = () => {
     setPins(buildPinMap(deal.pinnedEast, deal.pinnedWest));
     setEastSuitMin([0, 0, 0, 0]);
     setEastSuitMax([13, 13, 13, 13]);
-    setEastHcpMin(deal.eastHcpMin ?? 0);
-    setEastHcpMax(deal.eastHcpMax ?? 40);
     setExcludedShapes([]);
     setPlayedCards([]);
     setReplayTargetCards(null);
@@ -638,8 +628,6 @@ export const App: React.FC = () => {
     setPins(pinMap);
     setEastSuitMin(minBounds);
     setEastSuitMax(maxBounds);
-    setEastHcpMin(0);
-    setEastHcpMax(40);
     setExcludedShapes(nextExcluded);
     setReplayPausedAtTrickEnd(false);
     if (deal.playedCards && deal.playedCards.length > 0) {
@@ -1420,8 +1408,6 @@ export const App: React.FC = () => {
             pins={pins}
             eastSuitMin={eastSuitMin}
             eastSuitMax={eastSuitMax}
-            eastHcpMin={eastHcpMin}
-            eastHcpMax={eastHcpMax}
             playedCards={playedCards}
             isSolving={isSolving}
             progress={progress}
@@ -1511,18 +1497,6 @@ export const App: React.FC = () => {
               onResetShapeWeights={handleResetShapeWeights}
               onIncludeAllShapes={handleIncludeAllShapes}
               onExcludeAllShapes={handleExcludeAllShapes}
-              eastHcpMin={eastHcpMin}
-              eastHcpMax={eastHcpMax}
-              onChangeEastHcpMin={(v) => {
-                setEastHcpMin(v);
-                if (v > eastHcpMax) setEastHcpMax(v);
-                invalidateAnalysis();
-              }}
-              onChangeEastHcpMax={(v) => {
-                setEastHcpMax(v);
-                if (v < eastHcpMin) setEastHcpMin(v);
-                invalidateAnalysis();
-              }}
             />
           </div>
         </div>
