@@ -267,7 +267,7 @@
     },
     "south": "KJT65.A.K7.A6543",
     "sureTricks": 12,
-    "tableStory": "In this 2011 IBPA Hand of the Year, West bid 2♠ Michaels (5+♥ and 5+ minor) with almost no high cards and led ♣K, East dropping ♣J. Across all Michaels shapes equally, leading ♠J first scores higher (91.0% vs 84.1%), but two table inferences flip the odds to Geir Helgemo's ♥A, ♦K, ♦A, ♥K, ruff, ♠9 trump squeeze: ♣J is likely a singleton (marking West with six clubs and 5+ hearts) and West's weak Michaels points to a spade void. Together those inferences make Helgemo's line virtually 100% against East's actual 3-2-7-1 shape.",
+    "tableStory": "In this 2011 IBPA Hand of the Year, West bid 2♠ Michaels (5+♥ and 5+ minor) with almost no high cards and led ♣K, East dropping ♣J. Across all Michaels shapes equally, leading ♠J first scores higher (91.0% vs 84.1%), but two table inferences flip the odds to Geir Helgemo's ♥A, ♦K, ♦A, ♥K, heart ruff, and club ruffed with ♠9: ♣J is likely a singleton (marking West with six clubs and 5+ hearts) and West's weak Michaels points to a spade void. Together those inferences make Helgemo's line virtually 100% against East's actual 3-2-7-1 shape.",
     "target": 13,
     "title": "7♠ — Geir Helgemo (2011 IBPA Hand of the Year)",
     "totalLayouts": "123667",
@@ -391,7 +391,7 @@
       ],
       "probPct": 90.07,
       "phoneNarrative": {
-        "shortSummary": "West holds 3+ spades and East has a diamond (plus rare 2-spade West lies with ♣8 in West)."
+        "shortSummary": "West holds 3+ spades and East has a diamond (or West has 2 spades and cannot overruff ♣9)."
       }
     },
     "biddingNote": "European Champs 1997, Board 2. Trick 3 (S to play; 11 cards left). Default constraint: W 3♥ (≥6♥), E 4♥ (≥2♥).",
@@ -1656,7 +1656,7 @@
     },
     "south": "AQJ82.A65.J.K843",
     "sureTricks": 9,
-    "tableStory": "In the 2000 China Cup (Board 10), East held ♥Q4 and West held ♥T8732, and declarer needed three of the last four tricks at Trick 10 after ♥5 and ♥7. Janice Seamon-Molson took the higher-percentage heart finesse with ♥J (60.0%) and ran into East's offside ♥Q for down 2, while Li Xin rose with ♥K (40.0%) to fell East's ♥Q and bring home 4♠. The choice is a pure card-location play with no defensive-error angle.",
+    "tableStory": "In the 2000 China Cup (Board 10), East held ♥Q4 and West held ♥T8732, and declarer needed three of the last four tricks at Trick 10 after ♥5 and ♥7. Janice Seamon-Molson took the higher-percentage heart finesse with ♥J (60.0%) and ran into East's offside ♥Q for down 2, while Li Xin rose with ♥K (40.0%) and cashed ♥A to fell East's doubleton ♥Q and bring home 4♠. The choice is a pure card-location play with no defensive-error angle.",
     "target": 10,
     "title": "4♠ — Li Xin vs Janice Seamon-Molson (China Cup 2000, Bd 10)",
     "totalLayouts": "10",
@@ -2784,7 +2784,7 @@
     },
     "south": "J9864.KQJ.AQ.AT6",
     "sureTricks": 6,
-    "tableStory": "With 1NT already doomed at Trick 6 in World Olympiad 2000, declarer needed two tricks for undertrick damage control (6 tricks, down 1). Mouiel led ♣6 toward dummy's ♣K542 to cash both sure club tricks immediately and finished down 1 (6 tricks), while Karwur led ♠J into the defense's ♠AKQT and went down 2 (5 tricks). With 0% chance of 7 tricks, leading ♠J into ♠AKQT gives up a guaranteed down 1 (37.1% vs 100% for ♣6).",
+    "tableStory": "At Trick 6 of 1NT in World Olympiad 2000, declarer needed two more tricks to escape for down 1 (6 tricks). Mouiel led ♣6 toward dummy's ♣K542 to cash both sure club tricks immediately (retaining the slim chance of dropping doubleton ♣QJ for 7 tricks) and finished down 1 (6 tricks), while Karwur led ♠J into the defense's ♠AKQT and went down 2 (5 tricks). Leading ♠J into ♠AKQT gives up a guaranteed down 1 (37.1% vs 100% for ♣6).",
     "target": 6,
     "title": "1NT — Mouiel vs Karwur (World Olympiad 2000)",
     "totalLayouts": "6435",
@@ -2964,7 +2964,7 @@
         "contrast": "Livgard chose ♦J (11 tricks) vs Van Prooij's ♦9 (8 tricks)",
         "headline": "♦J (80.4%)",
         "plan": "Play ♦J, ♦8.",
-        "shortSummary": "West holds ♦Q, or East holds ♦Q with clubs 4-4, 2-6, or favorable 5-3 club spots.",
+        "shortSummary": "West holds ♦Q, or East holds ♦Q with 4-4 clubs, 6 clubs in West, or favorable 5-3 club spots.",
         "watchOut": "At the table: Livgard (♦J) vs Van Prooij (♦9).",
         "whenItMakes": "♦Q in West; ♣ 2-6 or 4-4 and ♦Q in East"
       },
@@ -3043,7 +3043,7 @@
     },
     "south": "A986.JT76.J96.AQ",
     "sureTricks": 8,
-    "tableStory": "At Trick 8 of 3NT in Bermuda Bowl 2019 (Wuhan), declarer held ♠A plus ♦J9 opposite ♦KT85, needing three of six tricks. Livgard led ♦J, unblocking the suit to run all four diamonds whenever ♦Q sat in West, and made 3NT +2 (11 tricks); Van Prooijen led ♦9, misguessing the suit and going down 1 (8 tricks). Against best defense, the solver prefers ♦J slightly for 9 tricks (80.4% vs 79.3%) and heavily for 10 tricks (54.5% vs 2.4%).",
+    "tableStory": "At Trick 8 of 3NT in Bermuda Bowl 2019 (Wuhan), declarer held ♠A plus ♦J9 opposite ♦KT85, needing three of six tricks. Livgard led ♦J, unblocking the suit to run all four diamonds when ♦Q sat short in West (or was covered), and made 3NT +2 (11 tricks); Van Prooijen led ♦9, misguessing the suit and going down 1 (8 tricks). Against best defense, the solver prefers ♦J slightly for 9 tricks (80.4% vs 79.3%) and heavily for 10 tricks (54.5% vs 2.4%).",
     "target": 9,
     "title": "3NT — Livgard vs Van Prooijen (Bermuda Bowl 2019 (Wuhan))",
     "totalLayouts": "924",
@@ -3395,7 +3395,7 @@
     },
     "south": "A9.A.AJ865.AKJ83",
     "sureTricks": 11,
-    "tableStory": "At Trick 4 of 6♣ in World Championships 1998, with only ♣Q out, declarer faced an undertrick damage-control timing choice (11 tricks, down 1). Fallenius unblocked ♠A first to preserve access to dummy's ♠KQ and red-suit winners, finishing down 1 (11 tricks); Jason Hackett led ♣3 immediately into ♣Q, letting the defense disrupt entries for down 2 (10 tricks). With ♣Q bare and a natural exit available, ♣3 offers no real defensive trap: the solver confirms ♠A guarantees 11 tricks (100% vs 94.3%) and makes 6♣ far more often (80.0% vs 47.1%).",
+    "tableStory": "At Trick 4 of 6♣ in World Championships 1998, with only ♣Q out, declarer faced an undertrick damage-control timing choice (11 tricks, down 1). Fallenius unblocked ♠A first to preserve access to dummy's ♠KQ and ♥KQ, finishing down 1 (11 tricks); Jason Hackett led ♣3 immediately into ♣Q, letting the defense disrupt entries for down 2 (10 tricks). With ♣Q bare and a natural exit available, ♣3 offers no real defensive trap: the solver confirms ♠A guarantees 11 tricks (100% vs 94.3%) and makes 6♣ far more often (80.0% vs 47.1%).",
     "target": 11,
     "title": "6♣ — Fallenius vs Jason Hackett (World Championships 1998)",
     "totalLayouts": "184756",
@@ -3642,7 +3642,7 @@
           "contrast": "Alternative (15.1%) vs Best (18.2%)",
           "headline": "♦J (15.1%)",
           "plan": "Play ♦J.",
-          "shortSummary": "East holds ♥A and ♦KQ with 4-3 hearts, or West holds ♥A with favorable diamonds or 5-2 hearts.",
+          "shortSummary": "East holds ♥A and ♦KQ with 4-3/3-4 hearts, or West holds ♥A with 2-5 hearts or favorable diamonds.",
           "watchOut": "",
           "whenItMakes": "♥ 4-3, not ♣ 4-3, ♥A in East, ♦K in East, ♦Q in East"
         },
@@ -3673,7 +3673,7 @@
           "contrast": "Alternative (12.7%) vs Best (18.2%)",
           "headline": "♦7 (♦A) (12.7%)",
           "plan": "Play ♦7 (♦A), ♦5 (♦J).",
-          "shortSummary": "Hearts split 5-2 or 2-5 (with ♣ 4-3 or ♥A in West), or 3-4/2-5 hearts with ♣ 3-4 and ♥A in East.",
+          "shortSummary": "Hearts split 5-2 or 2-5 (with ♣ 4-3 or ♥A in West), or 3-4 hearts with ♣ 3-4 and ♥A in East.",
           "watchOut": "",
           "whenItMakes": "not ♥ 3-4/4-3, ♣ 4-3"
         },
@@ -4406,7 +4406,7 @@
     },
     "south": "KJ98754.K6.8.QJT",
     "sureTricks": 9,
-    "tableStory": "At Trick 6 of 4♠ in European Team Champs Budapest 2016, declarer needed all eight remaining tricks after leading ♠6 to East's ♠3, with only ♠Q out. Romanski ducked with ♠5 to let ♠6 win, playing East for ♠Q3 so ♠K would drop it next, and made 4♠ (10 tricks); Muller rose with ♠K for a 2-2 split (♠Q in West) and went down 1 (9 tricks). This is a pure two-way guess where the solver slightly favors ♠K (53.3%) over ducking (46.7%).",
+    "tableStory": "At Trick 6 of 4♠ in European Team Champs Budapest 2016, declarer needed all eight remaining tricks after leading ♠6 to East's ♠3, with only ♠Q out. Romanski ducked with ♠5 to let ♠6 win, playing East for ♠Q3 so ♠K would drop it next, and made 4♠ (10 tricks); Muller rose with ♠K for a 2-2 split (♠Q in West) and went down 1 (9 tricks). This is a pure two-way guess where the solver slightly favors ♠K (53.3%) over finessing with ♠J (46.7%).",
     "target": 10,
     "title": "4♠ — Romanski vs Muller (European Team Champs Budapest 2016)",
     "totalLayouts": "6435",
@@ -5145,7 +5145,7 @@
     },
     "south": "KQ5.5.AKJ863.T32",
     "sureTricks": 9,
-    "tableStory": "With 2♦ cold at Trick 7 in European Open Champs Montecatini 2017, this was an overtrick battle for 11 tricks (2♦ +3). With ♠K and ♠Q gone, Rohowsky cashed ♠J from ♠AJ first to shed South's ♥5 before touching hearts and made 2♦ +3 (11 tricks); Fredin led ♥Q immediately into the defense's ♥AK and made 2♦ +2 (10 tricks). The solver backs cashing the top spades first (53.5%) over ♥Q (36.6%) on timing and layout odds.",
+    "tableStory": "With 2♦ cold at Trick 7 in European Open Champs Montecatini 2017, this was an overtrick battle for 11 tricks (2♦ +3). With ♠K and ♠Q gone, Rohowsky started with ♠J from ♠AJ (cashing both spades to shed South's ♥5 before touching hearts) and made 2♦ +3 (11 tricks); Fredin led ♥Q immediately into the defense's ♥AK and made 2♦ +2 (10 tricks). The solver backs cashing the top spades first (53.5%) over ♥Q (36.6%) on timing and layout odds.",
     "target": 11,
     "title": "2♦ — Rohowsky vs Fredin (European Open Champs Montecatini 2017)",
     "totalLayouts": "3432",
@@ -5824,7 +5824,7 @@
         ],
         "probPct": 97.7,
         "phoneNarrative": {
-          "shortSummary": "Makes on nearly all normal splits (fails on extreme 6-0 minor breaks, especially with ♠A in East)."
+          "shortSummary": "Makes on nearly all normal splits (fails on 6-0 or 5-1 minor breaks, mostly with ♠A in East)."
         }
       }
     ],
@@ -6006,7 +6006,7 @@
         ],
         "probPct": 95.41,
         "phoneNarrative": {
-          "shortSummary": "Trumps split 4-1 or better without a bad spade ruff (and some 5-0 splits when ♠Q is in West)."
+          "shortSummary": "Trumps split 4-1 or better without 7-2 clubs or 0-6 diamonds (plus some 5-0 splits)."
         }
       },
       {
@@ -6118,7 +6118,7 @@
       ],
       "probPct": 98.45,
       "phoneNarrative": {
-        "shortSummary": "Trumps split 4-1 or better (plus some 5-0 breaks without a 6-0 diamond or 7-2 club split)."
+        "shortSummary": "Trumps split 4-1 or better (plus selected 5-0 breaks with favorable side suits)."
       }
     },
     "biddingNote": "Venice Cup 2023 (Marrakech). Trick 5 (9 cards left). Default constraint: E 2♣ overcall (≥5♣).",
@@ -6189,7 +6189,7 @@
     },
     "south": "KT32.AQJT86.AJ.9",
     "sureTricks": 9,
-    "tableStory": "At Trick 5 of 4♥ in the Venice Cup 2023 (Marrakech), South needed seven of the last nine tricks with ♥AQJT8 opposite ♥K2, ♦AJ, and a spade loser to manage. Fuglestad played ♠3 immediately to prepare a spade ruff in dummy and made 4♥ (10 tricks), whereas Meckstroth drew trumps starting with ♥Q and went down 1 (9 tricks). With East's 2♣ overcall, the solver prefers ♥Q (98.5%) and ♠T (95.4%) over ♠3 (69.8%), though ♠3 loses to ♠T only if West smoothly ducks with ♠Q8 to strand dummy's ♠9.",
+    "tableStory": "At Trick 5 of 4♥ in the Venice Cup 2023 (Marrakech), South needed seven of the last nine tricks with ♥AQJT8 opposite ♥K2, ♦AJ, and a spade loser to manage. Fuglestad played ♠3 immediately to prepare a spade ruff in dummy and made 4♥ (10 tricks), whereas Meckstroth drew trumps starting with ♥Q and went down 1 (9 tricks). With East's 2♣ overcall, the solver strongly prefers drawing trumps with ♥Q (98.5%) or leading ♠T (95.4%) over ♠3 (69.8%).",
     "target": 10,
     "title": "4♥ — Fuglestad vs Meckstroth (Venice Cup 2023 (Marrakech))",
     "totalLayouts": "24310",
@@ -7746,7 +7746,7 @@
     },
     "south": "KQ6.AT.KT86.AQT5",
     "sureTricks": 2,
-    "tableStory": "At Trick 5 of 1NT in the Venice Cup 2019 (Wuhan), South needed five of nine tricks with ♥T opposite ♥J98 and tenaces in spades and clubs. Senior led ♥T to knock out ♥Q and establish dummy's hearts as tricks and entries, making 1NT +2 (9 tricks), while Leslie cashed ♣A first and went down 1 (6 tricks). Given East's 1♥ response, the solver favors ♥T (54.8%) over ♣A (43.2%) and ♦K (33.9%).",
+    "tableStory": "At Trick 5 of 1NT in the Venice Cup 2019 (Wuhan), South needed five of nine tricks with singleton ♥T opposite ♥J98, ♠KQ6, and a club tenace (♣AQT). Senior led ♥T to force out ♥Q (putting West on play if West covers, or winning in hand if ducked, while establishing dummy's ♥J9 as winners if dummy is later put in), making 1NT +2 (9 tricks), while Leslie cashed ♣A first and went down 1 (6 tricks). Given East's 1♥ response, the solver favors ♥T (54.8%) over ♣A (43.2%) and ♦K (33.9%).",
     "target": 7,
     "title": "1NT — Senior vs Leslie (Venice Cup 2019 (Wuhan))",
     "totalLayouts": "24310",
@@ -7815,7 +7815,7 @@
           "contrast": "Alternative (35.0%) vs Best (36.8%)",
           "headline": "♦J (35.0%)",
           "plan": "Play ♦J, ♣9 (♣J), ♣A.",
-          "shortSummary": "Trumps split 3-2 and East holds ♦Q (plus ♣K in East on bad diamond splits).",
+          "shortSummary": "East holds ♦Q (plus ♣K in East on unfavorable diamond splits).",
           "watchOut": "",
           "whenItMakes": "♠ 1-7, trumps 3-2, not ♦ 0-6/1-5/6-0, ♦Q in East"
         },
@@ -7882,7 +7882,7 @@
           "contrast": "Alternative (25.2%) vs Best (36.8%)",
           "headline": "♣9 (♣J) (25.2%)",
           "plan": "Play ♣9 (♣J), ♦A, ♣A.",
-          "shortSummary": "Trumps split 3-2 and East holds ♦Q with favorable diamond and club lies.",
+          "shortSummary": "East holds ♦Q with favorable diamond and club lies.",
           "watchOut": "",
           "whenItMakes": "♠ 1-7, trumps 3-2, not ♦ 0-6/1-5/6-0, ♦Q in East"
         },
@@ -7975,7 +7975,7 @@
         "contrast": "Zimmermann chose ♣9 (11 tricks) vs Overbeeke's ♦J (10 tricks)",
         "headline": "♥Q (36.8%)",
         "plan": "Play ♥Q, ♣9, ♣4.",
-        "shortSummary": "Trumps split 3-2 and East holds ♣K (often needing ♣Q in East as well).",
+        "shortSummary": "East holds ♣K (often needing ♣Q in East as well, depending on minor splits).",
         "watchOut": "At the table: Zimmermann (♣9) vs Overbeeke (♦J).",
         "whenItMakes": "♠ 1-7, trumps 3-2, ♦ 2-4/6-0, ♣K in East"
       },
@@ -8036,7 +8036,7 @@
     },
     "south": "A42.KJT.AK9.AJT8",
     "sureTricks": 10,
-    "tableStory": "In this European Winter Games 2016 overtrick battle for 4♥ +1 (11 tricks), trumps were drawn by Trick 5 with dummy holding ♥Q6, ♦JT84, and ♣94 opposite ♦AK9 and ♣AJT8. Zimmermann led ♣9 to finesse clubs and made 4♥ +1 (11 tricks), whereas Overbeeke tried ♦J and made 4♥ (10 tricks). Against perfect defense the solver prefers cashing ♥Q first (36.8%) ahead of ♦J (35.0%) and ♣9 (25.2%), though ♣9 can also gain an extra trick if East mistakenly covers from a split honor holding.",
+    "tableStory": "In this European Winter Games 2016 overtrick battle for 4♥ +1 (11 tricks), trumps were drawn by Trick 5 with dummy holding ♥Q6, ♦JT84, and ♣94 opposite ♦AK9 and ♣AJT8. Zimmermann led ♣9 to finesse clubs and made 4♥ +1 (11 tricks), whereas Overbeeke tried ♦J and made 4♥ (10 tricks). Against best defense the solver prefers cashing ♥Q first (36.8%) ahead of ♦J (35.0%) and ♣9 (25.2%).",
     "target": 11,
     "title": "4♥ — Zimmermann vs Overbeeke (European Winter Games 2016)",
     "totalLayouts": "48620",
@@ -8273,7 +8273,7 @@
     },
     "south": "AKQ8.92.KJ942.Q3",
     "sureTricks": 3,
-    "tableStory": "At Trick 4 of 3NT in the European Open Champs Strasbourg 2023, South needed six of ten tricks with ♠Q8, ♥KQJ in dummy, and ♦KJ942 opposite ♦A86. Mauberquez cashed ♠Q first before committing in the red suits and made 3NT +2 (11 tricks), while Anklesaria led ♦2 immediately and went down 2 (7 tricks). The solver strongly favors starting diamonds with ♦4 to ♦A and back to ♦K (54.1%) over ♠Q (24.5%) and ♦9 (18.6%), since cashing ♠Q prematurely promotes the defense's ♠JT.",
+    "tableStory": "At Trick 4 of 3NT in the European Open Champs Strasbourg 2023, South needed six of ten tricks with ♠Q8, ♥KQJ in dummy, and ♦KJ942 opposite ♦A86. Mauberquez cashed ♠Q first before committing in the red suits and made 3NT +2 (11 tricks), while Anklesaria led ♦2 immediately and went down 2 (7 tricks). The solver strongly favors starting diamonds with ♦4 to ♦A and back to ♦K (54.1%) over ♠Q (24.5%) and ♦9 (18.6%), since testing ♦A and ♦K first brings home the suit on a 2-2 remaining split or singleton ♦Q without setting up East's ♠J first.",
     "target": 9,
     "title": "3NT — Mauberquez vs Anklesaria (European Open Champs Strasbourg 2023)",
     "totalLayouts": "43758",
@@ -9469,7 +9469,7 @@
     },
     "south": "KQ.A65.AKJ8.AJ98",
     "sureTricks": 1,
-    "tableStory": "At Trick 4 of 3NT in the Spingold 2019, South needed eight of ten tricks with both hands void in hearts and ♠A, ♦Q, and ♣Q missing. Passell led ♠K to force out ♠A while keeping minor-suit entries intact and made 3NT +1 (10 tricks); Klukowski tackled clubs immediately with ♣J and went down 2 (7 tricks). The solver ranks ♦A and ♠K ahead of ♣J against perfect defense, though ♣J can tempt West into covering with ♣Q.",
+    "tableStory": "At Trick 4 of 3NT in the Spingold 2019, South needed eight of ten tricks with both hands void in hearts and ♠A, ♦Q, and ♣Q missing. Passell led ♠K to force out ♠A while keeping minor-suit entries intact and made 3NT +1 (10 tricks); Klukowski tackled clubs immediately with ♣J and went down 2 (7 tricks). The solver ranks ♦A (32.4%) ahead of ♠K (26.8%) and ♣J (25.5%) against best defense.",
     "target": 9,
     "title": "3NT — Passell vs Klukowski (Spingold 2019)",
     "totalLayouts": "184756",
@@ -9523,7 +9523,7 @@
           "contrast": "Alternative (25.6%) vs Best (55.7%)",
           "headline": "♠A (25.6%)",
           "plan": "Play ♠A, ♥T.",
-          "shortSummary": "Spades split 2-4 with an extreme heart split (or ♥ 3-3/4-2, ♦ 4-3, and ♥A in East).",
+          "shortSummary": "Extreme heart splits (or ♥ 3-3/4-2, ♦ 4-3, and ♥A in East).",
           "watchOut": "",
           "whenItMakes": "♠ 2-4, ♥ 0-6, ♦ 4-3/5-2/6-1/7-0"
         },
@@ -10383,7 +10383,7 @@
       ],
       "probPct": 37.12,
       "phoneNarrative": {
-        "shortSummary": "Diamonds split 3-2 with favorable minor distribution, or East holds ♥J to avoid losing the club race."
+        "shortSummary": "East holds ♥J with manageable major splits, or ♦ 3-2 with ♦Q in East on select major breaks."
       }
     },
     "biddingNote": "World Transnational 2025 (Herning). Trick 7 (7 cards left).",
@@ -10453,7 +10453,7 @@
     },
     "south": "3.KT63.T9753.AQJ",
     "sureTricks": 7,
-    "tableStory": "In this World Transnational 2025 (Herning) overtrick battle for 1NT +1 (8 tricks), North needed five of seven tricks with ♠AQT7, ♥95, and ♦8 opposite ♠3, ♥KT6, and ♦753. Berkowitz led ♥9 toward ♥KT6 and made 1NT +1 (8 tricks), while O Rimstedt led ♦8 to force out the lone ♦Q and made 1NT (7 tricks). Single-dummy analysis still favors ♦8 (37.1%) to establish ♦753 immediately, failing mainly when the ♦Q holder can cash both remaining clubs (♣87).",
+    "tableStory": "In this World Transnational 2025 (Herning) overtrick battle for 1NT +1 (8 tricks), North needed five of seven tricks with ♠AQT7, ♥95, and ♦8 opposite ♠3, ♥KT6, and ♦753. Berkowitz led ♥9 toward ♥KT6 and made 1NT +1 (8 tricks), while O Rimstedt led ♦8 to force out the lone ♦Q and made 1NT (7 tricks). Single-dummy analysis still favors ♦8 (37.1%) to establish ♦753 immediately, failing mainly when West can win ♦Q or ♥J to cash the remaining clubs (♣87).",
     "target": 8,
     "title": "1NT — Berkowitz vs O Rimstedt (World Transnational 2025 (Herning))",
     "totalLayouts": "792",
@@ -10978,7 +10978,7 @@
     },
     "south": "9.KQ98742.K9.KJ3",
     "sureTricks": 10,
-    "tableStory": "In Cavendish 2001, declarer in 5♥x could afford just one more loser at Trick 5 with ♦A and ♣Q missing after West's 4♠ preempt. J. Meckstroth drew trumps first with ♥7 to avoid a diamond ruff and keep entries flexible for the club guess, making 5♥x +1 (12 tricks), while Guido Ferraro led ♦9 immediately and went down 1 (10 tricks). With the preempt constraint, both lines catch different layouts, and the solver gives drawing trumps (♥9, 76.2%) a slight edge over ♦9 (72.4%).",
+    "tableStory": "In Cavendish 2001, declarer in 5♥x could afford just one more loser at Trick 5 with ♦A and ♣Q missing after West's 4♠ preempt. J. Meckstroth drew trumps first with ♥7 (setting up to play West for ♣Q if ♦A is in East) and made 5♥x +1 (12 tricks), while Guido Ferraro led ♦9 immediately and went down 1 (10 tricks). Both lines win whenever ♦A is in West and differ on the ♣Q guess when East holds ♦A, with the solver giving ♥9 (76.2%) a slight edge over ♦9 (72.4%).",
     "target": 11,
     "title": "5♥x — J. Meckstroth vs Guido Ferraro (Cavendish 2001)",
     "totalLayouts": "1470",
@@ -11564,7 +11564,7 @@
     },
     "south": "Q8.9872.K863.J73",
     "sureTricks": 2,
-    "tableStory": "In Dutch Teams Final 1996, declarer in 3♥ faced an undertrick damage-control battle at Trick 5, needing six of the last nine tricks for down 1 (8 tricks) with ♥QJT out. Bertens cashed ♠K immediately to shed South's singleton ♣J and escaped for down 1 (8 tricks), while Maas led ♥K to draw a trump first and went down 2 (7 tricks). Both lines have clear layout merits, with single-dummy analysis favoring Maas's ♥K (81.3%) over ♠K (72.8%) and ♦2 (67.9%) to limit defensive ruffs.",
+    "tableStory": "In Dutch Teams Final 1996, declarer in 3♥ faced an undertrick damage-control battle at Trick 5, needing six of the last nine tricks for down 1 (8 tricks) with ♥QJT out. Bertens cashed ♠K immediately (intending to shed South's singleton ♣J on ♠J next) and escaped for down 1 (8 tricks), while Maas led ♥K to draw a trump first and went down 2 (7 tricks). Both lines have clear layout merits, with single-dummy analysis favoring Maas's ♥K (81.3%) over ♠K (72.8%) and ♦2 (67.9%) to limit defensive ruffs.",
     "target": 8,
     "title": "3♥ — Bertens vs Maas (Dutch Teams Final 1996)",
     "totalLayouts": "48620",
@@ -11629,7 +11629,7 @@
         "contrast": "Ventin chose ♠Q (10 tricks) vs Gawrys's ♥6 (9 tricks)",
         "headline": "♠Q (95.0%)",
         "plan": "Play ♠Q.",
-        "shortSummary": "Trumps split 2-2 or 1-3, or 3-1 unless a defender gets an early ruff on a 5-2 spade break.",
+        "shortSummary": "Trumps split 2-2 or 1-3 (avoiding extreme diamonds), or 3-1 when spades break 4-3 or 3-4.",
         "watchOut": "At the table: Ventin (♠Q) vs Gawrys (♥6).",
         "whenItMakes": "♠ 2-5 and ♥ 1-3 and not (♦ 0-7 or 1-6 or 2-5); ♠ 4-3 or 5-2 and ♥ 2-2 and not (♦ 6-1 or 7-0)"
       },
@@ -11690,7 +11690,7 @@
     },
     "south": "K.Q543.AQT.KJ953",
     "sureTricks": 3,
-    "tableStory": "In European Winter Games 2018, declarer in 4♥ needed seven of the last nine tricks with ♥KJ missing and high spades (♠QJ7) in dummy. Ventin cashed ♠Q immediately to pitch losers from hand and made 4♥ (10 tricks), while Gawrys led ♥6 toward ♥Q and went down 1 (9 tricks). The solver strongly backs ♠Q for safety (95.0% vs 70.8% for ♥6), though ♥6 was a reasonable overtrick try (56.1% vs 46.2% for 11 tricks) rather than a blind error.",
+    "tableStory": "In European Winter Games 2018, declarer in 4♥ needed seven of the last nine tricks with ♥KJ missing and ♠QJ7 in dummy (with ♠QJ high). Ventin cashed ♠Q immediately to pitch losers from hand and made 4♥ (10 tricks), while Gawrys led ♥6 toward ♥Q and went down 1 (9 tricks). The solver strongly backs ♠Q for safety (95.0% vs 70.8% for ♥6), though ♥6 was a reasonable overtrick try (56.1% vs 46.2% for 11 tricks) rather than a blind error.",
     "target": 10,
     "title": "4♥ — Ventin vs Gawrys (European Winter Games 2018)",
     "totalLayouts": "48620",
@@ -11901,7 +11901,7 @@
           "contrast": "Alternative (78.3%) vs Best (84.9%)",
           "headline": "♣6 (78.3%)",
           "plan": "Play ♣6, ♣A, ♠A, ♠3.",
-          "shortSummary": "Diamonds split 3-2 or 2-3 with manageable clubs, or 4-1/1-4 when ♠J lies in East or West has 4+ spades.",
+          "shortSummary": "Diamonds split 3-2 or 2-3 with manageable clubs, or 4-1/1-4 when ♠J lies in East or East has 4+ spades.",
           "watchOut": "",
           "whenItMakes": "♠ 0-6 and ♥ 5-2 or 6-1 and ♦ 3-2; ♠ 2-4 or 3-3 and ♥ 6-1 and ♦ 1-4 and ♠J in East"
         },
@@ -12033,7 +12033,7 @@
     },
     "south": "QT93.AT753.K.K86",
     "sureTricks": 2,
-    "tableStory": "In IOC Grand Prix 2000, declarer in 3NT needed seven of the last eleven tricks with ♠QT93 opposite ♠AK2 and dummy's ♦QJ9843 backed only by ♣A. Guido Ferraro led ♠3 to preserve his spade tenace and dummy entries, making 3NT (9 tricks), while Franky Karwur led ♠T into the missing ♠J and went down 2 (7 tricks). Single-dummy analysis agrees ♠3 (84.9%) is best, ahead of ♣6 (78.3%), keeping full control of the spade suit and dummy access.",
+    "tableStory": "In IOC Grand Prix 2000, declarer in 3NT needed seven of the last eleven tricks with ♠QT93 opposite ♠AK2 and dummy's ♦QJ9843 with only ♣A as a side entry. Guido Ferraro led ♠3 to preserve his spade tenace and dummy entries, making 3NT (9 tricks), while Franky Karwur led ♠T into the missing ♠J and went down 2 (7 tricks). Single-dummy analysis agrees ♠3 (84.9%) is best, ahead of ♣6 (78.4%), keeping full control of the spade suit and dummy access.",
     "target": 9,
     "title": "3NT — Guido Ferraro vs Franky Karwur (IOC Grand Prix 2000)",
     "totalLayouts": "705432",
@@ -12104,7 +12104,7 @@
         ],
         "probPct": 18.25,
         "phoneNarrative": {
-          "shortSummary": "Trumps split 4-1 (West long) without an awkward 5-2 club and bad diamond break."
+          "shortSummary": "Trumps split 4-1 (East long), avoiding 5-2 clubs with an unfavorable diamond break."
         }
       },
       {
@@ -12170,7 +12170,7 @@
         ],
         "probPct": 18.25,
         "phoneNarrative": {
-          "shortSummary": "Trumps split 4-1 (West long) with compatible heart and diamond distributions."
+          "shortSummary": "Trumps split 4-1 (East long) with compatible heart and diamond distributions."
         }
       }
     ],
@@ -12306,7 +12306,7 @@
     },
     "south": "AKQ973.T2.AQ.854",
     "sureTricks": 2,
-    "tableStory": "In European Champs 1997, declarer in 3♠ needed seven of the last ten tricks with ♠KQ973 opposite ♠T and ♦AQ opposite ♦K8754 after West's 2♥ overcall. Koch-Palmund drew trumps right away with ♠K (planning to overtake ♦Q with ♦K once trumps are gone) and made 3♠ (9 tricks), whereas Parezanin D cashed ♦A first and went down 1 (8 tricks). With the 2♥ constraint, the solver strongly endorses ♠K (77.8%) over ♦A or ♦Q (18.2% each), which allow a diamond ruff.",
+    "tableStory": "In European Champs 1997, declarer in 3♠ needed seven of the last ten tricks with ♠KQ973 opposite ♠T and ♦AQ opposite ♦K8754 after West's 2♥ overcall. Koch-Palmund drew trumps right away with ♠K (securing five trump tricks plus ♦AQ on a 3-2 split) and made 3♠ (9 tricks), whereas Parezanin D cashed ♦A first and went down 1 (8 tricks). With the 2♥ constraint, the solver strongly endorses ♠K (77.8%) over starting with ♦Q or ♦A (18.3% each on lines targeting 4-1 trumps in East).",
     "target": 9,
     "title": "3♠ — Koch-Palmund vs Parezanin D (European Champs 1997)",
     "totalLayouts": "60038",
@@ -13380,7 +13380,7 @@
     },
     "south": "A5.AKJT32.Q8.K76",
     "sureTricks": 3,
-    "tableStory": "In Spingold 1998, 2♥ was already cold, turning Trick 4 into an overtrick battle for 10 tricks (2♥ +2) as dummy discarded on South's ♥J after West pitched ♦2. Chambers discarded ♦3 to keep ♠Q74 and ♣AJ53 intact and made 2♥ +2 (10 tricks), while Munson pitched ♠4 for 2♥ +1 (9 tricks). After East's 1♠ opening, the two discards target different honor placements, with the solver favoring a spade pitch to play West for ♣Q (56.3%) over ♦3 (33.5%) or ♣5 (16.4%).",
+    "tableStory": "In Spingold 1998, 2♥ was already cold, turning Trick 4 into an overtrick battle for 10 tricks (2♥ +2) as dummy discarded on South's ♥J after West pitched ♦2. Chambers discarded ♦3 to keep ♠Q74 and ♣AJ53 intact and made 2♥ +2 (10 tricks), while Munson pitched ♠4 for 2♥ +1 (9 tricks). After East's 1♠ opening, the solver favors playing West for ♣Q (56.3%) over playing West for ♠K after ♦3 (33.5%) or targeting both honors in East after ♣5 (16.4%) or ♠4 (10.2%).",
     "target": 10,
     "title": "2♥ — Chambers vs Munson (Spingold 1998)",
     "totalLayouts": "24310",
@@ -13550,7 +13550,7 @@
         "♠ 2-5 and ♥ 4-1 and ♦ 4-4 and ♣ 3-3"
       ],
       "phoneNarrative": {
-        "shortSummary": "East holds ♥Q on a 3-2/2-3 trump break, or West holds ♥Q on a 4-1 or 5-0 break."
+        "shortSummary": "East holds ♥Q on a 3-2/2-3 trump break, or West holds singleton ♥Q on a 4-1 break."
       }
     },
     "biddingNote": "USBC Trials 1999. Trick 4 (10 cards left).",
@@ -13602,7 +13602,7 @@
     },
     "south": "32.AJT876.Q2.Q32",
     "sureTricks": 1,
-    "tableStory": "In USBC Trials 1999, 4♥ was cold, making Trick 4 an overtrick battle for 11 tricks (4♥ +1) over ♥AJT87 opposite ♥K2. Katz led ♥J to finesse West for ♥Q and made 4♥ (10 tricks), while Martel led ♥7 to ♥K for 4♥ +1 (11 tricks). The solver ranks ♥7 or ♥8 to ♥K ahead of ♣Q and ♥J, and on a 4-1 heart break in East, beating it requires East to find a non-trivial club discard on a spade ruff rather than ruffing or pitching a diamond.",
+    "tableStory": "In USBC Trials 1999, 4♥ was cold, making Trick 4 an overtrick battle for 11 tricks (4♥ +1) over ♥AJT87 opposite ♥K2. Katz led ♥J to finesse West for ♥Q and made 4♥ (10 tricks), while Martel led ♥7 to ♥K for 4♥ +1 (11 tricks). The solver backs leading low to ♥K (42.5%) ahead of ♣Q (40.2%) and ♥J (35.2%), picking up ♥Q in East as well as singleton ♥Q in West.",
     "target": 11,
     "title": "4♥ — Martel vs Katz (USBC Trials 1999)",
     "totalLayouts": "184756",
@@ -14351,7 +14351,7 @@
     },
     "south": "T832.432.52.AQJ8",
     "sureTricks": 7,
-    "tableStory": "In World Bridge Teams 2019 (Wuhan), declarer in 2♠ needed four of the last five tricks with ♠T83 opposite ♠AKJ and six trumps out after East's 1♥ and West's 2♥ raise. Vergoed led ♠3 to finesse ♠J against West's ♠Q and made 2♠ (8 tricks), whereas J Wolpert led ♥4 to ruff in dummy first and went down 1 (7 tricks). With both defenders void in the minors, ruffing ♥4 first invites an overruff; the solver confirms the trump finesse (♠8 to ♠J, 55.6%) is best.",
+    "tableStory": "In World Bridge Teams 2019 (Wuhan), declarer in 2♠ needed four of the last five tricks with ♠T83 opposite ♠AKJ and six trumps out after East's 1♥ and West's 2♥ raise. Vergoed led ♠3 to finesse ♠J against West's ♠Q and made 2♠ (8 tricks), whereas J Wolpert led ♥4 to ruff in dummy first and went down 1 (7 tricks). Ruffing ♥4 first puts dummy on lead and gives up the trump finesse against West's ♠Q; the solver confirms leading a trump to ♠J (55.6%) is best.",
     "target": 8,
     "title": "2♠ — Vergoed vs J Wolpert (World Bridge Teams 2019 (Wuhan))",
     "totalLayouts": "180",
@@ -14389,7 +14389,7 @@
         ],
         "probPct": 46.74,
         "phoneNarrative": {
-          "shortSummary": "West holds ♥Q (and hearts are not 5-0)."
+          "shortSummary": "West holds ♥Q."
         }
       }
     ],
@@ -14516,7 +14516,7 @@
     },
     "south": "AJ98765.AJT5..K3",
     "sureTricks": 11,
-    "tableStory": "In European Champions' Cup 2022, 4♠ was cold with opponents out of trumps, turning Trick 5 into an overtrick battle for 12 tricks (4♠ +2) over ♥K984 opposite ♥AJT5. Starkowski led ♣6 toward singleton ♣K before finessing West for ♥Q and made 4♠ +2 (12 tricks), while Arts cashed ♥K to finesse East for 4♠ +1 (11 tricks). After West's 2♦ and East's 3♦, the solver slightly favors ♥K (53.3%) over ♠T (46.7%), though ♣6 also tests whether East ducks ♣A and gathers clues before guessing ♥Q.",
+    "tableStory": "In European Champions' Cup 2022, 4♠ was cold with opponents out of trumps, turning Trick 5 into an overtrick battle for 12 tricks (4♠ +2) over ♥K984 opposite ♥AJT5. Starkowski led ♣6 toward singleton ♣K before finessing West for ♥Q and made 4♠ +2 (12 tricks), while Arts cashed ♥K to finesse East for 4♠ +1 (11 tricks). After West's 2♦ and East's 3♦, the solver slightly favors ♥K (53.3%) over ♠T (46.7%), though ♣6 gathers high-card and count clues before guessing ♥Q.",
     "target": 12,
     "title": "4♠ — Starkowski vs Arts (European Champions' Cup 2022)",
     "totalLayouts": "30360",
@@ -14608,7 +14608,7 @@
         "contrast": "Bianchedi chose ♠4 (9 tricks) vs Hurd's ♠J (8 tricks)",
         "headline": "♠7 (♠A) (74.2%)",
         "plan": "Play ♠7 (♠A), ♥9 (ruffing ♠J), ♣7.",
-        "shortSummary": "Trumps split 3-1 or 4-0 (West long), 2-2 with ♠K in West, or 1-3 with ♠K in East.",
+        "shortSummary": "Trumps split 3-1 or 4-0 (East long), 2-2 with ♠K in West, or 1-3 with ♠K in East.",
         "watchOut": "At the table: Bianchedi (♠4) vs Hurd (♠J).",
         "whenItMakes": "trumps 3-1/4-0"
       },
@@ -15436,7 +15436,7 @@
     },
     "south": "AQJT7.Q9.KQT.J32",
     "sureTricks": 8,
-    "tableStory": "In Venice Cup 2017 (Lyon), both tables reached Trick 7 in 3NT needing six of the last seven tricks with North on lead holding ♠65 ♥J85 ♦A8 opposite South's ♠AQJT ♦KQT. Tutty led ♥J to cash the master heart while still in dummy and made 3NT +1 (10 tricks), whereas Weinstein led ♠5 for the spade finesse and went down 1 (8 tricks). Single-dummy analysis favors unblocking ♦A before playing ♥J (81.7%), ahead of ♥J immediately (70.0%), while ♠5 relies on the spade finesse with no defensive trap.",
+    "tableStory": "In Venice Cup 2017 (Lyon), both tables reached Trick 7 in 3NT needing six of the last seven tricks with North on lead holding ♠65 ♥J85 ♦A8 opposite South's ♠AQJT ♦KQT and West known to hold ♠K982 after East pitched ♦2 at Trick 1. Tutty led ♥J to cash the master heart while still in dummy and made 3NT +1 (10 tricks), whereas Weinstein led ♠5 into West's known ♠K and went down 1 (8 tricks). Single-dummy analysis favors cashing ♦A before playing ♥J (81.7%), ahead of ♥J immediately (70.0%), whereas ♠5 strands dummy's ♥J and hands West the lead.",
     "target": 9,
     "title": "3NT — Tutty vs Weinstein (Venice Cup 2017 (Lyon))",
     "totalLayouts": "120",
@@ -16130,7 +16130,7 @@
     },
     "south": "K97.QT73.2.AJ532",
     "sureTricks": 8,
-    "tableStory": "In Senior USBC 2017, this Trick 8 position in 1NT is an overtrick battle for 1NT +2 (9 tricks), with South holding ♠K97 ♦2 ♣J5 opposite ♠AJT ♦KT7 and no clubs left out. Boyd cashed ♣J first and made 1NT +2 (9 tricks), while Hamman (recorded as playing ♣A) finished with 1NT +1 (8 tricks). Against perfect defense the solver strongly prefers starting with ♠K (58.0%) over ♣J (18.2%), though cashing clubs early forces two blind discards that can induce a defensive slip at the table.",
+    "tableStory": "In Senior USBC 2017, this Trick 8 position in 1NT is an overtrick battle for 1NT +2 (9 tricks), with South holding ♠K97 ♦2 ♣J5 opposite ♠AJT ♦KT7 and no clubs left out. Boyd cashed ♣J first and made 1NT +2 (9 tricks), while Hamman (recorded as playing ♣A) finished with 1NT +1 (8 tricks). Single-dummy analysis favors starting with ♠K (58.0%) to finesse West for ♠Q while keeping the clubs, well ahead of cashing ♣J and pitching ♠J for an East endplay (18.2%).",
     "target": 9,
     "title": "1NT — Boyd vs Hamman (Senior USBC 2017)",
     "totalLayouts": "462",
@@ -16857,7 +16857,7 @@
     },
     "south": "AKJT2..A9762.K93",
     "sureTricks": 3,
-    "tableStory": "In Bermuda Bowl 2022 (Salsomaggiore), both declarers reached Trick 5 in 4♠ needing seven of the last nine tricks, with South holding ♠AKJT2 ♦976 ♣K opposite dummy's diamond-void ♠Q84 ♥9865 ♣J2. Livgard immediately led ♦6 to ruff a diamond in dummy and made 4♠ (10 tricks), while K Bertheau started with ♠A and went down 1 (9 tricks). Single-dummy analysis confirms that ruffing a diamond right away (♦9 ruffed with ♠Q, 99.9%) is nearly airtight, ahead of ♣K (96.3%), while ♠A needlessly risks losing trump control.",
+    "tableStory": "In Bermuda Bowl 2022 (Salsomaggiore), both declarers reached Trick 5 in 4♠ needing seven of the last nine tricks, with South holding ♠AKJT2 ♦976 ♣K opposite dummy's diamond-void ♠Q84 ♥9865 ♣J2. Livgard immediately led ♦6 to ruff a diamond in dummy and made 4♠ (10 tricks), while K Bertheau started with ♠A and went down 1 (9 tricks). Single-dummy analysis confirms that ruffing a diamond right away (♦9 ruffed with ♠Q, 99.9%) is nearly airtight, ahead of ♣K (96.3%), while ♠A needlessly burns a trump before ruffing diamonds.",
     "target": 10,
     "title": "4♠ — Livgard vs K Bertheau (Bermuda Bowl 2022 (Salsomaggiore))",
     "totalLayouts": "48620",
@@ -16920,7 +16920,7 @@
           "contrast": "Alternative (52.6%) vs Best (88.4%)",
           "headline": "♠Q (52.6%)",
           "plan": "Play ♠Q, ♠8, ♥T, ♥J.",
-          "shortSummary": "East holds ♥Q (unless hearts split 0-6).",
+          "shortSummary": "East holds ♥Q.",
           "watchOut": "",
           "whenItMakes": "♠ 1-3 and ♥ 1-5 and not (♦ 0-8 or 1-7 or 2-6 or 8-0) and ♥Q in East; ♠ 1-3 and ♥ 2-4 or 3-3 or 6-0 and not (♦ "
         },
@@ -16999,7 +16999,7 @@
         "contrast": "Sellden chose ♥4 (13 tricks) vs Gawrys's ♠Q (12 tricks)",
         "headline": "♥8 (88.4%)",
         "plan": "Play ♥8, ♥K, ♥J, ♥A.",
-        "shortSummary": "Hearts split 4-2, 3-3, 2-4, or 0-6, or 5-1/1-5 with ♥Q in the long hand.",
+        "shortSummary": "Hearts split 4-2, 3-3, 2-4, or 0-6, or 5-1/1-5 with singleton ♥Q.",
         "watchOut": "At the table: Sellden (♥4) vs Gawrys (♠Q).",
         "whenItMakes": "♠ 1-3 and ♥ 0-6 and ♦ 4-4 or 5-3 or 6-2 or 7-1; ♠ 1-3 and ♥ 1-5 and not (♦ 0-8 or 1-7 or 2-6 or 8-0) and ♥Q in"
       },
@@ -17054,7 +17054,7 @@
     },
     "south": "J86543.KJ.974.Q8",
     "sureTricks": 12,
-    "tableStory": "In d'Orsi Senior Bowl 2022 (Salsomaggiore), both tables reached Trick 4 in 7♠ needing all ten remaining tricks with only ♠T outstanding, holding dummy's ♠Q ♥AT874 ♦J ♣AK6 opposite South's ♠J865 ♥KJ ♦97 ♣Q8. Sellden started hearts immediately with ♥4, preserving ♠Q for a diamond ruff or late entry, and made 7♠ (13 tricks), while Gawrys drew ♠Q first and went down 1 (12 tricks). Single-dummy analysis strongly favors starting hearts right away (♥8, 88.4%) over ♠Q (52.6%), which forfeits the diamond-ruff option.",
+    "tableStory": "In d'Orsi Senior Bowl 2022 (Salsomaggiore), both tables reached Trick 4 in 7♠ needing all ten remaining tricks with only ♠T outstanding, holding dummy's ♠Q ♥AT874 ♦J ♣AK6 opposite South's ♠J865 ♥KJ ♦97 ♣Q8. Sellden started hearts immediately with ♥4, preserving ♠Q as a crucial trump entry to dummy, and made 7♠ (13 tricks), while Gawrys drew ♠Q first and went down 1 (12 tricks). Single-dummy analysis strongly favors starting hearts right away (♥8, 88.4%) over ♠Q (52.6%), which surrenders that trump entry needed to establish hearts when West holds ♥Q.",
     "target": 13,
     "title": "7♠ — Sellden vs Gawrys (d'Orsi Senior Bowl 2022 (Salsomaggiore))",
     "totalLayouts": "92378",
@@ -17146,7 +17146,7 @@
           "contrast": "Alternative (47.4%) vs Best (79.1%)",
           "headline": "♣J (47.4%)",
           "plan": "Play ♣J, ♣9.",
-          "shortSummary": "Clubs do not split 2-2 and West holds ♣Q.",
+          "shortSummary": "Clubs split 1-3 (West holds ♣Q).",
           "watchOut": "",
           "whenItMakes": "not ♣ 2-2"
         },
@@ -17303,7 +17303,7 @@
     },
     "south": "AT64.A9752.A4.A9",
     "sureTricks": 7,
-    "tableStory": "In Bermuda Bowl 2019 (Wuhan), both tables reached Trick 4 in 3NT needing seven of the last ten tricks; after South led ♣9 and West played ♣7, only ♣Q was missing opposite dummy's ♣KJT854. Pejacsevic ducked with ♣4 to let ♣9 ride and keep dummy's clubs running, making 3NT +3 (12 tricks), while Kazmucha rose ♣K hoping ♣Q would drop and went down 2 (7 tricks). Single-dummy analysis strongly favors letting ♣9 run (79.1%) over ♣J (47.4%), while rising ♣K simply strands ♣Q in West against best defense.",
+    "tableStory": "In Bermuda Bowl 2019 (Wuhan), both tables reached Trick 4 in 3NT needing seven of the last ten tricks; after South led ♣9 and West played ♣7, only ♣Q was missing opposite dummy's ♣KJT854. Pejacsevic ducked with ♣4 to let ♣9 ride and catch ♣Q in West, making 3NT +3 (12 tricks), while Kazmucha rose ♣K hoping ♣Q would drop and went down 2 (7 tricks) when West won ♣Q and ran diamonds. Against best defense, single-dummy analysis favors rising ♣K (79.1%, winning on all 2-2 splits plus safe diamond layouts) over finessing ♣J or ducking ♣4 (47.4%).",
     "target": 9,
     "title": "3NT — Pejacsevic vs Kazmucha (Bermuda Bowl 2019 (Wuhan))",
     "totalLayouts": "92378",
@@ -17528,7 +17528,7 @@
     },
     "south": "J86.AKJ73.AQ.T63",
     "sureTricks": 8,
-    "tableStory": "In European Team Champs Budapest 2016, both tables reached Trick 5 in 3NT needing six of the last nine tricks, with South holding ♠J ♥AKJ73 ♣T63 opposite dummy's ♥T5 ♦JT6 ♣AJ72 (♦JT are winners). Ingimarsson led ♣3 to access dummy and made 3NT +2 (11 tricks), while Matziaris led ♥3 and went down 1 (8 tricks). The solver ties ♣T to ♣A (60.5%) with ♥A (60.0%), ahead of ♠J (21.1%); ♥3 loses whenever East wins ♥Q for a spade shift, though it tests second-hand-low if West has ♥Q.",
+    "tableStory": "In European Team Champs Budapest 2016, both tables reached Trick 5 in 3NT needing six of the last nine tricks, with South holding ♠J ♥AKJ73 ♣T63 opposite dummy's ♥T5 ♦JT6 ♣AJ72 (♦JT are winners). Ingimarsson led ♣3 to access dummy and made 3NT +2 (11 tricks), while Matziaris led ♥3 and went down 1 (8 tricks). With East already void in diamonds (♦ 1-5) and thus favored to hold ♥Q, the solver ties ♣T to ♣A (60.5%) with ♥A (60.0%), ahead of ♠J (21.1%), whereas ♥3 loses whenever East wins ♥Q for a spade shift.",
     "target": 9,
     "title": "3NT — Ingimarsson vs Matziaris (European Team Champs Budapest 2016)",
     "totalLayouts": "5005",
@@ -18047,7 +18047,7 @@
       ],
       "probPct": 60.7,
       "phoneNarrative": {
-        "shortSummary": "Hearts split 2-2 or 4-0, or 3-1/1-3 with ♥Q in the long heart hand."
+        "shortSummary": "Hearts split 2-2 or 4-0, or 3-1/1-3 with singleton ♥Q (plus ♠ 6-3 with ♥ 3-1)."
       }
     },
     "biddingNote": "European Winter Games 2018. Trick 5 (9 cards left). Default constraint: E 1♠ (≥4♠), W 4♠ (≥3♠).",
@@ -18296,7 +18296,7 @@
     },
     "south": "K65.7.Q983.KJT53",
     "sureTricks": 8,
-    "tableStory": "In Bermuda Bowl 2017 (Lyon), both declarers reached Trick 5 in 3NT needing seven of the last nine tricks, with dummy on lead holding ♥AKJ2 ♦A2 ♣984 opposite South's ♥7 ♦Q983 ♣KJT5. Nanev led ♦2 toward ♦Q and made 3NT (9 tricks), while Martens led ♣9 to attack clubs first and went down 2 (7 tricks). Assuming perfect defense, the solver strongly prefers cashing ♥A first (59.6%) over ♦2 (11.7%), because double-dummy East rises ♦K second-hand; at the table, however, ♦2 is a genuine trap if East ducks smoothly.",
+    "tableStory": "In Bermuda Bowl 2017 (Lyon), both declarers reached Trick 5 in 3NT needing seven of the last nine tricks, with dummy on lead holding ♥AKJ2 ♦A2 ♣984 opposite South's ♥7 ♦Q983 ♣KJT5. Nanev led ♦2 toward ♦Q and made 3NT (9 tricks), while Martens led ♣9 to attack clubs first and went down 2 (7 tricks). Against best defense, the solver strongly prefers cashing ♥A first (59.6%) over ♦2 (11.7%), because East can rise with ♦K and cash ♠T9 to set the contract immediately.",
     "target": 9,
     "title": "3NT — Nanev vs Martens (Bermuda Bowl 2017 (Lyon))",
     "totalLayouts": "11440",
@@ -18740,7 +18740,7 @@
     },
     "south": "963.AQ76.K54.Q32",
     "sureTricks": 9,
-    "tableStory": "In Senior USBC 2017, both tables reached Trick 5 in 4♥ needing six of the last nine tricks with opponents out of trumps, South holding ♠963 ♥Q ♦K54 ♣32 opposite dummy's ♠K2 ♥9 ♦8 ♣AJT98. M Cohen immediately led ♣2 to establish dummy's clubs while keeping ♥9 as a diamond stopper and entry, making 4♥ +1 (11 tricks), while Zia played ♥Q (recorded as ♣Q) first, crashing ♥9, and went down 1 (9 tricks). With West's 2♦ overcall, single-dummy analysis favors leading a club (♣3, 74.7%) over ♥Q (53.8%).",
+    "tableStory": "In Senior USBC 2017, both tables reached Trick 5 in 4♥ needing six of the last nine tricks with opponents out of trumps, South holding ♠963 ♥Q ♦K54 ♣32 opposite dummy's ♠K2 ♥9 ♦8 ♣AJT98. M Cohen immediately led ♣2 to establish dummy's clubs while keeping ♥9 in dummy to ruff a diamond and reach them, making 4♥ +1 (11 tricks), while Zia played ♥Q (recorded as ♣Q) first, crashing ♥9, and went down 1 (9 tricks). With West's 2♦ overcall, single-dummy analysis favors leading a club (♣3, 74.7%) over ♥Q (53.8%).",
     "target": 10,
     "title": "4♥ — M Cohen vs Zia (Senior USBC 2017)",
     "totalLayouts": "33130",
