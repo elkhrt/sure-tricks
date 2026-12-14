@@ -1215,30 +1215,48 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
           !(activeDeal && atDealStart && probTarget === activeDeal.target && maxProbResult.isRefining) ? (
             <div className={`mp-result-body ${!maxProbIsFresh ? 'is-stale' : ''}`}>
               <div className="mp-result-top">
-                <span className="mp-sd-badge">
-                  {hasCustomWeights ? 'Weighted Best Line' : 'Best Line Found'}{' '}
-                  {maxProbResult.bestProbPct.toFixed(1)}%
-                </span>
-                {!hasCustomWeights && (() => {
+                {(() => {
+                  const cardsLeft = Math.max(
+                    1,
+                    validation.north.cards.length - Math.floor(playedCards.length / 4),
+                  );
                   const ddHigh = maxProbResult.ddWinPct;
                   const ddLow = Math.min(
                     ddHigh,
                     Math.max(maxProbResult.bestProbPct, Math.max(0, ddHigh - maxProbResult.ddUnknownPct)),
                   );
-                  const isExact = maxProbResult.ddUnknownPct <= 0.05 || ddHigh - ddLow < 0.05;
+                  const isDdExact = maxProbResult.ddUnknownPct <= 0.05 || ddHigh - ddLow < 0.05;
+                  const ddText = isDdExact
+                    ? `${ddHigh.toFixed(1)}%`
+                    : `${ddLow.toFixed(1)}%–${ddHigh.toFixed(1)}%`;
+                  const isOptimal =
+                    !hasCustomWeights &&
+                    (maxProbResult.bestProbPct >= ddHigh - 0.05 ||
+                      (cardsLeft <= 8 && maxProbResult.ddUnknownPct <= 0.05 && !maxProbResult.isRefining));
                   return (
-                    <span
-                      className="mp-dd-badge"
-                      title={
-                        isExact
-                          ? 'Exact double-dummy makeable percentage'
-                          : `Guaranteed double-dummy makeable range (${ddLow.toFixed(1)}% proven makeable to ${ddHigh.toFixed(1)}% upper bound; ${maxProbResult.ddUnknownPct.toFixed(1)}% unresolved)`
-                      }
-                    >
-                      {isExact
-                        ? `Double-Dummy Ceiling ${ddHigh.toFixed(1)}%`
-                        : `Double-Dummy Ceiling ${ddLow.toFixed(1)}–${ddHigh.toFixed(1)}%`}
-                    </span>
+                    <>
+                      <span className="mp-sd-badge">
+                        {hasCustomWeights
+                          ? `Weighted Best Line Found ${maxProbResult.bestProbPct.toFixed(1)}%`
+                          : isOptimal
+                          ? `Optimal Line Found ${maxProbResult.bestProbPct.toFixed(1)}%`
+                          : `Best Line Found ${maxProbResult.bestProbPct.toFixed(1)}%`}
+                      </span>
+                      {!hasCustomWeights && (
+                        <span
+                          className="mp-dd-badge"
+                          title={
+                            isDdExact
+                              ? 'Exact double-dummy makeable ceiling'
+                              : `Guaranteed double-dummy ceiling range (${ddLow.toFixed(1)}% proven makeable to ${ddHigh.toFixed(1)}% upper bound; ${maxProbResult.ddUnknownPct.toFixed(1)}% unresolved)`
+                          }
+                        >
+                          {isOptimal
+                            ? `(DD ceiling ${ddText})`
+                            : `(better lines may be available; DD ceiling ${ddText})`}
+                        </span>
+                      )}
+                    </>
                   );
                 })()}
                 {maxProbResult.isRefining && isSolvingMaxProb && (
@@ -1392,31 +1410,46 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
           ) : activeDeal && atDealStart ? (
               <div className="mp-result-body">
                 <div className="mp-result-top">
-                  <span className="mp-sd-badge">
-                    {activeDeal.isSureTricks
-                      ? '100% SURE'
-                      : `Best Line Found ${activeDeal.bestLine.probPct.toFixed(1)}%`}
-                  </span>
                   {(() => {
+                    const cardsLeft = Math.max(
+                      1,
+                      validation.north.cards.length - Math.floor(playedCards.length / 4),
+                    );
                     const ddHigh = activeDeal.ddWinPct;
                     const ddLow = Math.min(
                       ddHigh,
                       Math.max(activeDeal.bestLine.probPct, Math.max(0, ddHigh - activeDeal.ddUnknownPct)),
                     );
-                    const isExact = activeDeal.ddUnknownPct <= 0.05 || ddHigh - ddLow < 0.05;
+                    const isDdExact = activeDeal.ddUnknownPct <= 0.05 || ddHigh - ddLow < 0.05;
+                    const ddText = isDdExact
+                      ? `${ddHigh.toFixed(1)}%`
+                      : `${ddLow.toFixed(1)}%–${ddHigh.toFixed(1)}%`;
+                    const isOptimal =
+                      activeDeal.isSureTricks ||
+                      activeDeal.bestLine.probPct >= ddHigh - 0.05 ||
+                      (cardsLeft <= 8 && activeDeal.ddUnknownPct <= 0.05);
                     return (
-                      <span
-                        className="mp-dd-badge"
-                        title={
-                          isExact
-                            ? 'Exact double-dummy makeable percentage'
-                            : `Guaranteed double-dummy makeable range (${ddLow.toFixed(1)}% proven makeable to ${ddHigh.toFixed(1)}% upper bound; ${activeDeal.ddUnknownPct.toFixed(1)}% unresolved)`
-                        }
-                      >
-                        {isExact
-                          ? `Double-Dummy Ceiling ${ddHigh.toFixed(1)}%`
-                          : `Double-Dummy Ceiling ${ddLow.toFixed(1)}–${ddHigh.toFixed(1)}%`}
-                      </span>
+                      <>
+                        <span className="mp-sd-badge">
+                          {activeDeal.isSureTricks
+                            ? 'Optimal Line Found 100.0%'
+                            : isOptimal
+                            ? `Optimal Line Found ${activeDeal.bestLine.probPct.toFixed(1)}%`
+                            : `Best Line Found ${activeDeal.bestLine.probPct.toFixed(1)}%`}
+                        </span>
+                        <span
+                          className="mp-dd-badge"
+                          title={
+                            isDdExact
+                              ? 'Exact double-dummy makeable ceiling'
+                              : `Guaranteed double-dummy ceiling range (${ddLow.toFixed(1)}% proven makeable to ${ddHigh.toFixed(1)}% upper bound; ${activeDeal.ddUnknownPct.toFixed(1)}% unresolved)`
+                          }
+                        >
+                          {isOptimal
+                            ? `(DD ceiling ${ddText})`
+                            : `(better lines may be available; DD ceiling ${ddText})`}
+                        </span>
+                      </>
                     );
                   })()}
                   <span className="mp-leads">
