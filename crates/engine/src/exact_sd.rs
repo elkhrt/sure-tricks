@@ -13013,13 +13013,17 @@ fn build_state_with_explicit_pins(
         while pe != 0 {
             let r = pe.trailing_zeros() as u8;
             pe &= pe - 1;
-            st = pin_card_to_east(&st, ctx, Card::new(Suit::from_usize(s), r))?;
+            if (st.pinned_e[s] & (1u16 << r)) == 0 {
+                st = pin_card_to_east(&st, ctx, Card::new(Suit::from_usize(s), r))?;
+            }
         }
         let mut pw = extra_w[s];
         while pw != 0 {
             let r = pw.trailing_zeros() as u8;
             pw &= pw - 1;
-            st = pin_card_to_west(&st, ctx, Card::new(Suit::from_usize(s), r))?;
+            if (st.pinned_w[s] & (1u16 << r)) == 0 {
+                st = pin_card_to_west(&st, ctx, Card::new(Suit::from_usize(s), r))?;
+            }
         }
     }
     st.propagate_forced_pins(ctx);
@@ -13807,10 +13811,13 @@ fn extend_combination_over_uncovered_with_dead(
             .collect();
         rem_shapes.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
-        // Candidate floating honors: top 2 floating cards per suit with rank >= 8 (T, J, Q, K, A).
+        // Candidate floating honors: top 2 floating cards per suit with rank >= 8 (T, J, Q, K, A),
+        // PLUS the lowest floating card in the trump suit (or any short-floating suit with <= 4
+        // cards) so tail overruff-avoidance cases (e.g. `♣8 in West` out of `♣JT8`) are topped up!
         let mut cand_cards: Vec<Card> = Vec::new();
         for s in 0..4 {
-            let mut fl = b_st.floating[s];
+            let orig_fl = b_st.floating[s];
+            let mut fl = orig_fl;
             for _ in 0..2 {
                 if fl == 0 {
                     break;
@@ -13821,6 +13828,18 @@ fn extend_combination_over_uncovered_with_dead(
                 }
                 cand_cards.push(Card::new(Suit::from_usize(s), r));
                 fl &= !(1u16 << r);
+            }
+            if orig_fl != 0
+                && b_pe == [0; 4]
+                && b_pw == [0; 4]
+                && ctx.trump.map_or(false, |t| t.index() == s)
+                && orig_fl.count_ones() <= 4
+            {
+                let low_r = orig_fl.trailing_zeros() as u8;
+                let low_c = Card::new(Suit::from_usize(s), low_r);
+                if !cand_cards.contains(&low_c) {
+                    cand_cards.push(low_c);
+                }
             }
         }
         cand_cards.sort_unstable_by(|a, b| b.rank().cmp(&a.rank()));

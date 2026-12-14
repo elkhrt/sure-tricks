@@ -327,7 +327,7 @@
       "S": "Sælensminde",
       "W": "Blakset L"
     },
-    "tableStory": "In the 1997 European Championships (Board 2), West preempted 3♥ holding ♠A7 ♥QJ987654 ♦Q6 ♣T and started with ♠A and ♠7 to East's ♠K and ♠J. At Trick 3, Sælensminde ruffed high with ♣Q, drew trumps, and dropped West's ♦Q doubleton to make 5♣. At the other table, Slipcevic ruffed low with ♣9 and ran straight into Lanzarotti's ♣T over-ruff for down 1. Ignoring the 3♥–4♥ auction, the solver's unconstrained best-odds line (ruffing low with ♣9, 85.0% vs ♣A's 68.8%) matches Slipcevic's play; in practice, after 3♥–4♥ (typically 7–4 hearts, here 8–3) and the ♠A, ♠7 lead, West is very likely out of spades at Trick 3 — weighting West's 2-spade shapes higher in Opponents shifts the best line to ruffing high.",
+    "tableStory": "In the 1997 European Championships (Board 2), West preempted 3♥ holding ♠A7 ♥QJ987654 ♦Q6 ♣T and started with ♠A and ♠7 to East's ♠K and ♠J. At Trick 3, Sælensminde ruffed high with ♣Q, drew trumps, and dropped West's ♦Q doubleton to make 5♣. At the other table, Slipcevic ruffed low with ♣9 and ran straight into Lanzarotti's ♣T over-ruff for down 1. Ignoring the 3♥–4♥ auction, the solver's unconstrained best-odds line (ruffing low with ♣9, 85.2% vs ♣A's 68.8%) matches Slipcevic's play; in practice, after 3♥–4♥ (typically 7–4 hearts, here 8–3) and the ♠A, ♠7 lead, West is very likely out of spades at Trick 3 — weighting West's 2-spade shapes higher in Opponents shifts the best line to ruffing high.",
     "isSwing": true,
     "isDoubled": false,
     "actualResult": 11,
@@ -345,8 +345,8 @@
     "isSureTricks": false,
     "elapsedMs": 2190,
     "bestLine": {
-      "probPct": 84.99,
-      "layouts": "299784",
+      "probPct": 85.18,
+      "layouts": "300455",
       "leads": [
         "♣9",
         "♣A"
@@ -436,7 +436,7 @@
         "♠ 7-2 and ♥ 6-5 and ♦ 0-3 and ♣ 0-3"
       ],
       "phoneNarrative": {
-        "headline": "♣9 (85.0%)",
+        "headline": "♣9 (85.2%)",
         "shortSummary": "Ruffs low — picks up 3-0 trumps and keeps control; fails when West is out of spades and over-ruffs with ♣T.",
         "contrast": "Sælensminde chose ♣Q (11 tricks) vs Slipcevic's ♣9 (10 tricks)",
         "plan": "Play ♣9, ♥2, ♣A. Makes on ♠ 3-6 and ♥ 4-7 and ♦ 3-0 and ♣ 3-0; or ♠ 3-6 and ♥ 5-6 and ♦ 2-1 and ♣ 3-0.",
