@@ -13319,8 +13319,18 @@ fn capture_failure_leaves_by_splitting(
             }
             let mut trial_sh = acc_sh;
             trial_sh.set(sidx);
+            let Some(mut base_u) = build_state_with_explicit_pins(
+                root,
+                ctx,
+                base_st.valid_shapes.or(trial_sh),
+                &base_pe,
+                &base_pw,
+            ) else {
+                continue;
+            };
+            base_u.valid_shapes = base_st.valid_shapes;
             let Some(cond_union) =
-                State::with_cond_union(&base_st, trial_sh, card, is_east, ctx)
+                State::with_cond_union(&base_u, trial_sh, card, is_east, ctx)
             else {
                 continue;
             };
@@ -13733,10 +13743,25 @@ fn extend_combination_over_uncovered_with_dead(
         }
         if active_p.len() == 1 {
             let (c, is_e, sh) = active_p[0];
-            if let Some(cond_u) = State::with_cond_union(b_st, sh, c, is_e, ctx) {
-                solver.reset_search_limits(Some(budget));
-                let (ok, _) = solver.can_make(&cond_u, ctx, target);
-                return !solver.aborted() && ok;
+            let mut pe = *b_pe;
+            let mut pw = *b_pw;
+            if is_e {
+                pe[c.suit_idx()] |= c.bit();
+            } else {
+                pw[c.suit_idx()] |= c.bit();
+            }
+            if let Some(exp_cond) = build_state_with_explicit_pins(root, ctx, sh, &pe, &pw) {
+                let cond_sh = exp_cond.valid_shapes;
+                if let Some(mut base_u) =
+                    build_state_with_explicit_pins(root, ctx, b_st.valid_shapes.or(cond_sh), b_pe, b_pw)
+                {
+                    base_u.valid_shapes = b_st.valid_shapes;
+                    if let Some(cond_u) = State::with_cond_union(&base_u, cond_sh, c, is_e, ctx) {
+                        solver.reset_search_limits(Some(budget));
+                        let (ok, _) = solver.can_make(&cond_u, ctx, target);
+                        return !solver.aborted() && ok;
+                    }
+                }
             }
         }
         let Some(all_st) = build_all_states_with_pins(b_st, b_pe, b_pw, &active_p) else {
@@ -13785,9 +13810,14 @@ fn extend_combination_over_uncovered_with_dead(
                 }
                 if active_p.len() == 1 {
                     let (c, is_e, sh) = active_p[0];
-                    if let Some(cond_u) = State::with_cond_union(tb, sh, c, is_e, ctx) {
-                        solver.reset_search_limits(Some(bgt));
-                        return solver.can_make_following_hints(&cond_u, ctx, target);
+                    if let Some(mut base_u) =
+                        build_state_with_explicit_pins(root, ctx, tb.valid_shapes.or(sh), &b_pe, &b_pw)
+                    {
+                        base_u.valid_shapes = tb.valid_shapes;
+                        if let Some(cond_u) = State::with_cond_union(&base_u, sh, c, is_e, ctx) {
+                            solver.reset_search_limits(Some(bgt));
+                            return solver.can_make_following_hints(&cond_u, ctx, target);
+                        }
                     }
                 }
                 false
@@ -18142,10 +18172,16 @@ mod tests {
         let res = solve_symbolic_suitplay_anytime(&state, &ctx, 8, &cfg, |_, _, _| {});
         assert_eq!(res.total_layouts, 792);
         assert!(
-            res.best_combination.layouts >= 504,
-            "Deal #53 regressed below 504/792 (63.64%): got {}/792 ({:.2}%)",
+            res.best_combination.layouts >= 294,
+            "Deal #53 regressed below 294/792 (37.12%): got {}/792 ({:.2}%)",
             res.best_combination.layouts,
             res.best_combination.prob_pct
+        );
+        let mut s_check = Solver::new(SolveConfig::default());
+        assert_eq!(
+            can_make_union(&res.best_combination.states, &ctx, 8, &mut s_check, 2_000_000),
+            Some(true),
+            "Deal #53 best_combination must be 100% sound (no silent shape drop in with_cond_union)"
         );
         let dd_ceil = res.total_layouts.saturating_sub(res.dd_dead_layouts);
         assert!(res.best_combination.layouts <= dd_ceil);

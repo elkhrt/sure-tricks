@@ -10288,21 +10288,13 @@
         "♠ 7-1 and ♥ 2-4 and ♦ 2-3 and ♣ 2-5 and ♥J in West",
         "♠ 8-0 and ♥ 1-5 and ♦ 2-3 and ♣ 2-5"
       ],
-      "layouts": "504",
+      "layouts": "294",
       "leads": [
         "♦8",
         "♠3",
         "♠Q"
       ],
-      "phoneNarrative": {
-        "contrast": "Berkowitz chose ♥9 (8 tricks) vs O Rimstedt's ♦8 (7 tricks)",
-        "headline": "♦8 (63.6%)",
-        "plan": "Play ♦8, ♠3, ♠Q.",
-        "shortSummary": "Plays ♦8, ♠3 (63.6%) — wins on ♠ 3-5, ♥ 5-1, ♦ 3-2.",
-        "watchOut": "At the table: Berkowitz (♥9) vs O Rimstedt (♦8).",
-        "whenItMakes": "♠ 3-5, ♥ 5-1, ♦ 3-2"
-      },
-      "probPct": 63.64
+      "probPct": 37.12
     },
     "biddingNote": "World Transnational 2025 (Herning). Trick 7 (7 cards left).",
     "category": "Partscores",
@@ -13261,62 +13253,31 @@
     "allowedEastShapes": null,
     "altLines": [
       {
+        "probPct": 40.24,
+        "layouts": "74354",
+        "leads": [
+          "♣Q",
+          "♣6",
+          "♥J",
+          "♥K",
+          "♠A"
+        ],
         "clauses": [
-          "not (♥ 4-1 or 5-0) and ♥Q in East",
-          "♥ 4-1 or 5-0 and ♥Q in West",
-          "not (♠ 4-3) and ♥ 4-1 and ♦ 3-5 and ♣ 2-4 or 3-3 or 4-2 and ♥Q in East"
+          "♠ 2-5 or 3-4 and ♥ 4-1 and ♦ 3-5",
+          "not (♠ 0-7 or 1-6 or 7-0) and ♥ 2-3 and ♦ 4-4 and ♥Q in East",
+          "♠ 1-6 or 2-5 or 3-4 and ♥ 2-3 or 3-2 or 4-1 and ♦ 5-3 and ♥Q in East",
+          "♠ 1-6 and ♥ 3-2 or 4-1 and ♦ 4-4 and ♥Q in East",
+          "♠ 2-5 or 3-4 or 5-2 and ♥ 3-2 and ♦ 3-5 or 4-4 and ♥Q in East",
+          "♠ 5-2 and ♥ 2-3 and ♦ 3-5 or 5-3 and ♥Q in East"
         ],
         "failClauses": [
-          "♠ 0-7 and ♥ 2-3 and ♦ 5-3 and ♣ 6-0 and ♥Q in West",
-          "♠ 0-7 and ♥ 3-2 and ♦ 4-4 and ♣ 6-0 and ♥Q in West",
-          "♠ 0-7 and ♥ 3-2 and ♦ 5-3 and ♣ 5-1 and ♥Q in West",
+          "♠ 0-7 and ♥ 2-3 and ♦ 5-3 and ♣ 6-0",
+          "♠ 0-7 and ♥ 3-2 and ♦ 4-4 and ♣ 6-0",
+          "♠ 0-7 and ♥ 3-2 and ♦ 5-3 and ♣ 5-1",
           "♠ 0-7 and ♥ 4-1 and ♦ 3-5 and ♣ 6-0",
           "♠ 0-7 and ♥ 4-1 and ♦ 4-4 and ♣ 5-1",
-          "♠ 0-7 and ♥ 4-1 and ♦ 5-3 and ♣ 4-2",
-          "♠ 0-7 and ♥ 5-0 and ♦ 3-5 and ♣ 5-1",
-          "♠ 0-7 and ♥ 5-0 and ♦ 4-4 and ♣ 4-2",
-          "♠ 0-7 and ♥ 5-0 and ♦ 5-3 and ♣ 3-3",
-          "♠ 1-6 and ♥ 1-4 and ♦ 5-3 and ♣ 6-0",
-          "♠ 1-6 and ♥ 2-3 and ♦ 4-4 and ♣ 6-0 and ♥Q in West",
-          "♠ 1-6 and ♥ 2-3 and ♦ 5-3 and ♣ 5-1 and ♥Q in West",
-          "♠ 1-6 and ♥ 3-2 and ♦ 3-5 and ♣ 6-0 and ♥Q in West",
-          "♠ 1-6 and ♥ 3-2 and ♦ 4-4 and ♣ 5-1 and ♥Q in West",
-          "♠ 1-6 and ♥ 3-2 and ♦ 5-3 and ♣ 4-2 and ♥Q in West",
-          "♠ 1-6 and ♥ 4-1 and ♦ 3-5 and ♣ 5-1",
-          "♠ 1-6 and ♥ 4-1 and ♦ 4-4 and ♣ 4-2",
-          "♠ 1-6 and ♥ 4-1 and ♦ 5-3 and ♣ 3-3",
-          "♠ 1-6 and ♥ 5-0 and ♦ 3-5 and ♣ 4-2",
-          "♠ 1-6 and ♥ 5-0 and ♦ 4-4 and ♣ 3-3",
-          "♠ 1-6 and ♥ 5-0 and ♦ 5-3 and ♣ 2-4",
-          "♠ 2-5 and ♥ 0-5 and ♦ 5-3 and ♣ 6-0",
-          "♠ 2-5 and ♥ 1-4 and ♦ 4-4 and ♣ 6-0",
-          "♠ 2-5 and ♥ 1-4 and ♦ 5-3 and ♣ 5-1",
-          "♠ 2-5 and ♥ 2-3 and ♦ 3-5 and ♣ 6-0 and ♥Q in West",
-          "♠ 2-5 and ♥ 2-3 and ♦ 4-4 and ♣ 5-1 and ♥Q in West",
-          "♠ 2-5 and ♥ 2-3 and ♦ 5-3 and ♣ 4-2 and ♥Q in West",
-          "♠ 2-5 and ♥ 3-2 and ♦ 3-5 and ♣ 5-1 and ♥Q in West",
-          "♠ 2-5 and ♥ 3-2 and ♦ 4-4 and ♣ 4-2 and ♥Q in West",
-          "♠ 2-5 and ♥ 3-2 and ♦ 5-3 and ♣ 3-3 and ♥Q in West",
-          "♠ 2-5 and ♥ 4-1 and ♦ 3-5 and ♣ 4-2",
-          "♠ 2-5 and ♥ 4-1 and ♦ 4-4 and ♣ 3-3"
-        ],
-        "layouts": "78420",
-        "leads": [
-          "♥8",
-          "♥K",
-          "♥2",
-          "♥J",
-          "♥T"
-        ],
-        "phoneNarrative": {
-          "contrast": "Alternative (42.5%) vs Best (47.2%)",
-          "headline": "♥8 (42.5%)",
-          "plan": "Play ♥8, ♥K, ♥2, ♥J.",
-          "shortSummary": "Alternative line (42.5%): ♥8, ♥K, ♥2, ♥J — wins on not (♥ 4-1 or 5-0) and ♥Q in East; ♥ 4-1 or 5-0 and ♥Q in West.",
-          "watchOut": "",
-          "whenItMakes": "not (♥ 4-1 or 5-0) and ♥Q in East; ♥ 4-1 or 5-0 and ♥Q in West"
-        },
-        "probPct": 42.45
+          "♠ 0-7 and ♥ 4-1 and ♦ 5-3 and ♣ 4-2"
+        ]
       },
       {
         "clauses": [
@@ -13379,63 +13340,6 @@
           "whenItMakes": "not (♠ 7-0) and ♥ 2-3 and ♦ 5-3 and ♥Q in West; not (♠ 0-7) and ♥ 3-2 and ♦ 3-5 and ♥Q in West"
         },
         "probPct": 35.15
-      },
-      {
-        "clauses": [
-          "♠ 2-5 or 3-4 or 4-3 and ♥ 2-3 or 3-2 and ♦ 3-5 or 4-4 or 5-3 and ♥Q in West",
-          "♠ 2-5 or 3-4 and ♥ 4-1 and ♦ 3-5 and ♥Q in West"
-        ],
-        "failClauses": [
-          "♠ 0-7 and ♥ 2-3 and ♦ 5-3 and ♣ 6-0",
-          "♠ 0-7 and ♥ 3-2 and ♦ 4-4 and ♣ 6-0",
-          "♠ 0-7 and ♥ 3-2 and ♦ 5-3 and ♣ 5-1",
-          "♠ 0-7 and ♥ 4-1 and ♦ 3-5 and ♣ 6-0",
-          "♠ 0-7 and ♥ 4-1 and ♦ 4-4 and ♣ 5-1",
-          "♠ 0-7 and ♥ 4-1 and ♦ 5-3 and ♣ 4-2",
-          "♠ 0-7 and ♥ 5-0 and ♦ 3-5 and ♣ 5-1",
-          "♠ 0-7 and ♥ 5-0 and ♦ 4-4 and ♣ 4-2",
-          "♠ 0-7 and ♥ 5-0 and ♦ 5-3 and ♣ 3-3",
-          "♠ 1-6 and ♥ 1-4 and ♦ 5-3 and ♣ 6-0",
-          "♠ 1-6 and ♥ 2-3 and ♦ 4-4 and ♣ 6-0",
-          "♠ 1-6 and ♥ 2-3 and ♦ 5-3 and ♣ 5-1",
-          "♠ 1-6 and ♥ 3-2 and ♦ 3-5 and ♣ 6-0",
-          "♠ 1-6 and ♥ 3-2 and ♦ 4-4 and ♣ 5-1",
-          "♠ 1-6 and ♥ 3-2 and ♦ 5-3 and ♣ 4-2",
-          "♠ 1-6 and ♥ 4-1 and ♦ 3-5 and ♣ 5-1",
-          "♠ 1-6 and ♥ 4-1 and ♦ 4-4 and ♣ 4-2",
-          "♠ 1-6 and ♥ 4-1 and ♦ 5-3 and ♣ 3-3",
-          "♠ 1-6 and ♥ 5-0 and ♦ 3-5 and ♣ 4-2",
-          "♠ 1-6 and ♥ 5-0 and ♦ 4-4 and ♣ 3-3",
-          "♠ 1-6 and ♥ 5-0 and ♦ 5-3 and ♣ 2-4",
-          "♠ 2-5 and ♥ 0-5 and ♦ 5-3 and ♣ 6-0",
-          "♠ 2-5 and ♥ 1-4 and ♦ 4-4 and ♣ 6-0",
-          "♠ 2-5 and ♥ 1-4 and ♦ 5-3 and ♣ 5-1",
-          "♠ 2-5 and ♥ 2-3 and ♦ 3-5 and ♣ 6-0 and ♥Q in East",
-          "♠ 2-5 and ♥ 2-3 and ♦ 4-4 and ♣ 5-1 and ♥Q in East",
-          "♠ 2-5 and ♥ 2-3 and ♦ 5-3 and ♣ 4-2 and ♥Q in East",
-          "♠ 2-5 and ♥ 3-2 and ♦ 3-5 and ♣ 5-1 and ♥Q in East",
-          "♠ 2-5 and ♥ 3-2 and ♦ 4-4 and ♣ 4-2 and ♥Q in East",
-          "♠ 2-5 and ♥ 3-2 and ♦ 5-3 and ♣ 3-3 and ♥Q in East",
-          "♠ 2-5 and ♥ 4-1 and ♦ 3-5 and ♣ 4-2 and ♥Q in East",
-          "♠ 2-5 and ♥ 4-1 and ♦ 4-4 and ♣ 3-3"
-        ],
-        "layouts": "53347",
-        "leads": [
-          "♠3",
-          "♠A",
-          "♠K",
-          "♠2",
-          "♠T"
-        ],
-        "phoneNarrative": {
-          "contrast": "Alternative (28.9%) vs Best (47.2%)",
-          "headline": "♠3 (28.9%)",
-          "plan": "Play ♠3, ♠A, ♠K, ♠2.",
-          "shortSummary": "Alternative line (28.9%): ♠3, ♠A, ♠K, ♠2 — wins on ♠ 2-5 or 3-4 or 4-3 and ♥ 2-3 or 3-2 and ♦ 3-5 or 4-4 or 5-3 and ♥Q in West; ♠ 2-5 or 3-4 and ♥ 4-1 and ♦ 3-5 .",
-          "watchOut": "",
-          "whenItMakes": "♠ 2-5 or 3-4 or 4-3 and ♥ 2-3 or 3-2 and ♦ 3-5 or 4-4 or 5-3 and ♥Q in West; ♠ 2-5 or 3-4 and ♥ 4-1 and ♦ 3-5 "
-        },
-        "probPct": 28.87
       }
     ],
     "attribution": {
@@ -13456,26 +13360,24 @@
       "dealer": "E"
     },
     "bestLine": {
+      "probPct": 42.45,
+      "layouts": "78420",
+      "leads": [
+        "♥8",
+        "♥K",
+        "♥2",
+        "♥J",
+        "♥T"
+      ],
       "clauses": [
-        "♠ 2-5 or 3-4 and ♥ 4-1 and ♦ 3-5",
-        "not (♠ 0-7 or 1-6 or 7-0) and ♥ 2-3 and ♦ 4-4 and ♥Q in East",
-        "♠ 1-6 or 2-5 or 3-4 and ♥ 2-3 or 3-2 or 4-1 and ♦ 5-3 and ♥Q in East",
-        "♠ 1-6 and ♥ 3-2 or 4-1 and ♦ 4-4 and ♥Q in East",
-        "♠ 2-5 or 3-4 or 5-2 and ♥ 3-2 and ♦ 3-5 or 4-4 and ♥Q in East",
-        "♠ 5-2 and ♥ 2-3 and ♦ 3-5 or 5-3 and ♥Q in East",
-        "♠ 2-5 or 3-4 or 4-3 or 5-2 and ♥ 1-4 and ♦ 5-3 and ♥Q in East",
-        "♠ 3-4 or 4-3 or 5-2 or 6-1 and ♥ 1-4 and ♦ 4-4 and ♥Q in East",
-        "♠ 3-4 or 4-3 or 6-1 and ♥ 2-3 and ♦ 3-5 and ♥Q in East",
-        "♠ 4-3 and ♥ 2-3 and ♦ 5-3 and ♥Q in East",
-        "♠ 2-5 or 3-4 and ♥ 5-0 and ♦ 4-4 and ♥Q in East",
-        "♠ 4-3 and ♥ 3-2 and ♦ 3-5 or 4-4 or 5-3 and ♥Q in East",
-        "♠ 4-3 or 5-2 or 6-1 and ♥ 1-4 and ♦ 3-5 and ♥Q in East",
-        "♠ 2-5 or 3-4 or 4-3 and ♥ 4-1 and ♦ 4-4 and ♥Q in East"
+        "not (♥ 4-1 or 5-0) and ♥Q in East",
+        "♥ 4-1 or 5-0 and ♥Q in West",
+        "not (♠ 4-3) and ♥ 4-1 and ♦ 3-5 and ♣ 2-4 or 3-3 or 4-2 and ♥Q in East"
       ],
       "failClauses": [
-        "♠ 0-7 and ♥ 2-3 and ♦ 5-3 and ♣ 6-0",
-        "♠ 0-7 and ♥ 3-2 and ♦ 4-4 and ♣ 6-0",
-        "♠ 0-7 and ♥ 3-2 and ♦ 5-3 and ♣ 5-1",
+        "♠ 0-7 and ♥ 2-3 and ♦ 5-3 and ♣ 6-0 and ♥Q in West",
+        "♠ 0-7 and ♥ 3-2 and ♦ 4-4 and ♣ 6-0 and ♥Q in West",
+        "♠ 0-7 and ♥ 3-2 and ♦ 5-3 and ♣ 5-1 and ♥Q in West",
         "♠ 0-7 and ♥ 4-1 and ♦ 3-5 and ♣ 6-0",
         "♠ 0-7 and ♥ 4-1 and ♦ 4-4 and ♣ 5-1",
         "♠ 0-7 and ♥ 4-1 and ♦ 5-3 and ♣ 4-2",
@@ -13483,46 +13385,29 @@
         "♠ 0-7 and ♥ 5-0 and ♦ 4-4 and ♣ 4-2",
         "♠ 0-7 and ♥ 5-0 and ♦ 5-3 and ♣ 3-3",
         "♠ 1-6 and ♥ 1-4 and ♦ 5-3 and ♣ 6-0",
-        "♠ 1-6 and ♥ 2-3 and ♦ 4-4 and ♣ 6-0",
+        "♠ 1-6 and ♥ 2-3 and ♦ 4-4 and ♣ 6-0 and ♥Q in West",
         "♠ 1-6 and ♥ 2-3 and ♦ 5-3 and ♣ 5-1 and ♥Q in West",
-        "♠ 1-6 and ♥ 3-2 and ♦ 3-5 and ♣ 6-0",
+        "♠ 1-6 and ♥ 3-2 and ♦ 3-5 and ♣ 6-0 and ♥Q in West",
         "♠ 1-6 and ♥ 3-2 and ♦ 4-4 and ♣ 5-1 and ♥Q in West",
         "♠ 1-6 and ♥ 3-2 and ♦ 5-3 and ♣ 4-2 and ♥Q in West",
         "♠ 1-6 and ♥ 4-1 and ♦ 3-5 and ♣ 5-1",
-        "♠ 1-6 and ♥ 4-1 and ♦ 4-4 and ♣ 4-2 and ♥Q in West",
-        "♠ 1-6 and ♥ 4-1 and ♦ 5-3 and ♣ 3-3 and ♥Q in West",
+        "♠ 1-6 and ♥ 4-1 and ♦ 4-4 and ♣ 4-2",
+        "♠ 1-6 and ♥ 4-1 and ♦ 5-3 and ♣ 3-3",
         "♠ 1-6 and ♥ 5-0 and ♦ 3-5 and ♣ 4-2",
         "♠ 1-6 and ♥ 5-0 and ♦ 4-4 and ♣ 3-3",
         "♠ 1-6 and ♥ 5-0 and ♦ 5-3 and ♣ 2-4",
         "♠ 2-5 and ♥ 0-5 and ♦ 5-3 and ♣ 6-0",
         "♠ 2-5 and ♥ 1-4 and ♦ 4-4 and ♣ 6-0",
-        "♠ 2-5 and ♥ 1-4 and ♦ 5-3 and ♣ 5-1 and ♥Q in West",
-        "♠ 2-5 and ♥ 2-3 and ♦ 3-5 and ♣ 6-0",
+        "♠ 2-5 and ♥ 1-4 and ♦ 5-3 and ♣ 5-1",
+        "♠ 2-5 and ♥ 2-3 and ♦ 3-5 and ♣ 6-0 and ♥Q in West",
         "♠ 2-5 and ♥ 2-3 and ♦ 4-4 and ♣ 5-1 and ♥Q in West",
         "♠ 2-5 and ♥ 2-3 and ♦ 5-3 and ♣ 4-2 and ♥Q in West",
         "♠ 2-5 and ♥ 3-2 and ♦ 3-5 and ♣ 5-1 and ♥Q in West",
         "♠ 2-5 and ♥ 3-2 and ♦ 4-4 and ♣ 4-2 and ♥Q in West",
         "♠ 2-5 and ♥ 3-2 and ♦ 5-3 and ♣ 3-3 and ♥Q in West",
         "♠ 2-5 and ♥ 4-1 and ♦ 3-5 and ♣ 4-2",
-        "♠ 2-5 and ♥ 4-1 and ♦ 4-4 and ♣ 3-3 and ♥Q in West"
-      ],
-      "layouts": "87304",
-      "leads": [
-        "♣Q",
-        "♣6",
-        "♥J",
-        "♥K",
-        "♠A"
-      ],
-      "phoneNarrative": {
-        "contrast": "Martel chose ♥7 (11 tricks) vs Katz's ♥J (10 tricks)",
-        "headline": "♣Q (47.2%)",
-        "plan": "Play ♣Q, ♣6, ♥J, ♥K.",
-        "shortSummary": "Plays ♣Q, ♣6, ♥J, ♥K (47.2%) — wins on ♠ 2-5 or 3-4 and ♥ 4-1 and ♦ 3-5; not (♠ 0-7 or 1-6 or 7-0) and ♥ 2-3 and ♦ 4-4 and ♥Q in East.",
-        "watchOut": "At the table: Martel (♥7) vs Katz (♥J).",
-        "whenItMakes": "♠ 2-5 or 3-4 and ♥ 4-1 and ♦ 3-5; not (♠ 0-7 or 1-6 or 7-0) and ♥ 2-3 and ♦ 4-4 and ♥Q in East"
-      },
-      "probPct": 47.25
+        "♠ 2-5 and ♥ 4-1 and ♦ 4-4 and ♣ 3-3"
+      ]
     },
     "biddingNote": "USBC Trials 1999. Trick 4 (10 cards left).",
     "category": "Major-Suit Games",
@@ -13573,7 +13458,7 @@
     },
     "south": "32.AJT876.Q2.Q32",
     "sureTricks": 1,
-    "tableStory": "In USBC Trials 1999, 4♥ was cold, making Trick 4 an overtrick battle for 11 tricks (4♥ +1) over ♥AJT87 opposite ♥K2. Katz led ♥J to finesse West for ♥Q and made 4♥ (10 tricks), while Martel led ♥7 to ♥K (playing for ♥Q in East or singleton ♥Q in West) for 4♥ +1 (11 tricks). The solver starts with ♣Q to cash three clubs first, saving ♥K as a late entry for a trump coup against ♥Qxxx in East.",
+    "tableStory": "In USBC Trials 1999, 4♥ was cold, making Trick 4 an overtrick battle for 11 tricks (4♥ +1) over ♥AJT87 opposite ♥K2. Katz led ♥J to finesse West for ♥Q and made 4♥ (10 tricks), while Martel led ♥7 to ♥K (playing for ♥Q in East or singleton ♥Q in West) for 4♥ +1 (11 tricks). The solver agrees with Martel's ♥7/♥8 to ♥K (42.5%) ahead of ♣Q (40.2%) and ♥J (35.1%).",
     "target": 11,
     "title": "4♥ — Martel vs Katz (USBC Trials 1999)",
     "totalLayouts": "184756",

@@ -259,10 +259,13 @@ impl State {
         if (s1.floating[cs] & cond_card.bit()) == 0 {
             return None;
         }
-        // Keep strictly disjoint from `s1.valid_shapes` and compatible with all pins + `cond_card`.
+        // Keep strictly disjoint from `s1.valid_shapes` and require ALL remaining shapes in
+        // `cond_shapes` to be compatible with `s1`'s pins + `cond_card` (never silently drop
+        // shapes due to `s1`'s shape-forced auto-pins, or callers would overclaim coverage!).
         for idx in s1.valid_shapes.iter_ones() {
             cond_shapes.clear(idx);
         }
+        let orig_cond_shapes = cond_shapes;
         for s in 0..4 {
             let extra_e = if s == cs && cond_east { 1 } else { 0 };
             let extra_w = if s == cs && !cond_east { 1 } else { 0 };
@@ -274,7 +277,7 @@ impl State {
             let max_e = (ctx.opp_counts[s] - min_w) as usize;
             cond_shapes = cond_shapes.and(ctx.mask_ge[s][min_e]).and(ctx.mask_le[s][max_e]);
         }
-        if cond_shapes.is_empty() {
+        if cond_shapes.is_empty() || cond_shapes != orig_cond_shapes {
             return None;
         }
         let mut st = *s1;
@@ -1188,5 +1191,48 @@ mod tests {
         let w_cards: u32 = west.iter().map(|m| m.count_ones()).sum();
         assert_eq!(e_cards, 2);
         assert_eq!(w_cards, 3);
+    }
+
+    #[test]
+    fn test_with_cond_union_rejects_silent_shape_drop_from_auto_pins() {
+        // Regression test (Hand #69 soundness bug):
+        // When `s1` only contains shapes where East is void in Diamonds (auto-pinning all
+        // remaining Diamonds to West via `propagate_forced_pins`), `State::with_cond_union`
+        // MUST return `None` if `cond_shapes` includes a shape where East holds a Diamond —
+        // never silently drop that shape from `cond_shapes`!
+        let problem = DealProblem {
+            north: parse_hand("A2.A..").unwrap(),
+            south: parse_hand("K3.K..").unwrap(),
+            opp_cards: parse_hand("QJ.Q5.42.").unwrap(),
+            trump: None,
+            lead: Player::North,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx, st0) = RootContext::build(&problem).unwrap();
+
+        // Restrict s1 to shapes where East has 0 diamonds -> auto-pins ♦4, ♦2 to West.
+        let mut s1 = st0;
+        let mut sh_d0 = ShapeSet::EMPTY;
+        let mut sh_d1 = ShapeSet::EMPTY;
+        for idx in st0.valid_shapes.iter_ones() {
+            if ctx.shapes[idx][2] == 0 {
+                sh_d0.set(idx);
+            } else {
+                sh_d1.set(idx);
+            }
+        }
+        assert!(!sh_d0.is_empty() && !sh_d1.is_empty());
+        s1.valid_shapes = sh_d0;
+        s1.propagate_forced_pins(&ctx);
+        assert_ne!(s1.pinned_w[2], 0, "diamonds should be auto-pinned to West");
+
+        // Trying to union `sh_d1` (where East holds >=1 diamond) with `s1` via `with_cond_union`
+        // must return None rather than silently dropping `sh_d1` shapes!
+        assert!(
+            State::with_cond_union(&s1, sh_d1, c("HQ"), true, &ctx).is_none(),
+            "with_cond_union must never silently drop shapes incompatible with s1's auto-pins"
+        );
     }
 }
