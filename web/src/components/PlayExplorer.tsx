@@ -1382,7 +1382,9 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                       : `SD ${activeDeal.bestLine.probPct.toFixed(1)}%`}
                   </span>
                   <span className="mp-dd-badge">
-                    DD {activeDeal.ddWinPct.toFixed(1)}%
+                    {activeDeal.ddUnknownPct > 0.05
+                      ? `DD ≤ ${activeDeal.ddWinPct.toFixed(1)}%`
+                      : `DD ${activeDeal.ddWinPct.toFixed(1)}%`}
                   </span>
                   <span className="mp-leads">
                     {activeDeal.bestLine.leads.slice(0, 3).join(', ')}
