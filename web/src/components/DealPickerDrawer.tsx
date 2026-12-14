@@ -52,7 +52,7 @@ export const DealPickerDrawer: React.FC<DealPickerDrawerProps> = ({
         d.category.toLowerCase().includes(q) ||
         d.attribution.author.toLowerCase().includes(q) ||
         d.attribution.source.toLowerCase().includes(q) ||
-        (d.bestLine.phoneNarrative.shortSummary || '').toLowerCase().includes(q)
+        (d.bestLine.phoneNarrative?.shortSummary || d.biddingNote || '').toLowerCase().includes(q)
       );
     });
   }, [search, category, sureOnly]);
@@ -144,7 +144,9 @@ export const DealPickerDrawer: React.FC<DealPickerDrawerProps> = ({
                 </div>
                 <div className="sc-card-title">{d.title}</div>
                 <div className="dp-summary-preview">
-                  {d.bestLine.phoneNarrative.shortSummary || d.bestLine.phoneNarrative.whenItMakes}
+                  {d.bestLine.phoneNarrative?.shortSummary ||
+                    d.bestLine.phoneNarrative?.whenItMakes ||
+                    d.biddingNote}
                 </div>
                 <div className="sc-card-foot">
                   <span className="sc-card-author">{d.attribution.source}</span>

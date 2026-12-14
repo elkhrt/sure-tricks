@@ -114,7 +114,7 @@ export interface ShowcaseLine {
   leads: string[];
   clauses: string[];
   failClauses?: string[];
-  phoneNarrative: PhoneNarrative;
+  phoneNarrative?: PhoneNarrative;
 }
 
 export interface ShowcaseAttribution {

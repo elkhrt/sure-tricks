@@ -1510,9 +1510,11 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                             )}
                           </div>
                         </div>
-                        <div className="mp-line-desc">
-                          {ln.phoneNarrative.shortSummary || ln.phoneNarrative.whenItMakes}
-                        </div>
+                        {(ln.phoneNarrative?.shortSummary || ln.phoneNarrative?.whenItMakes) && (
+                          <div className="mp-line-desc">
+                            {ln.phoneNarrative.shortSummary || ln.phoneNarrative.whenItMakes}
+                          </div>
+                        )}
                         {idx === 0 &&
                           ln.failClauses &&
                           ln.failClauses.length > 0 &&
@@ -1522,7 +1524,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                               {ln.failClauses.slice(0, 3).map(formatLiveClause).join('; ')}
                             </div>
                           )}
-                        {ln.phoneNarrative.contrast && (
+                        {ln.phoneNarrative?.contrast && (
                           <div className="mp-line-contrast">{ln.phoneNarrative.contrast}</div>
                         )}
                       </div>
