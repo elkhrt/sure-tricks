@@ -226,7 +226,6 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
     setAiExplanation(null);
     setAiError(null);
   }, [activeDeal?.id, probTarget, playedCards.length, constraintsModified]);
-  const [showDetails, setShowDetails] = useState(false);
   const [showTweakOpps, setShowTweakOpps] = useState(
     () => typeof window !== 'undefined' && window.innerWidth < 900,
   );
@@ -1193,8 +1192,8 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
         </div>
       )}
 
-      {/* Max Probability Lines Card (Best + Alt with contrastive summaries) */}
-      {onSolveMaxProb && validation.valid && !playState.isComplete && (
+      {/* Max Probability Lines Card (Best + Alt with contrastive summaries; hidden until intro replay reaches the decision point) */}
+      {onSolveMaxProb && validation.valid && !playState.isComplete && !isReplayingIntro && (
         <div className="mp-unified-card">
           {maxProbError && <div className="mp-err">{maxProbError}</div>}
 
@@ -1682,16 +1681,6 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
               </button>
             )}
           </div>
-
-          <button
-            type="button"
-            className={`quiet-tool-btn ${showDetails ? 'is-open' : ''}`}
-            onClick={() => setShowDetails((v) => !v)}
-            aria-expanded={showDetails}
-          >
-            <span>Details</span>
-            {showDetails ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-          </button>
         </div>
 
         {/* Inline Opponents Tweak Tray: Pin Honors & Adjust Suit-Split Frequencies */}
@@ -1813,9 +1802,8 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
           </div>
         )}
 
-        {/* Collapsible Details Drawer (collapsed by default) */}
-        {showDetails && (
-          <div className="details-drawer">
+        {/* Always-expanded Details Panel */}
+        <div className="details-drawer">
             <div className="details-row">
               <span className="details-constraints-text">{constraintSummary}</span>
               {onOpenConstraints && (
@@ -1912,8 +1900,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                 </div>
               </div>
             )}
-          </div>
-        )}
+        </div>
       </div>
     </div>
   );
