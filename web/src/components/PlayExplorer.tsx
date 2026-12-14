@@ -1294,13 +1294,18 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
 
               <div className="mp-lines-compact">
                 {(() => {
-                  const findShowcaseSummary = (cardCode: string | null): string | null => {
+                  const findShowcaseSummary = (cardCode: string | null, livePct: number): string | null => {
                     if (!activeDeal || !atDealStart || !cardCode) return null;
                     const pool = [activeDeal.bestLine, ...(activeDeal.altLines || [])];
                     for (const ln of pool) {
                       const raw = ln.leads[0] ? prettyLeadToCode(ln.leads[0]) : null;
                       const canon = canonicalizeActiveCard(raw);
-                      if (canon && canon === cardCode && ln.phoneNarrative?.shortSummary) {
+                      if (
+                        canon &&
+                        canon === cardCode &&
+                        Math.abs(ln.probPct - livePct) < 0.5 &&
+                        ln.phoneNarrative?.shortSummary
+                      ) {
                         return ln.phoneNarrative.shortSummary;
                       }
                     }
@@ -1314,7 +1319,8 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                   const bestCode = canonicalizeActiveCard(rawBestCode);
                   const bestHighlighted = Boolean(bestCode && hoveredLineCard === bestCode);
                   const niceBestSummary =
-                    aiExplanation?.bestSummary || findShowcaseSummary(bestCode);
+                    aiExplanation?.bestSummary ||
+                    findShowcaseSummary(bestCode, maxProbResult.bestLine.probPct);
                   return (
                     <div
                       className={`mp-line-card is-best line-accent-0 ${bestHighlighted ? 'is-highlighted' : ''}`}
@@ -1356,7 +1362,12 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                     for (const ln of pool) {
                       const raw = ln.leads[0] ? prettyLeadToCode(ln.leads[0]) : null;
                       const canon = canonicalizeActiveCard(raw);
-                      if (canon && canon === code && ln.phoneNarrative?.shortSummary) {
+                      if (
+                        canon &&
+                        canon === code &&
+                        Math.abs(ln.probPct - alt.probPct) < 0.5 &&
+                        ln.phoneNarrative?.shortSummary
+                      ) {
                         return ln.phoneNarrative.shortSummary;
                       }
                     }
