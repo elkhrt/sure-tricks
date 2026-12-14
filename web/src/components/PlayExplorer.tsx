@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -229,6 +229,13 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
   const [showTweakOpps, setShowTweakOpps] = useState(
     () => typeof window !== 'undefined' && window.innerWidth < 900,
   );
+  const playLogScrollRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = playLogScrollRef.current;
+    if (el) {
+      el.scrollLeft = el.scrollWidth;
+    }
+  }, [playedCards.length]);
 
   const playState = useMemo(
     () =>
@@ -575,7 +582,8 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
     s = s
       .replace(/\s+and\s+/g, ', ')
       .replace(/\s+or\s+/g, '/')
-      .replace(/not \(([^)]+)\)/g, 'no $1');
+      .replace(/not \(trumps ([^)]+)\)/g, 'trumps not $1')
+      .replace(/not \(([^)]+)\)/g, 'not $1');
     return s;
   };
 
@@ -1009,7 +1017,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
               </span>
               <span className="compass-trick-num">
                 T
-                {showingLastTrick && lastCompletedTrick
+                {showingLastTrick && lastCompletedTrick && (replayPausedAtTrickEnd || playState.isComplete)
                   ? lastCompletedTrick.index
                   : Math.min(
                       playState.completedTricks.length + 1,
@@ -1029,6 +1037,11 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                 <span className="turn-pulse-dot" />
                 Tap / Space for Trick {Math.floor(playedCards.length / 4) + 1} →
               </span>
+            ) : isReplayingIntro ? (
+              <span className="status-pill declarer">
+                <span className="turn-pulse-dot" />
+                Opening tricks · Trick {Math.floor(playedCards.length / 4) + 1}
+              </span>
             ) : playState.isComplete ? (
               <span className="status-pill complete">
                 <CheckCircle2 size={13} />
@@ -1042,7 +1055,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                   <span className="turn-pulse-dot" />
                 )}
                 {showingLastTrick && lastCompletedTrick
-                  ? `T${lastCompletedTrick.index} ${lastCompletedTrick.winner} · ${turnPromptText}`
+                  ? `Trick ${lastCompletedTrick.index + 1} · ${turnPromptText}`
                   : turnPromptText}
               </span>
             )}
@@ -1148,7 +1161,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
       {(playState.completedTricks.length > 0 || playState.currentTrick.length > 0) && (
         <div className="play-log-strip" aria-label="Play so far">
           <span className="play-log-label">Play</span>
-          <div className="play-log-scroll">
+          <div className="play-log-scroll" ref={playLogScrollRef}>
             {playState.completedTricks.map((t) => (
               <span
                 key={t.index}
@@ -1367,7 +1380,9 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                     alt.gainsOverBestPct !== undefined &&
                     alt.givesUpVsBestPct !== undefined &&
                     (alt.gainsOverBestPct > 0 || alt.givesUpVsBestPct > 0)
-                      ? `Gains +${alt.gainsOverBestPct.toFixed(1)}% over Best, gives up ${alt.givesUpVsBestPct.toFixed(1)}% · `
+                      ? alt.gainsOverBestPct > 0
+                        ? `Gains +${alt.gainsOverBestPct.toFixed(1)}% over Best, gives up ${alt.givesUpVsBestPct.toFixed(1)}% · `
+                        : `Gives up ${alt.givesUpVsBestPct.toFixed(1)}% vs Best · `
                       : '';
                   return (
                     <div
@@ -1834,71 +1849,10 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
               ) : (
                 <span>{activePreset ? activePreset.subtitle : 'Custom Deal'}</span>
               )}
-              <span style={{ flex: 1 }} />
-              <button
-                type="button"
-                className="details-edit-btn"
-                onClick={onOpenAiSettings}
-              >
-                <Sparkles size={11} />
-                <span>{usingBuiltinProxy ? 'Custom AI Key' : 'AI Settings'}</span>
-              </button>
             </div>
 
             {activePreset && (
               <p className="table-preset-note">{activePreset.description}</p>
-            )}
-
-            {playState.completedTricks.length > 0 && (
-              <div className="details-history-section">
-                <div className="details-history-label">
-                  Trick History ({playState.completedTricks.length})
-                </div>
-                <div className="history-strip">
-                  {playState.completedTricks.map((t) => {
-                    const nsWon = isDeclarerSide(t.winner);
-                    return (
-                      <div
-                        key={t.index}
-                        className={`history-trick ${nsWon ? 'ns-win' : 'ew-win'}`}
-                      >
-                        <strong
-                          style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}
-                        >
-                          #{t.index}
-                        </strong>
-                        {t.plays.map((p) => {
-                          const f = formatCardDisplay(p.card);
-                          return (
-                            <span
-                              key={`${t.index}-${p.player}`}
-                              style={{
-                                fontFamily: 'var(--font-mono)',
-                                fontWeight: p.player === t.winner ? 700 : 400,
-                                textDecoration: p.player === t.winner ? 'underline' : 'none',
-                              }}
-                              className={isRedSuit(f.suit) ? 'suit-red' : 'suit-black'}
-                              title={`${PLAYER_SHORT[p.player]} played ${f.symbol}${f.rank}`}
-                            >
-                              {p.player}:{f.symbol}
-                              {f.rank}
-                            </span>
-                          );
-                        })}
-                        <span
-                          style={{
-                            fontSize: 10.5,
-                            fontWeight: 700,
-                            color: nsWon ? 'var(--emerald-400)' : 'var(--east-color)',
-                          }}
-                        >
-                          → {t.winner}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
             )}
         </div>
       </div>

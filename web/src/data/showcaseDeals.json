@@ -1511,7 +1511,7 @@
           "contrast": "Alternative line (40.0%) vs ♥J (60.0%)",
           "headline": "♥K (40.0%)",
           "plan": "Play ♥K, ♥5, ♦Q. Makes on ♥Q in West and ♦K in West; or ♥Q in East and ♦K in East.",
-          "shortSummary": "Rises with ♥K — gains when East holds ♥Q and ♦K; gives up ♥Q in West with ♦K in East (40%).",
+          "shortSummary": "Rises with ♥K (40%) — gains +20% when East holds ♥Q and ♦K; gives up 40% when West holds ♥Q and East holds ♦K.",
           "watchOut": "",
           "whenItMakes": "Makes on ♥Q in West and ♦K in West; or ♥Q in East and ♦K in East"
         },
@@ -2101,7 +2101,6 @@
       "failClauses": [],
       "layouts": "126",
       "leads": [
-        "♣4 (♣A)",
         "♦A"
       ],
       "phoneNarrative": {
@@ -2302,7 +2301,7 @@
     ],
     "players": {
       "E": "Hans",
-      "N": "Van Prooij",
+      "N": "Van Prooijen",
       "S": "Verhees",
       "W": "Gill"
     },
@@ -2895,7 +2894,7 @@
     "allowedEastShapes": null,
     "altLines": [],
     "attribution": {
-      "author": "Livgard vs Van Prooij",
+      "author": "Livgard vs Van Prooijen",
       "source": "Bermuda Bowl 2019 (Wuhan)",
       "url": "https://www.bridgebase.com/vugraph_archives/vugraph_archives.php"
     },
@@ -3032,9 +3031,9 @@
     },
     "south": "A986.JT76.J96.AQ",
     "sureTricks": 8,
-    "tableStory": "In Bermuda Bowl 2019 (Wuhan), both tables reached 3NT and arrived at the same position at Trick 8. Livgard played ♦J and made 3NT +2 (11 tricks), while Van Prooij played ♦9 and went down 1 (8 tricks). Under uniform layout weights at Target 9, ♦J scores 80.4% vs ♦9's 79.3%. Overtrick check: ♦J also scored higher for 10 tricks (54.5% vs 2.4%) under uniform weights.",
+    "tableStory": "In Bermuda Bowl 2019 (Wuhan), both tables reached 3NT and arrived at the same position at Trick 8. Livgard played ♦J and made 3NT +2 (11 tricks), while Van Prooijen played ♦9 and went down 1 (8 tricks). Under uniform layout weights at Target 9, ♦J scores 80.4% vs ♦9's 79.3%. Overtrick check: ♦J also scored higher for 10 tricks (54.5% vs 2.4%) under uniform weights.",
     "target": 9,
-    "title": "3NT — Livgard vs Van Prooij (Bermuda Bowl 2019 (Wuhan))",
+    "title": "3NT — Livgard vs Van Prooijen (Bermuda Bowl 2019 (Wuhan))",
     "totalLayouts": "924",
     "trump": "NT"
   },
@@ -3150,7 +3149,7 @@
     "allowedEastShapes": null,
     "altLines": [],
     "attribution": {
-      "author": "Perry Joh vs Geoff Hampson",
+      "author": "Perry Johnson vs Geoff Hampson",
       "source": "Cavendish 2000",
       "url": "https://www.bridgebase.com/vugraph_archives/vugraph_archives.php"
     },
@@ -3264,14 +3263,14 @@
     "players": {
       "E": "Ricco Van Proojian",
       "N": "Eric Meckstroff",
-      "S": "Perry Joh",
+      "S": "Perry Johnson",
       "W": "Simon De Wijs"
     },
     "south": "T2.Q43.A98.KQJ63",
     "sureTricks": 3,
-    "tableStory": "In Cavendish 2000, both tables reached 3NT and arrived at the same position at Trick 5. Perry Joh played ♥3 and went down 2 (7 tricks), while Geoff Hampson played ♠T and went down 3 (6 tricks). ♥3 is 100% guaranteed for 7 tricks, whereas ♠T scores 55.2% under uniform layout weights. Overtrick check: under uniform layout weights, ♥3 also scores higher for 8 tricks (32.3% vs 10.0%), though ♠T could still win an extra trick on specific layouts.",
+    "tableStory": "In Cavendish 2000, both tables reached 3NT and arrived at the same position at Trick 5. Perry Johnson played ♥3 and went down 2 (7 tricks), while Geoff Hampson played ♠T and went down 3 (6 tricks). ♥3 is 100% guaranteed for 7 tricks, whereas ♠T scores 55.2% under uniform layout weights. Overtrick check: under uniform layout weights, ♥3 also scores higher for 8 tricks (32.3% vs 10.0%), though ♠T could still win an extra trick on specific layouts.",
     "target": 7,
-    "title": "3NT — Perry Joh vs Geoff Hampson (Cavendish 2000)",
+    "title": "3NT — Perry Johnson vs Geoff Hampson (Cavendish 2000)",
     "totalLayouts": "5005",
     "trump": "NT"
   },
@@ -3280,7 +3279,7 @@
     "allowedEastShapes": null,
     "altLines": [],
     "attribution": {
-      "author": "Fallenius vs Hackett Ja",
+      "author": "Fallenius vs Jason Hackett",
       "source": "World Championships 1998",
       "url": "https://www.bridgebase.com/vugraph_archives/vugraph_archives.php"
     },
@@ -3384,9 +3383,9 @@
     },
     "south": "A9.A.AJ865.AKJ83",
     "sureTricks": 11,
-    "tableStory": "In World Championships 1998, both tables reached 6♣ and arrived at the same position at Trick 4. Fallenius played ♠A and went down 1 (11 tricks), while Hackett Ja played ♣3 and went down 2 (10 tricks). ♠A is 100% guaranteed for 11 tricks, whereas ♣3 scores 94.3% under uniform layout weights. Overtrick check: under uniform layout weights, ♠A also scores higher for 12 tricks (80.0% vs 47.1%), though ♣3 could still win an extra trick on specific layouts.",
+    "tableStory": "In World Championships 1998, both tables reached 6♣ and arrived at the same position at Trick 4. Fallenius played ♠A and went down 1 (11 tricks), while Jason Hackett played ♣3 and went down 2 (10 tricks). ♠A is 100% guaranteed for 11 tricks, whereas ♣3 scores 94.3% under uniform layout weights. Overtrick check: under uniform layout weights, ♠A also scores higher for 12 tricks (80.0% vs 47.1%), though ♣3 could still win an extra trick on specific layouts.",
     "target": 11,
-    "title": "6♣ — Fallenius vs Hackett Ja (World Championships 1998)",
+    "title": "6♣ — Fallenius vs Jason Hackett (World Championships 1998)",
     "totalLayouts": "184756",
     "trump": "C"
   },
@@ -3670,7 +3669,7 @@
       }
     ],
     "attribution": {
-      "author": "Bessis vs Silverstei",
+      "author": "Bessis vs Silverstein",
       "source": "Vanderbilt 2022",
       "url": "https://www.bridgebase.com/vugraph_archives/vugraph_archives.php"
     },
@@ -3800,9 +3799,9 @@
     },
     "south": "82.KJ9.AT652.QT9",
     "sureTricks": 7,
-    "tableStory": "In Vanderbilt 2022, both tables reached 1NT and arrived at the same position at Trick 9. Bessis played ♦J and made 1NT +1 (8 tricks), while Silverstei played ♦7 and made 1NT (7 tricks). Single-dummy analysis finds ♠7 (18.2%), with competing alternatives ♦J (15.1%), ♦7 (♦A) (12.7%).",
+    "tableStory": "In Vanderbilt 2022, both tables reached 1NT and arrived at the same position at Trick 9. Bessis played ♦J and made 1NT +1 (8 tricks), while Silverstein played ♦7 and made 1NT (7 tricks). Single-dummy analysis finds ♠7 (18.2%), with competing alternatives ♦J (15.1%), ♦7 (♦A) (12.7%).",
     "target": 8,
-    "title": "1NT — Bessis vs Silverstei (Vanderbilt 2022)",
+    "title": "1NT — Bessis vs Silverstein (Vanderbilt 2022)",
     "totalLayouts": "126",
     "trump": "NT"
   },
@@ -5181,7 +5180,7 @@
       }
     ],
     "attribution": {
-      "author": "Willenken vs M Gronkvis",
+      "author": "Willenken vs M. Grönkvist",
       "source": "World Bridge Series 2022 (Wroclaw)",
       "url": "https://www.bridgebase.com/vugraph_archives/vugraph_archives.php"
     },
@@ -5306,9 +5305,9 @@
     },
     "south": "QT76.AJ3.AQ3.K76",
     "sureTricks": 8,
-    "tableStory": "In World Bridge Series 2022 (Wroclaw), both tables reached 3♠ and arrived at the same position at Trick 7. Willenken played ♣6 and made 3♠ (9 tricks), while M Gronkvis played ♣K and went down 1 (8 tricks). Single-dummy analysis finds ♣K (71.5%), with competing alternative ♣7 (44.3%).",
+    "tableStory": "In World Bridge Series 2022 (Wroclaw), both tables reached 3♠ and arrived at the same position at Trick 7. Willenken played ♣6 and made 3♠ (9 tricks), while M. Grönkvist played ♣K and went down 1 (8 tricks). Single-dummy analysis finds ♣K (71.5%), with competing alternative ♣7 (44.3%).",
     "target": 9,
-    "title": "3♠ — Willenken vs M Gronkvis (World Bridge Series 2022 (Wroclaw))",
+    "title": "3♠ — Willenken vs M. Grönkvist (World Bridge Series 2022 (Wroclaw))",
     "totalLayouts": "792",
     "trump": "S"
   },
@@ -5503,7 +5502,7 @@
       }
     ],
     "attribution": {
-      "author": "Boyd vs Granovette",
+      "author": "Boyd vs Granovetter",
       "source": "Senior USBC 2017",
       "url": "https://www.bridgebase.com/vugraph_archives/vugraph_archives.php"
     },
@@ -5632,9 +5631,9 @@
     },
     "south": "63.Q74.AK643.754",
     "sureTricks": 7,
-    "tableStory": "In Senior USBC 2017, both tables reached 3♦ and arrived at the same position at Trick 8. Boyd played ♠T and went down 1 (8 tricks), while Granovette played ♥5 and went down 2 (7 tricks). With the auction constraint (W X (≥4♥), E 2♥ (≥3♥)), single-dummy analysis finds ♥5 (53.3%), with competing alternative ♠T (20.0%).",
+    "tableStory": "In Senior USBC 2017, both tables reached 3♦ and arrived at the same position at Trick 8. Boyd played ♠T and went down 1 (8 tricks), while Granovetter played ♥5 and went down 2 (7 tricks). With the auction constraint (W X (≥4♥), E 2♥ (≥3♥)), single-dummy analysis finds ♥5 (53.3%), with competing alternative ♠T (20.0%).",
     "target": 8,
-    "title": "3♦ — Boyd vs Granovette (Senior USBC 2017)",
+    "title": "3♦ — Boyd vs Granovetter (Senior USBC 2017)",
     "totalLayouts": "150",
     "trump": "D"
   },
@@ -5668,7 +5667,6 @@
       "failClauses": [],
       "layouts": "2430",
       "leads": [
-        "♠9",
         "♠J",
         "♠7",
         "♣J"
@@ -5746,7 +5744,7 @@
     },
     "south": "J752.KT7.82.A932",
     "sureTricks": 9,
-    "tableStory": "In USBC Trials 2000, both tables reached 3♠ and arrived at the same position at Trick 5. Cohen played ♠7 and made 3♠ (9 tricks), while Nickell played ♠J and went down 1 (8 tricks). With the auction constraint (E 1NT (≥1♥), W 3♥ (≥5♥)), single-dummy analysis finds ♠9 (100.0%).",
+    "tableStory": "In USBC Trials 2000, both tables reached 3♠ and arrived at the same position at Trick 5. Cohen played ♠7 and made 3♠ (9 tricks), while Nickell played ♠J and went down 1 (8 tricks). With the auction constraint (E 1NT (≥1♥), W 3♥ (≥5♥)), single-dummy analysis finds ♠J (100.0%).",
     "target": 9,
     "title": "3♠ — Cohen vs Nickell (USBC Trials 2000)",
     "totalLayouts": "2430",
@@ -5907,7 +5905,7 @@
       "S7"
     ],
     "players": {
-      "E": "Seamon-Mol",
+      "E": "Seamon-Molson",
       "N": "Wittes",
       "S": "Quinn",
       "W": "S Rimstedt"
@@ -6309,7 +6307,6 @@
       ],
       "layouts": "48620",
       "leads": [
-        "♠6",
         "♠T",
         "♦A",
         "♦2",
@@ -8257,7 +8254,7 @@
       }
     ],
     "attribution": {
-      "author": "Puillet vs Seamon-Mol",
+      "author": "Puillet vs Seamon-Molson",
       "source": "European Open Champs Poznan 2025",
       "url": "https://www.bridgebase.com/vugraph_archives/vugraph_archives.php"
     },
@@ -8408,9 +8405,9 @@
     },
     "south": "J9743.Q98.A94.T7",
     "sureTricks": 9,
-    "tableStory": "In European Open Champs Poznan 2025, both tables reached 4♠ and arrived at the same position at Trick 5. Puillet played ♠K and made 4♠ +1 (11 tricks), while Seamon-Mol played ♦7 and made 4♠ (10 tricks). With the auction constraint (E 1♥ overcall (≥4♥)), single-dummy analysis finds ♦7 (58.0%), with competing alternative ♠K (40.2%).",
+    "tableStory": "In European Open Champs Poznan 2025, both tables reached 4♠ and arrived at the same position at Trick 5. Puillet played ♠K and made 4♠ +1 (11 tricks), while Seamon-Molson played ♦7 and made 4♠ (10 tricks). With the auction constraint (E 1♥ overcall (≥4♥)), single-dummy analysis finds ♦7 (58.0%), with competing alternative ♠K (40.2%).",
     "target": 11,
-    "title": "4♠ — Puillet vs Seamon-Mol (European Open Champs Poznan 2025)",
+    "title": "4♠ — Puillet vs Seamon-Molson (European Open Champs Poznan 2025)",
     "totalLayouts": "37180",
     "trump": "S"
   },
@@ -10385,7 +10382,7 @@
     "allowedEastShapes": null,
     "altLines": [],
     "attribution": {
-      "author": "Baroni vs Marcinowsk",
+      "author": "Baroni vs Marcinowski",
       "source": "World Bridge Games 2024 Mixed (Buenos Aires)",
       "url": "https://www.bridgebase.com/vugraph_archives/vugraph_archives.php"
     },
@@ -10493,9 +10490,9 @@
     },
     "south": "K97.QJ4.AK.KQJ76",
     "sureTricks": 11,
-    "tableStory": "In World Bridge Games 2024 Mixed (Buenos Aires), both tables reached 6NT and arrived at the same position at Trick 7. Baroni played ♥Q and went down 1 (11 tricks), while Marcinowsk played ♣Q and went down 2 (10 tricks). Under uniform layout weights at Target 11, ♥Q scores 74.2% vs ♣Q's 100.0%.",
+    "tableStory": "In World Bridge Games 2024 Mixed (Buenos Aires), both tables reached 6NT and arrived at the same position at Trick 7. Baroni played ♥Q and went down 1 (11 tricks), while Marcinowski played ♣Q and went down 2 (10 tricks). Under uniform layout weights at Target 11, ♥Q scores 74.2% vs ♣Q's 100.0%.",
     "target": 11,
-    "title": "6NT — Baroni vs Marcinowsk (World Bridge Games 2024 Mixed (Buenos Aires))",
+    "title": "6NT — Baroni vs Marcinowski (World Bridge Games 2024 Mixed (Buenos Aires))",
     "totalLayouts": "330",
     "trump": "NT"
   },
@@ -10624,7 +10621,7 @@
     "allowedEastShapes": null,
     "altLines": [],
     "attribution": {
-      "author": "Ja Thompso vs Nadar",
+      "author": "J. Thompson vs Nadar",
       "source": "World Bridge Series 2022 (Wroclaw)",
       "url": "https://www.bridgebase.com/vugraph_archives/vugraph_archives.php"
     },
@@ -10733,14 +10730,14 @@
     "players": {
       "E": "Alfejeva",
       "N": "Caplan",
-      "S": "Ja Thompso",
+      "S": "J. Thompson",
       "W": "Rubins"
     },
     "south": "K9743.8.Q9.Q7643",
     "sureTricks": 9,
-    "tableStory": "In World Bridge Series 2022 (Wroclaw), both tables reached 4♠ and arrived at the same position at Trick 7. Ja Thompso played ♦5 and made 4♠ (10 tricks), while Nadar played ♠5 and went down 1 (9 tricks).",
+    "tableStory": "In World Bridge Series 2022 (Wroclaw), both tables reached 4♠ and arrived at the same position at Trick 7. J. Thompson played ♦5 and made 4♠ (10 tricks), while Nadar played ♠5 and went down 1 (9 tricks).",
     "target": 10,
-    "title": "4♠ — Ja Thompso vs Nadar (World Bridge Series 2022 (Wroclaw))",
+    "title": "4♠ — J. Thompson vs Nadar (World Bridge Series 2022 (Wroclaw))",
     "totalLayouts": "330",
     "trump": "S"
   },
@@ -15842,7 +15839,6 @@
       ],
       "layouts": "289",
       "leads": [
-        "♦3",
         "♦Q",
         "♦A",
         "♦4",
@@ -17361,7 +17357,7 @@
       }
     ],
     "attribution": {
-      "author": "Ingimarsso vs Matziaris",
+      "author": "Ingimarsson vs Matziaris",
       "source": "European Team Champs Budapest 2016",
       "url": "https://www.bridgebase.com/vugraph_archives/vugraph_archives.php"
     },
@@ -17471,14 +17467,14 @@
     "players": {
       "E": "Roussos",
       "N": "Eiriksson",
-      "S": "Ingimarsso",
+      "S": "Ingimarsson",
       "W": "Doxiadis"
     },
     "south": "J86.AKJ73.AQ.T63",
     "sureTricks": 8,
-    "tableStory": "In European Team Champs Budapest 2016, both tables reached 3NT and arrived at the same position at Trick 5. Ingimarsso played ♣3 and made 3NT +2 (11 tricks), while Matziaris played ♥3 and went down 1 (8 tricks). Single-dummy analysis reveals genuine Pareto-optimal choices here: ♣T (♣A) (60.5%) vs ♥A (60.0%), ♠J (21.1%).",
+    "tableStory": "In European Team Champs Budapest 2016, both tables reached 3NT and arrived at the same position at Trick 5. Ingimarsson played ♣3 and made 3NT +2 (11 tricks), while Matziaris played ♥3 and went down 1 (8 tricks). Single-dummy analysis reveals genuine Pareto-optimal choices here: ♣T (♣A) (60.5%) vs ♥A (60.0%), ♠J (21.1%).",
     "target": 9,
-    "title": "3NT — Ingimarsso vs Matziaris (European Team Champs Budapest 2016)",
+    "title": "3NT — Ingimarsson vs Matziaris (European Team Champs Budapest 2016)",
     "totalLayouts": "5005",
     "trump": "NT"
   },
@@ -17810,7 +17806,7 @@
       }
     ],
     "attribution": {
-      "author": "Multon vs bianchedi",
+      "author": "Multon vs Bianchedi",
       "source": "European Winter Games 2018",
       "url": "https://www.bridgebase.com/vugraph_archives/vugraph_archives.php"
     },
@@ -17931,9 +17927,9 @@
     },
     "south": "KQ96.AK8.AK93.A4",
     "sureTricks": 4,
-    "tableStory": "In European Winter Games 2018, both tables reached 4♠ and arrived at the same position at Trick 5. Multon played ♠5 and made 4♠ (10 tricks), while bianchedi played ♣3 and went down 1 (9 tricks). Single-dummy analysis reveals genuine Pareto-optimal choices here: ♥6 (♥K) (89.4%) vs ♠8 (♠K) (85.5%), ♠5 (♠K) (74.5%).",
+    "tableStory": "In European Winter Games 2018, both tables reached 4♠ and arrived at the same position at Trick 5. Multon played ♠5 and made 4♠ (10 tricks), while Bianchedi played ♣3 and went down 1 (9 tricks). Single-dummy analysis reveals genuine Pareto-optimal choices here: ♥6 (♥K) (89.4%) vs ♠8 (♠K) (85.5%), ♠5 (♠K) (74.5%).",
     "target": 10,
-    "title": "4♠ — Multon vs bianchedi (European Winter Games 2018)",
+    "title": "4♠ — Multon vs Bianchedi (European Winter Games 2018)",
     "totalLayouts": "5005",
     "trump": "S"
   },
@@ -17942,7 +17938,7 @@
     "allowedEastShapes": null,
     "altLines": [],
     "attribution": {
-      "author": "versace vs Mariani",
+      "author": "Versace vs Mariani",
       "source": "European Winter Games 2018",
       "url": "https://www.bridgebase.com/vugraph_archives/vugraph_archives.php"
     },
@@ -18056,16 +18052,16 @@
       "D3"
     ],
     "players": {
-      "E": "duboin",
-      "N": "lauria",
-      "S": "versace",
-      "W": "d bilde"
+      "E": "Duboin",
+      "N": "Lauria",
+      "S": "Versace",
+      "W": "D. Bilde"
     },
     "south": "A87.AJ982.K5.K96",
     "sureTricks": 11,
-    "tableStory": "In European Winter Games 2018, both tables reached 5♣ and arrived at the same position at Trick 5. versace played ♦J and made 5♣ +1 (12 tricks), while Mariani played ♥4 and made 5♣ (11 tricks). With the auction constraint (E 1♠ (≥4♠), W 4♠ (≥3♠)), single-dummy analysis finds ♦Q (60.7%).",
+    "tableStory": "In European Winter Games 2018, both tables reached 5♣ and arrived at the same position at Trick 5. Versace played ♦J and made 5♣ +1 (12 tricks), while Mariani played ♥4 and made 5♣ (11 tricks). With the auction constraint (E 1♠ (≥4♠), W 4♠ (≥3♠)), single-dummy analysis finds ♦Q (60.7%).",
     "target": 12,
-    "title": "5♣ — versace vs Mariani (European Winter Games 2018)",
+    "title": "5♣ — Versace vs Mariani (European Winter Games 2018)",
     "totalLayouts": "39270",
     "trump": "C"
   },
@@ -19003,7 +18999,6 @@
       ],
       "layouts": "3502",
       "leads": [
-        "♦K",
         "♠5",
         "♦Q",
         "♠4",

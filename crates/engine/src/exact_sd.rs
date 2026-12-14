@@ -11917,9 +11917,6 @@ fn extract_line_leads(
     budget: u64,
 ) -> Vec<Card> {
     let mut leads = Vec::with_capacity(4);
-    if state.trick_len > 0 && state.lead.is_declarer_side() {
-        leads.push(state.trick_cards[0]);
-    }
     let mut cur = *state;
     let start_tricks = cur.tricks_played;
     let mut def_moves = Vec::with_capacity(16);

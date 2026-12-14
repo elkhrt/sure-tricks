@@ -97,10 +97,15 @@ export const ConstraintsPanel: React.FC<ConstraintsPanelProps> = ({
       ),
     [possibleShapes, excludedSet, shapeWeights],
   );
+  const sortedShapes = useMemo(() => {
+    const active = possibleShapes.filter((s) => !excludedSet.has(s.key));
+    const inactive = possibleShapes.filter((s) => excludedSet.has(s.key));
+    return [...active, ...inactive];
+  }, [possibleShapes, excludedSet]);
   const visibleShapes =
     showAllShapes || totalShapes <= INITIAL_SHAPES_LIMIT
-      ? possibleShapes
-      : possibleShapes.slice(0, INITIAL_SHAPES_LIMIT);
+      ? sortedShapes
+      : sortedShapes.slice(0, INITIAL_SHAPES_LIMIT);
 
   let eastPinCount = 0;
   let westPinCount = 0;
