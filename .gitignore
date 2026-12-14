@@ -20,3 +20,6 @@ web/android/
 .env.local
 __pycache__/
 *.pyc
+
+# Large intermediate batch solver dump
+data/batch_100_solved.json

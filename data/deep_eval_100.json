@@ -1,0 +1,37 @@
+[
+  {
+    "index": 2,
+    "id": "div-1997-european_team-b2-seelensmindee",
+    "title": "5♣ — Sælensminde vs Slipcevic (European Champs 1997, Bd 2)",
+    "contract": "5♣",
+    "target": 11,
+    "cards_left": 11,
+    "total_layouts": "352716",
+    "base_ms": 12535,
+    "deep_ms": 7086,
+    "base_splits": 192,
+    "deep_splits": 88,
+    "base_dd_unk_pct": 5.41,
+    "deep_dd_unk_pct": 0.0,
+    "base_best_move": "♣9",
+    "deep_best_move": "♣9",
+    "base_best_pct": 85.18,
+    "deep_best_pct": 85.18,
+    "delta_best_pct": 0.0,
+    "best_move_changed": false,
+    "base_alts": [
+      [
+        "♣A",
+        68.84
+      ]
+    ],
+    "deep_alts": [
+      [
+        "♣A",
+        68.84
+      ]
+    ],
+    "alt_set_changed": false,
+    "soundness_err": null
+  }
+]

@@ -192,8 +192,8 @@ fn main() {
                 let base_cfg = SymbolicSuitPlayConfig {
                     root_sure_tricks_budget: Some(if cards_left >= 9 { 600_000 } else { 400_000 }),
                     max_splits: if cards_left >= 10 { 192 } else { 256 },
-                    dd_win_node_budget: 350_000,
-                    dd_dead_node_budget: 180_000,
+                    dd_win_node_budget: 600_000,
+                    dd_dead_node_budget: 250_000,
                     dd_time_budget: Some(Duration::from_secs(15)),
                     flatten_time_budget: Some(Duration::from_secs(8)),
                     max_regions: None,
