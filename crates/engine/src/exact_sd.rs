@@ -14082,6 +14082,229 @@ fn extend_combination_fixed_lead(
 ///    siblings that pass `Solver::can_make`, keep top `<= cfg.max_regions` heaviest disjoint regions).
 /// 3. **Run Option A (Symbolic SuitPlay Pareto DP)** to find the exact maximum-weight single-dummy
 ///    combination over those disjoint symbolic regions with 100% soundness (zero strategy fusion).
+/// Stage 6: Cross-Line Peer-Leaf Equalization (100% sound).
+///
+/// Collects every `(shape, explicit_pe, explicit_pw)` leaf proven by ANY displayed line in
+/// `displayed`, then tests every OTHER displayed line (keeping its opening lead fixed) on
+/// each peer leaf it doesn't yet cover via `can_make_union`. This ensures displayed lines are
+/// evaluated on the exact same peer-solved region pool so approximation asymmetry never ranks
+/// a weaker line above a stronger one.
+fn equalize_displayed_lines_on_peer_leaves(
+    root: &State,
+    ctx: &RootContext,
+    target: u8,
+    total_layouts: u128,
+    displayed: &mut [SingleDummyCombination],
+    node_budget: u64,
+    tt_mb: usize,
+) -> bool {
+    use crate::dominance::{coalesce_flat_clauses, FlatClause};
+
+    if displayed.len() < 2 || !root.current_player().is_declarer_side() {
+        return false;
+    }
+
+    // 1. Collect all unique (pe, pw) -> ShapeSet groups proven across all displayed lines.
+    let mut peer_groups: HashMap<([SuitMask; 4], [SuitMask; 4]), ShapeSet> = HashMap::new();
+    for combo in displayed.iter() {
+        for st in &combo.states {
+            let (pe, pw) = explicit_pins_relative_to_root(st, root, ctx);
+            if !st.valid_shapes.is_empty() {
+                let entry = peer_groups.entry((pe, pw)).or_insert(ShapeSet::EMPTY);
+                *entry = entry.or(st.valid_shapes);
+            }
+            if !st.cond_shapes.is_empty() {
+                if let Some((cc, is_e)) = st.cond_card {
+                    let mut pe2 = pe;
+                    let mut pw2 = pw;
+                    if is_e {
+                        pe2[cc.suit_idx()] |= cc.bit();
+                    } else {
+                        pw2[cc.suit_idx()] |= cc.bit();
+                    }
+                    let entry = peer_groups.entry((pe2, pw2)).or_insert(ShapeSet::EMPTY);
+                    *entry = entry.or(st.cond_shapes);
+                }
+            }
+        }
+    }
+    if peer_groups.is_empty() {
+        return false;
+    }
+
+    // Sort peer groups by descending total layouts so biggest gains are tried first.
+    let mut sorted_groups: Vec<(([SuitMask; 4], [SuitMask; 4]), ShapeSet, u128)> = peer_groups
+        .into_iter()
+        .filter_map(|((pe, pw), sh_set)| {
+            let st = build_state_with_explicit_pins(root, ctx, sh_set, &pe, &pw)?;
+            let w = count_layouts(&st, ctx);
+            (w > 0).then_some(((pe, pw), st.valid_shapes, w))
+        })
+        .collect();
+    sorted_groups.sort_by(|a, b| b.2.cmp(&a.2));
+
+    let all_clubs = 0x3FFFu16;
+    let mut any_changed = false;
+
+    for combo in displayed.iter_mut() {
+        let Some(first_lead) = combo.leads.first().copied() else {
+            continue;
+        };
+        if combo.layouts >= total_layouts {
+            continue;
+        }
+        let Some(_) = root.apply_move(ctx, first_lead) else {
+            continue;
+        };
+
+        // Expand existing combo states into clean disjoint root-level states (splitting cond_shapes if any).
+        let mut acc_states: Vec<State> = Vec::new();
+        for st in &combo.states {
+            let (pe, pw) = explicit_pins_relative_to_root(st, root, ctx);
+            if !st.valid_shapes.is_empty() {
+                if let Some(s1) = build_state_with_explicit_pins(root, ctx, st.valid_shapes, &pe, &pw) {
+                    acc_states.push(s1);
+                }
+            }
+            if !st.cond_shapes.is_empty() {
+                if let Some((cc, is_e)) = st.cond_card {
+                    let mut pe2 = pe;
+                    let mut pw2 = pw;
+                    if is_e {
+                        pe2[cc.suit_idx()] |= cc.bit();
+                    } else {
+                        pw2[cc.suit_idx()] |= cc.bit();
+                    }
+                    if let Some(s2) = build_state_with_explicit_pins(root, ctx, st.cond_shapes, &pe2, &pw2) {
+                        acc_states.push(s2);
+                    }
+                }
+            }
+        }
+        if acc_states.is_empty() {
+            continue;
+        }
+        compress_union_states(&mut acc_states);
+
+        let mut acc_after: Vec<State> = acc_states
+            .iter()
+            .filter_map(|st| st.apply_move(ctx, first_lead))
+            .collect();
+        if acc_after.len() != acc_states.len() {
+            continue;
+        }
+
+        let mut solver = Solver::new(SolveConfig {
+            tt_mb,
+            max_nodes: Some(node_budget),
+            use_quick_tricks: true,
+            use_dd_upper_bound: false,
+        });
+
+        let mut line_changed = false;
+        let mut indiv_checks = 0usize;
+        const MAX_INDIV_CHECKS_PER_LINE: usize = 28;
+
+        for &((pe, pw), group_shapes, _) in &sorted_groups {
+            // Keep only shapes in this peer group where `cand(s_idx, pe, pw)` is strictly
+            // disjoint from all existing states in `acc_states` (zero double-counting!).
+            let mut rem_shapes = ShapeSet::EMPTY;
+            for s_idx in group_shapes.iter_ones() {
+                let mut one = ShapeSet::EMPTY;
+                one.set(s_idx);
+                let Some(cand_one) = build_state_with_explicit_pins(root, ctx, one, &pe, &pw) else {
+                    continue;
+                };
+                if count_layouts(&cand_one, ctx) == 0 {
+                    continue;
+                }
+                if acc_states.iter().all(|ex| states_provably_disjoint(&cand_one, ex)) {
+                    rem_shapes.set(s_idx);
+                }
+            }
+            if rem_shapes.is_empty() {
+                continue;
+            }
+
+            // 1. Try the whole remaining batch at once!
+            if let Some(cand_batch) = build_state_with_explicit_pins(root, ctx, rem_shapes, &pe, &pw) {
+                if let Some(cand_batch_after) = cand_batch.apply_move(ctx, first_lead) {
+                    let mut test_after = acc_after.clone();
+                    test_after.push(cand_batch_after);
+                    if can_make_union(&test_after, ctx, target, &mut solver, node_budget) == Some(true) {
+                        acc_states.push(cand_batch);
+                        acc_after.push(cand_batch_after);
+                        line_changed = true;
+                        continue;
+                    }
+                }
+            }
+
+            // 2. If batch failed and >1 shape, test individual shapes (largest weight first).
+            if rem_shapes.count_ones() <= 1 || indiv_checks >= MAX_INDIV_CHECKS_PER_LINE {
+                continue;
+            }
+            let mut single_list: Vec<(usize, State, u128)> = rem_shapes
+                .iter_ones()
+                .filter_map(|s_idx| {
+                    let mut one = ShapeSet::EMPTY;
+                    one.set(s_idx);
+                    let st = build_state_with_explicit_pins(root, ctx, one, &pe, &pw)?;
+                    let w = count_layouts(&st, ctx);
+                    (w > 0).then_some((s_idx, st, w))
+                })
+                .collect();
+            single_list.sort_by(|a, b| b.2.cmp(&a.2));
+
+            for (_s_idx, cand_one, _) in single_list {
+                if indiv_checks >= MAX_INDIV_CHECKS_PER_LINE {
+                    break;
+                }
+                if !acc_states.iter().all(|ex| states_provably_disjoint(&cand_one, ex)) {
+                    continue;
+                }
+                let Some(cand_after) = cand_one.apply_move(ctx, first_lead) else {
+                    continue;
+                };
+                indiv_checks += 1;
+                let mut test_after = acc_after.clone();
+                test_after.push(cand_after);
+                if can_make_union(&test_after, ctx, target, &mut solver, node_budget) == Some(true) {
+                    acc_states.push(cand_one);
+                    acc_after.push(cand_after);
+                    line_changed = true;
+                }
+            }
+        }
+
+        if line_changed {
+            compress_union_states(&mut acc_states);
+            let new_layouts: u128 = acc_states.iter().map(|st| count_layouts(st, ctx)).sum();
+            if new_layouts > combo.layouts {
+                let mut clauses: Vec<FlatClause> = Vec::new();
+                for st in &acc_states {
+                    let (pe, pw) = explicit_pins_relative_to_root(st, root, ctx);
+                    for s_idx in st.valid_shapes.iter_ones() {
+                        let sh = ctx.shapes[s_idx];
+                        clauses.push(FlatClause {
+                            suit_masks: [1u16 << sh[0], 1u16 << sh[1], 1u16 << sh[2], all_clubs],
+                            card_east: pe,
+                            card_west: pw,
+                        });
+                    }
+                }
+                combo.layouts = new_layouts;
+                combo.prob_pct = (new_layouts as f64 / total_layouts.max(1) as f64) * 100.0;
+                combo.states = acc_states;
+                combo.clauses = coalesce_flat_clauses(clauses);
+                any_changed = true;
+            }
+        }
+    }
+
+    any_changed
+}
+
 pub fn solve_symbolic_suitplay(
     root: &State,
     ctx: &RootContext,
@@ -14908,10 +15131,61 @@ where
                 }
                 all_combos.push(c.clone());
             }
+        all_combos.sort_by(|a, b| b.layouts.cmp(&a.layouts));
+        alt_combinations = select_pareto_alts(&best_combination, all_combos.clone());
+    }
+    // Stage 6: Cross-Line Peer-Leaf Equalization (100% sound via `can_make_union`).
+    // Ensures all displayed lines (`best_combination` + top alternatives) are evaluated on
+    // the exact same union of peer-solved leaves, preventing approximation-asymmetry inversions
+    // (e.g. a weaker line ranking above a stronger line merely because different leaves were
+    // resolved for each line on 9+ card deals).
+    if !alt_combinations.is_empty()
+        && root.current_player().is_declarer_side()
+        && (!anytime || is_last_round || is_dd_optimal)
+    {
+        let eq_budget = r_cfg.dp_leaf_node_budget.max(300_000);
+        let mut displayed: Vec<SingleDummyCombination> = Vec::with_capacity(4);
+        displayed.push(best_combination.clone());
+        let mut seen_first: Vec<Card> = best_combination.leads.first().copied().into_iter().collect();
+        for alt in &alt_combinations {
+            if displayed.len() >= 4 {
+                break;
+            }
+            if let Some(m) = alt.leads.first().copied() {
+                if !seen_first.contains(&m) {
+                    seen_first.push(m);
+                    displayed.push(alt.clone());
+                }
+            }
+        }
+        if equalize_displayed_lines_on_peer_leaves(
+            root,
+            ctx,
+            target,
+            total_layouts,
+            &mut displayed,
+            eq_budget,
+            r_cfg.tt_mb,
+        ) {
+            displayed.sort_by(|a, b| b.layouts.cmp(&a.layouts));
+            if let Some(top) = displayed.first() {
+                if top.layouts >= best_combination.layouts {
+                    best_combination = top.clone();
+                }
+            }
+            for c in &displayed {
+                if let Some(c0) = c.leads.first().copied() {
+                    all_combos.retain(|ex| {
+                        !(ex.leads.first().copied() == Some(c0) && ex.layouts <= c.layouts)
+                    });
+                }
+                all_combos.push(c.clone());
+            }
             all_combos.sort_by(|a, b| b.layouts.cmp(&a.layouts));
             alt_combinations = select_pareto_alts(&best_combination, all_combos.clone());
         }
-        let is_dd_optimal = best_combination.layouts >= dd_ceiling;
+    }
+    let is_dd_optimal = best_combination.layouts >= dd_ceiling;
 
         if !anytime || is_last_round || is_dd_optimal {
             return SymbolicSuitPlayResult {
