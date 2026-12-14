@@ -1431,28 +1431,51 @@ fn solve_max_prob_inner(
                 best_line.leads.get(1).cloned().unwrap_or_default(),
             ));
         }
+        let intersect_root_states_count = |a: &State, b: &State| -> u128 {
+            let valid_shapes = a.valid_shapes.and(b.valid_shapes);
+            if valid_shapes.is_empty() {
+                return 0;
+            }
+            let mut inter = *a;
+            inter.valid_shapes = valid_shapes;
+            for s in 0..4 {
+                let pe = a.pinned_e[s] | b.pinned_e[s];
+                let pw = a.pinned_w[s] | b.pinned_w[s];
+                if (pe & pw) != 0 {
+                    return 0;
+                }
+                let all_opp = a.floating[s] | a.pinned_e[s] | a.pinned_w[s];
+                inter.pinned_e[s] = pe;
+                inter.pinned_w[s] = pw;
+                inter.floating[s] = all_opp & !(pe | pw);
+            }
+            count_layouts(&inter, &ctx)
+        };
+
         for c in &res.alt_combinations {
             let mut ln = to_line(c);
-            // Compute exact symmetric difference vs Best line (gains & gives-up %) from shape_wins
-            let mut gains_w = 0.0f64;
-            let mut gives_up_w = 0.0f64;
-            for k in shape_totals.keys() {
-                let bw = best_line.shape_wins.get(k).copied().unwrap_or(0.0);
-                let aw = ln.shape_wins.get(k).copied().unwrap_or(0.0);
-                if aw > bw {
-                    gains_w += aw - bw;
-                } else if bw > aw {
-                    gives_up_w += bw - aw;
+            // Compute exact symmetric difference vs Best line (gains & gives-up %) via symbolic state intersection
+            let mut overlap: u128 = 0;
+            for sa in &c.states {
+                for sb in &res.best_combination.states {
+                    overlap = overlap.saturating_add(intersect_root_states_count(sa, sb));
                 }
             }
-            ln.gains_over_best_pct = Some(((gains_w / total) * 1000.0).round() / 10.0);
-            ln.gives_up_vs_best_pct = Some(((gives_up_w / total) * 1000.0).round() / 10.0);
+            let overlap = overlap.min(c.layouts).min(res.best_combination.layouts);
+            let gains_layouts = c.layouts.saturating_sub(overlap);
+            let gives_up_layouts = res.best_combination.layouts.saturating_sub(overlap);
+            ln.gains_over_best_pct = Some(((gains_layouts as f64 / total) * 1000.0).round() / 10.0);
+            ln.gives_up_vs_best_pct =
+                Some(((gives_up_layouts as f64 / total) * 1000.0).round() / 10.0);
 
             if let Some(ref fm) = ln.first_move {
                 let entry = move_probs.entry(fm.clone()).or_insert(0.0);
                 if ln.prob_pct > *entry {
                     *entry = ln.prob_pct;
                 }
+            }
+            if gains_layouts == 0 {
+                continue;
             }
             if let Some(ref fm) = ln.first_move {
                 let key = (fm.clone(), ln.leads.get(1).cloned().unwrap_or_default());
