@@ -1237,10 +1237,10 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                     <>
                       <span className="mp-sd-badge">
                         {hasCustomWeights
-                          ? `Weighted Best Line Found ${maxProbResult.bestProbPct.toFixed(1)}%`
+                          ? `Weighted Best Line So Far ${maxProbResult.bestProbPct.toFixed(1)}%`
                           : isOptimal
                           ? `Optimal Line Found ${maxProbResult.bestProbPct.toFixed(1)}%`
-                          : `Best Line Found ${maxProbResult.bestProbPct.toFixed(1)}%`}
+                          : `Best Line So Far ${maxProbResult.bestProbPct.toFixed(1)}%`}
                       </span>
                       {!hasCustomWeights && (
                         <span
@@ -1251,9 +1251,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                               : `Guaranteed double-dummy ceiling range (${ddLow.toFixed(1)}% proven makeable to ${ddHigh.toFixed(1)}% upper bound; ${maxProbResult.ddUnknownPct.toFixed(1)}% unresolved)`
                           }
                         >
-                          {isOptimal
-                            ? `(DD ceiling ${ddText})`
-                            : `(better lines may be available; DD ceiling ${ddText})`}
+                          {`(DD ceiling ${ddText})`}
                         </span>
                       )}
                     </>
@@ -1435,7 +1433,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                             ? 'Optimal Line Found 100.0%'
                             : isOptimal
                             ? `Optimal Line Found ${activeDeal.bestLine.probPct.toFixed(1)}%`
-                            : `Best Line Found ${activeDeal.bestLine.probPct.toFixed(1)}%`}
+                            : `Best Line So Far ${activeDeal.bestLine.probPct.toFixed(1)}%`}
                         </span>
                         <span
                           className="mp-dd-badge"
@@ -1445,9 +1443,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                               : `Guaranteed double-dummy ceiling range (${ddLow.toFixed(1)}% proven makeable to ${ddHigh.toFixed(1)}% upper bound; ${activeDeal.ddUnknownPct.toFixed(1)}% unresolved)`
                           }
                         >
-                          {isOptimal
-                            ? `(DD ceiling ${ddText})`
-                            : `(better lines may be available; DD ceiling ${ddText})`}
+                          {`(DD ceiling ${ddText})`}
                         </span>
                       </>
                     );
