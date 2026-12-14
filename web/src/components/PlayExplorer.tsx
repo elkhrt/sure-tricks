@@ -587,6 +587,145 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
     return s;
   };
 
+  // Truncate each displayed line right after its first distinguishing play vs other displayed lines.
+  const truncateLineLeads = (allLines: string[][], idx: number, fallback: string): string => {
+    const leads = allLines[idx] || [];
+    if (leads.length === 0) return fallback;
+    if (allLines.length <= 1) return leads[0];
+    let maxShared = 0;
+    for (let j = 0; j < allLines.length; j++) {
+      if (j === idx) continue;
+      const other = allLines[j] || [];
+      let shared = 0;
+      while (shared < leads.length && shared < other.length && leads[shared] === other[shared]) {
+        shared++;
+      }
+      if (shared > maxShared) maxShared = shared;
+    }
+    if (maxShared >= leads.length) {
+      return idx > 0 ? `${leads.slice(0, 3).join(', ')} (later branch)` : leads.slice(0, 3).join(', ');
+    }
+    return leads.slice(0, Math.min(leads.length, maxShared + 1, 3)).join(', ');
+  };
+
+  // Simplify raw disjunctive solver clauses into natural bridge English:
+  // e.g. "♣A in East; ♦K in East and ♣A in West" -> "East holds ♣A or ♦K."
+  // e.g. "♦K in East and ♣A in West; not (♦ 3-4 or 4-3 or 5-2) and ♦K in West and ♣A in West"
+  //      -> "West holds ♣A (unless West also holds ♦K with ♦ 3-4, 4-3, or 5-2)."
+  const summarizeLiveClauses = (rawClauses: string[]): string => {
+    if (!rawClauses || rawClauses.length === 0) return '';
+    const tSym = trump !== 'NT' ? SUIT_SYMBOL[trump] : null;
+    const fmtSplits = (expr: string): string => {
+      let s = expr.trim();
+      if (tSym) {
+        s = s.replace(
+          new RegExp(`${tSym}\\s+(\\d+-\\d+(?:\\s+or\\s+\\d+-\\d+)*)`, 'g'),
+          'trumps $1',
+        );
+      }
+      const parts = s.split(/\s+or\s+/);
+      if (parts.length <= 1) return s;
+      if (parts.length === 2) return `${parts[0]} or ${parts[1]}`;
+      return `${parts.slice(0, -1).join(', ')}, or ${parts[parts.length - 1]}`;
+    };
+    const oppSeat = (seat: string) => (seat === 'East' ? 'West' : 'East');
+    const parseLoc = (atom: string): { card: string; seat: string } | null => {
+      const m = atom.trim().match(/^([♠♥♦♣][AKQJT2-9])\s+in\s+(East|West)$/);
+      return m ? { card: m[1], seat: m[2] } : null;
+    };
+    const parseNot = (atom: string): string | null => {
+      const m = atom.trim().match(/^not\s+\((.+)\)$/);
+      return m ? m[1].trim() : null;
+    };
+    const formatAtomList = (atoms: string[]): string => {
+      const eastCards: string[] = [];
+      const westCards: string[] = [];
+      const other: string[] = [];
+      for (const a of atoms) {
+        const loc = parseLoc(a);
+        if (loc) {
+          if (loc.seat === 'East') eastCards.push(loc.card);
+          else westCards.push(loc.card);
+        } else {
+          const inner = parseNot(a);
+          if (inner) {
+            const f = fmtSplits(inner);
+            other.push(f.startsWith('trumps ') ? `trumps not ${f.slice(7)}` : `not ${f}`);
+          } else {
+            other.push(fmtSplits(a));
+          }
+        }
+      }
+      const parts: string[] = [];
+      const joinList = (arr: string[]) =>
+        arr.length <= 1 ? arr[0] : arr.length === 2 ? `${arr[0]} and ${arr[1]}` : `${arr.slice(0, -1).join(', ')}, and ${arr[arr.length - 1]}`;
+      if (eastCards.length > 0) parts.push(`East holds ${joinList(eastCards)}`);
+      if (westCards.length > 0) parts.push(`West holds ${joinList(westCards)}`);
+      parts.push(...other);
+      return parts.join(', ');
+    };
+
+    const clauses = rawClauses.map((c) => c.split(/\s+and\s+/).map((x) => x.trim()).filter(Boolean));
+
+    // Pattern 1: Single-seat OR chain ("X in S; Y in S and X in opp(S); ...") on leading clauses
+    if (clauses.length >= 2 && clauses[0].length === 1) {
+      const firstLoc = parseLoc(clauses[0][0]);
+      if (firstLoc) {
+        const seat = firstLoc.seat;
+        const orCards: string[] = [firstLoc.card];
+        let matchedCount = 1;
+        for (let i = 1; i < clauses.length; i++) {
+          if (!clauses[i].every((a) => parseLoc(a) !== null)) break;
+          const locs = clauses[i].map((a) => parseLoc(a)!);
+          const inSeat = locs.filter((l) => l.seat === seat).map((l) => l.card);
+          const inOpp = locs.filter((l) => l.seat === oppSeat(seat)).map((l) => l.card);
+          if (inSeat.length === 1 && inOpp.length === orCards.length && orCards.every((c) => inOpp.includes(c))) {
+            orCards.push(inSeat[0]);
+            matchedCount++;
+          } else {
+            break;
+          }
+        }
+        if (orCards.length >= 2) {
+          const list =
+            orCards.length === 2
+              ? `${orCards[0]} or ${orCards[1]}`
+              : `${orCards.slice(0, -1).join(', ')}, or ${orCards[orCards.length - 1]}`;
+          const extra = clauses.length > matchedCount ? ' (plus rare extra cases)' : '';
+          return `${seat} holds ${list}${extra}.`;
+        }
+      }
+    }
+
+    // Pattern 2: Base + unless exception on the first two clauses
+    // Clause 0: [...base, Y in S]
+    // Clause 1: [...base, Y in opp(S), not (E)]
+    if (clauses.length >= 2) {
+      const [c0, c1] = clauses;
+      const base = c0.filter((a) => c1.includes(a));
+      const rem0 = c0.filter((a) => !base.includes(a));
+      const rem1 = c1.filter((a) => !base.includes(a));
+      const tryUnless = (posRem: string[], negRem: string[]): string | null => {
+        if (posRem.length !== 1 || negRem.length !== 2) return null;
+        const posLoc = parseLoc(posRem[0]);
+        if (!posLoc) return null;
+        const negLoc = negRem.map(parseLoc).find((l) => l && l.card === posLoc.card && l.seat === oppSeat(posLoc.seat));
+        const negNot = negRem.map(parseNot).find((n) => n !== null);
+        if (!negLoc || !negNot) return null;
+        const baseStr = base.length > 0 ? formatAtomList(base) : 'Makes';
+        const baseMentionsOpp = base.some((a) => parseLoc(a)?.seat === negLoc.seat);
+        const also = baseMentionsOpp ? 'also ' : '';
+        const extra = clauses.length > 2 ? ', unless an endplay rescues it' : '';
+        return `${baseStr} (unless ${negLoc.seat} ${also}holds ${negLoc.card} with ${fmtSplits(negNot)}${extra}).`;
+      };
+      const res = tryUnless(rem0, rem1) || tryUnless(rem1, rem0);
+      if (res) return res;
+    }
+
+    const formatted = clauses.slice(0, 2).map(formatAtomList).join('; ');
+    return formatted ? `${formatted}.` : '';
+  };
+
   const aiConfigured = isAiConfigured(aiConfig);
   const usingBuiltinProxy = isUsingBuiltinProxy(aiConfig);
   const aiProviderLabel = usingBuiltinProxy
@@ -1269,7 +1408,11 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                 )}
                 {maxProbResult.bestLine.leads.length > 0 && (
                   <span className="mp-leads">
-                    {maxProbResult.bestLine.leads.slice(0, 3).join(', ')}
+                    {truncateLineLeads(
+                      [maxProbResult.bestLine.leads, ...maxProbResult.altLines.slice(0, 2).map((a) => a.leads)],
+                      0,
+                      'Optimal line',
+                    )}
                   </span>
                 )}
                 {!isReplayingIntro &&
@@ -1295,6 +1438,10 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
 
               <div className="mp-lines-compact">
                 {(() => {
+                  const displayedLeads = [
+                    maxProbResult.bestLine.leads,
+                    ...maxProbResult.altLines.slice(0, 2).map((a) => a.leads),
+                  ];
                   const findShowcaseSummary = (cardCode: string | null, livePct: number): string | null => {
                     if (!activeDeal || !atDealStart || !cardCode) return null;
                     const pool = [activeDeal.bestLine, ...(activeDeal.altLines || [])];
@@ -1331,13 +1478,12 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                       <div className="mp-line-head">
                         <strong className="mp-line-title">
                           <span className="line-color-dot line-color-0" aria-hidden="true" />
-                          {maxProbResult.bestLine.leads.slice(0, 3).join(', ') || 'Optimal line'}
+                          {truncateLineLeads(displayedLeads, 0, 'Optimal line')}
                         </strong>
                         <span className="mp-line-pct line-pct-0">{maxProbResult.bestProbPct.toFixed(1)}%</span>
                       </div>
                       <div className="mp-line-desc">
-                        {niceBestSummary ||
-                          maxProbResult.bestLine.clauses.slice(0, 2).map(formatLiveClause).join('; ')}
+                        {niceBestSummary || summarizeLiveClauses(maxProbResult.bestLine.clauses)}
                       </div>
                       {!niceBestSummary &&
                         maxProbResult.bestLine.failClauses &&
@@ -1352,6 +1498,10 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                   );
                 })()}
                 {maxProbResult.altLines.slice(0, 2).map((alt, i) => {
+                  const displayedLeads = [
+                    maxProbResult.bestLine.leads,
+                    ...maxProbResult.altLines.slice(0, 2).map((a) => a.leads),
+                  ];
                   const rawCode = alt.firstMove || (alt.leads[0] ? prettyLeadToCode(alt.leads[0]) : null);
                   const code = canonicalizeActiveCard(rawCode);
                   const canPlay = Boolean(!isReplayingIntro && code && legalSet.has(code) && isDeclarerSide(activePlayer));
@@ -1394,7 +1544,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                       <div className="mp-line-head">
                         <strong className="mp-line-title">
                           <span className={`line-color-dot line-color-${cIdx}`} aria-hidden="true" />
-                          {alt.leads.slice(0, 3).join(', ') || 'Alternative'}
+                          {truncateLineLeads(displayedLeads, i + 1, 'Alternative')}
                         </strong>
                         <div className="mp-line-actions">
                           <span className={`mp-line-pct line-pct-${cIdx}`}>{alt.probPct.toFixed(1)}%</span>
@@ -1411,8 +1561,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                         </div>
                       </div>
                       <div className="mp-line-desc">
-                        {niceAltSummary ||
-                          `${diffPrefix}${alt.clauses.slice(0, 2).map(formatLiveClause).join('; ')}`}
+                        {niceAltSummary || `${diffPrefix}${summarizeLiveClauses(alt.clauses)}`}
                       </div>
                     </div>
                   );
@@ -1463,7 +1612,11 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                     );
                   })()}
                   <span className="mp-leads">
-                    {activeDeal.bestLine.leads.slice(0, 3).join(', ')}
+                    {truncateLineLeads(
+                      [activeDeal.bestLine, ...(activeDeal.altLines || []).slice(0, 2)].map((l) => l.leads),
+                      0,
+                      'Optimal line',
+                    )}
                   </span>
                   {(() => {
                     const code = activeDeal.bestLine.leads[0]
@@ -1484,66 +1637,65 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                 </div>
 
                 <div className="mp-lines-compact">
-                  {[activeDeal.bestLine, ...(activeDeal.altLines || []).slice(0, 2)].map((ln, idx) => {
-                    const rawCode = ln.leads[0] ? prettyLeadToCode(ln.leads[0]) : null;
-                    const code = canonicalizeActiveCard(rawCode);
-                    const canPlay = Boolean(!isReplayingIntro && code && legalSet.has(code) && isDeclarerSide(activePlayer));
-                    const bestPrefix2 = activeDeal.bestLine.leads.slice(0, 2).join(',');
-                    const myPrefix2 = ln.leads.slice(0, 2).join(',');
-                    const leadLabel =
-                      idx > 0 && bestPrefix2 && myPrefix2 === bestPrefix2
-                        ? ln.leads.length >= 3 && ln.leads[2] !== activeDeal.bestLine.leads[2]
-                          ? ln.leads.slice(0, 3).join(', ')
-                          : `${ln.leads.slice(0, 2).join(', ')} (later branch)`
-                        : ln.leads.slice(0, 2).join(', ') || 'Line';
-                    const cIdx = idx % 4;
-                    const lineHighlighted = Boolean(code && hoveredLineCard === code);
-                    return (
-                      <div
-                        key={idx}
-                        className={`mp-line-card ${idx === 0 ? 'is-best' : ''} line-accent-${cIdx} ${lineHighlighted ? 'is-highlighted' : ''}`}
-                        onMouseEnter={() => code && setHoveredLineCard(code)}
-                        onMouseLeave={() => setHoveredLineCard((prev) => (prev === code ? null : prev))}
-                      >
-                        <div className="mp-line-head">
-                          <strong className="mp-line-title">
-                            <span className={`line-color-dot line-color-${cIdx}`} aria-hidden="true" />
-                            {leadLabel}
-                          </strong>
-                          <div className="mp-line-actions">
-                            <span className={`mp-line-pct line-pct-${cIdx}`}>{ln.probPct.toFixed(1)}%</span>
-                            {canPlay && idx > 0 && (
-                              <button
-                                type="button"
-                                className="mp-mini-play"
-                                onClick={() => onPlayCard(code!)}
-                                title={`Play ${ln.leads[0]}`}
-                              >
-                                Play {ln.leads[0]}
-                              </button>
-                            )}
+                  {(() => {
+                    const shownLines = [activeDeal.bestLine, ...(activeDeal.altLines || []).slice(0, 2)];
+                    const shownLeads = shownLines.map((l) => l.leads);
+                    return shownLines.map((ln, idx) => {
+                      const rawCode = ln.leads[0] ? prettyLeadToCode(ln.leads[0]) : null;
+                      const code = canonicalizeActiveCard(rawCode);
+                      const canPlay = Boolean(!isReplayingIntro && code && legalSet.has(code) && isDeclarerSide(activePlayer));
+                      const leadLabel = truncateLineLeads(shownLeads, idx, idx === 0 ? 'Optimal line' : 'Alternative');
+                      const cIdx = idx % 4;
+                      const lineHighlighted = Boolean(code && hoveredLineCard === code);
+                      return (
+                        <div
+                          key={idx}
+                          className={`mp-line-card ${idx === 0 ? 'is-best' : ''} line-accent-${cIdx} ${lineHighlighted ? 'is-highlighted' : ''}`}
+                          onMouseEnter={() => code && setHoveredLineCard(code)}
+                          onMouseLeave={() => setHoveredLineCard((prev) => (prev === code ? null : prev))}
+                        >
+                          <div className="mp-line-head">
+                            <strong className="mp-line-title">
+                              <span className={`line-color-dot line-color-${cIdx}`} aria-hidden="true" />
+                              {leadLabel}
+                            </strong>
+                            <div className="mp-line-actions">
+                              <span className={`mp-line-pct line-pct-${cIdx}`}>{ln.probPct.toFixed(1)}%</span>
+                              {canPlay && idx > 0 && (
+                                <button
+                                  type="button"
+                                  className="mp-mini-play"
+                                  onClick={() => onPlayCard(code!)}
+                                  title={`Play ${ln.leads[0]}`}
+                                >
+                                  Play {ln.leads[0]}
+                                </button>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                        {(ln.phoneNarrative?.shortSummary || ln.phoneNarrative?.whenItMakes) && (
-                          <div className="mp-line-desc">
-                            {ln.phoneNarrative.shortSummary || ln.phoneNarrative.whenItMakes}
-                          </div>
-                        )}
-                        {idx === 0 &&
-                          ln.failClauses &&
-                          ln.failClauses.length > 0 &&
-                          ln.probPct < 99.95 && (
-                            <div className="mp-fail-line">
-                              <strong>Fails on {(100 - ln.probPct).toFixed(1)}%:</strong>{' '}
-                              {ln.failClauses.slice(0, 3).map(formatLiveClause).join('; ')}
+                          {(ln.phoneNarrative?.shortSummary || ln.phoneNarrative?.whenItMakes || ln.clauses?.length) && (
+                            <div className="mp-line-desc">
+                              {ln.phoneNarrative?.shortSummary ||
+                                ln.phoneNarrative?.whenItMakes ||
+                                summarizeLiveClauses(ln.clauses || [])}
                             </div>
                           )}
-                        {ln.phoneNarrative?.contrast && (
-                          <div className="mp-line-contrast">{ln.phoneNarrative.contrast}</div>
-                        )}
-                      </div>
-                    );
-                  })}
+                          {idx === 0 &&
+                            ln.failClauses &&
+                            ln.failClauses.length > 0 &&
+                            ln.probPct < 99.95 && (
+                              <div className="mp-fail-line">
+                                <strong>Fails on {(100 - ln.probPct).toFixed(1)}%:</strong>{' '}
+                                {ln.failClauses.slice(0, 3).map(formatLiveClause).join('; ')}
+                              </div>
+                            )}
+                          {ln.phoneNarrative?.contrast && (
+                            <div className="mp-line-contrast">{ln.phoneNarrative.contrast}</div>
+                          )}
+                        </div>
+                      );
+                    });
+                  })()}
                 </div>
 
                 <button

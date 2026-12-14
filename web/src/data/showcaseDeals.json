@@ -172,7 +172,7 @@
           "contrast": "Wins Helgemo's actual E 3-2-7-1 layout where ♠J goes down; gives up early red-suit ruffs and singleton ♠Q in West",
           "headline": "♥A (84.1%) — Helgemo's ♠9 Squeeze",
           "plan": "Cash ♥A, ♦K, ♦A, ♥K then run dummy's ♠9 for the entry-shifting trump squeeze.",
-          "shortSummary": "Gains 3-0 spades with West 5-6 clubs via the ♠9 trump squeeze; gives up early red-suit ruffs and singleton ♠Q in West.",
+          "shortSummary": "Trumps split 3-0 (via the ♠9 squeeze), or 2-1 when red winners cash without an early ruff.",
           "watchOut": "Fails if a defender ruffs an early heart or diamond winner.",
           "whenItMakes": "Makes whenever red winners cash, including ♠ 3-0 with 5–6♣ in West."
         },
@@ -224,7 +224,7 @@
         "contrast": "Highest overall odds (91%) across all 25 Michaels shapes; Helgemo's ♥A, ♦K, ♠9 squeeze shines when East is marked 3-2-7-1",
         "headline": "♠J (91.0%)",
         "plan": "Play ♠J, ♠A, ♠9. Spades 2-1, or 3-0 with a red-suit squeeze/ruff.",
-        "shortSummary": "Draws trumps — wins all 2-1 spades and 3-0 spades when West has short clubs; fails on 3-0 spades with West 5-6 clubs.",
+        "shortSummary": "Trumps split 2-1, or 3-0 when West has short clubs (fails on 3-0 trumps with 5-6 clubs in West).",
         "watchOut": "Highest overall odds (91%) across all 25 Michaels shapes; Helgemo's ♥A, ♦K, ♠9 squeeze shines when East is marked 3-2-7-1",
         "whenItMakes": "Spades 2-1, or 3-0 with a red-suit squeeze/ruff"
       },
@@ -324,7 +324,10 @@
           "♣3",
           "♣Q"
         ],
-        "probPct": 76.79
+        "probPct": 76.79,
+        "phoneNarrative": {
+          "shortSummary": "Trumps split 2-1 and East holds a diamond, surviving a doubleton spade in West."
+        }
       }
     ],
     "attribution": {
@@ -386,7 +389,10 @@
         "♣3",
         "♣K"
       ],
-      "probPct": 90.07
+      "probPct": 90.07,
+      "phoneNarrative": {
+        "shortSummary": "West holds 3+ spades and East has a diamond (plus rare 2-spade West lies with ♣8 in West)."
+      }
     },
     "biddingNote": "European Champs 1997, Board 2. Trick 3 (S to play; 11 cards left). Default constraint: W 3♥ (≥6♥), E 4♥ (≥2♥).",
     "category": "Match Swings",
@@ -446,7 +452,7 @@
     },
     "south": "Q6..AKT952.AKQ94",
     "sureTricks": 9,
-    "tableStory": "In the 1997 European Championships (Board 2), West preempted 3♥ holding ♠A7 ♥QJ987654 ♦Q6 ♣T and started with ♠A and ♠7 to East's ♠K and ♠J. At Trick 3, Sælensminde ruffed high with ♣Q, drew trumps, and dropped West's doubleton ♦Q to make 5♣, while Slipcevic ruffed low with ♣9 into Lanzarotti's automatic ♣T over-ruff for down 1. Under the conservative auction constraint (W ≥6♥, E ≥2♥), ♣9 leads on uniform weights (90.1% vs 76.8% for ruffing high), but 3♥-4♥ and the ♠A, ♠7 start strongly mark West with a doubleton spade.",
+    "tableStory": "In the 1997 European Championships (Board 2), West preempted 3♥ holding ♠A7 ♥QJ987654 ♦Q6 ♣T and started with ♠A and ♠7 to East's ♠K and ♠J. At Trick 3, Sælensminde ruffed high with ♣Q, drew trumps, and dropped West's doubleton ♦Q to make 5♣, while Slipcevic ruffed low with ♣9 into Lanzarotti's ♣T over-ruff for down 1. Under the conservative auction constraint (W ≥6♥, E ≥2♥), ♣9 leads on uniform weights (90.1% vs 76.8% for ruffing high), but 3♥-4♥ and the ♠A, ♠7 start strongly mark West with a doubleton spade.",
     "target": 11,
     "title": "5♣ — Sælensminde vs Slipcevic (European Champs 1997, Bd 2)",
     "totalLayouts": "207999",
@@ -525,7 +531,7 @@
           "contrast": "Alternative (84.7%) vs Best (88.4%)",
           "headline": "♠A (84.7%)",
           "plan": "Play ♠A, ♠5, ♥J, ♠4.",
-          "shortSummary": "Alternative line (84.7%): ♠A, ♠5, ♥J, ♠4 — wins on ♠ 0-5 and ♥ 3-4 or 4-3 and ♦ 6-3; not (♠ 4-1 or 5-0) and ♥ 4-3 and ♦ 5-4.",
+          "shortSummary": "Trumps and red suits split reasonably (or ♠K sits in East when hearts are 5-2), avoiding 5-0 clubs.",
           "watchOut": "",
           "whenItMakes": "♠ 0-5 and ♥ 3-4 or 4-3 and ♦ 6-3; not (♠ 4-1 or 5-0) and ♥ 4-3 and ♦ 5-4"
         },
@@ -602,7 +608,7 @@
           "contrast": "Alternative (82.5%) vs Best (88.4%)",
           "headline": "♣4 (82.5%)",
           "plan": "Play ♣4, ♣A, ♦K, ♣Q.",
-          "shortSummary": "Alternative line (82.5%): ♣4, ♣A, ♦K, ♣Q — wins on ♠ 0-5 and ♥ 3-4 or 4-3 and ♦ 5-4 or 6-3; ♠ 3-2 and ♥ 4-3 and ♦ 6-3 and ♠K in East.",
+          "shortSummary": "Clubs avoid 5-0 and red suits behave, with ♠K in East needed on 5-2 hearts or bad diamond splits.",
           "watchOut": "",
           "whenItMakes": "♠ 0-5 and ♥ 3-4 or 4-3 and ♦ 5-4 or 6-3; ♠ 3-2 and ♥ 4-3 and ♦ 6-3 and ♠K in East"
         },
@@ -669,7 +675,7 @@
           "contrast": "Alternative (20.7%) vs Best (88.4%)",
           "headline": "♠Q (20.7%)",
           "plan": "Play ♠Q, ♠5, ♠A, ♠4.",
-          "shortSummary": "Alternative line (20.7%): ♠Q, ♠5, ♠A, ♠4 — wins on ♠ 0-5 and ♥ 3-4 and ♦ 6-3 or 7-2 or 8-1 and ♥Q in West and ♣K in West; ♠ 4-1 or 5-0 and ♥ 4-3 and ♦ 1-8 or 2-7.",
+          "shortSummary": "Both ♥Q and ♣K sit in West with manageable red-suit and club splits.",
           "watchOut": "",
           "whenItMakes": "♠ 0-5 and ♥ 3-4 and ♦ 6-3 or 7-2 or 8-1 and ♥Q in West and ♣K in West; ♠ 4-1 or 5-0 and ♥ 4-3 and ♦ 1-8 or 2-7"
         },
@@ -768,7 +774,7 @@
         "contrast": "Tops both table plays (Westra's ♥7 at 81.5% and Versace's ♣Q at 81.3%)",
         "headline": "♥J (88.4%)",
         "plan": "Play ♥J, ♠5, ♦K, ♥7.",
-        "shortSummary": "Plays ♥J, ♠5, ♦K, ♥7 (88.4%) — wins on ♠ 0-5 and ♥ 2-5 and ♦ 6-3 or 7-2; ♠ 2-3 or 3-2 or 4-1 and ♥ 2-5 and ♦ 5-4 and ♠K in East.",
+        "shortSummary": "Wins on most normal trump and red-suit splits (or with ♠K in East on 5-2 hearts).",
         "watchOut": "Gives up a small slice of layouts where immediate ♥7 or ♣Q scores.",
         "whenItMakes": "♠ 0-5 and ♥ 2-5 and ♦ 6-3 or 7-2; ♠ 2-3 or 3-2 or 4-1 and ♥ 2-5 and ♦ 5-4 and ♠K in East"
       },
@@ -898,7 +904,7 @@
           "contrast": "Alternative line (63.9%) vs ♣K (75.2%)",
           "headline": "♣8 (63.9%)",
           "plan": "Play ♣8, ♣7, ♥K. Makes on ♠ 3-4 and ♥ 0-7 and ♦ 5-1 and ♣ 5-1; or ♠ 3-4 and ♥ 1-6 and ♦ 4-2 and ♣ 5-1.",
-          "shortSummary": "Gains some 5-1 club splits; gives up normal 4-2 clubs where ducking loses tempo.",
+          "shortSummary": "Clubs split 3-3 or 5-1 (plus some 4-2 splits when hearts are favorable).",
           "watchOut": "",
           "whenItMakes": "Makes on ♠ 3-4 and ♥ 0-7 and ♦ 5-1 and ♣ 5-1; or ♠ 3-4 and ♥ 1-6 and ♦ 4-2 and ♣ 5-1"
         },
@@ -995,7 +1001,7 @@
         "contrast": "Hans Göthe chose ♣K (9 tricks) vs Antonio Francés's ♣8 (8 tricks)",
         "headline": "♣K (75.2%)",
         "plan": "Play ♣K, ♣7, ♠6. Makes on ♠ 3-4 and ♥ 1-6 and ♦ 6-0 and ♣ 3-3; or ♠ 3-4 and ♥ 2-5 and ♦ 5-1 and ♣ 3-3.",
-        "shortSummary": "Keeps tempo in clubs — wins 3-3 and 4-2 clubs with red suits behaving; fails on 5-1 clubs with long hearts in West.",
+        "shortSummary": "Clubs split 3-3 or 4-2 with red suits behaving, or 5-1 clubs when West lacks long hearts.",
         "watchOut": "At the table: Hans Göthe (♣K) vs Antonio Francés (♣8).",
         "whenItMakes": "Makes on ♠ 3-4 and ♥ 1-6 and ♦ 6-0 and ♣ 3-3; or ♠ 3-4 and ♥ 2-5 and ♦ 5-1 and ♣ 3-3"
       },
@@ -1058,7 +1064,7 @@
     },
     "south": "A653.KQ52.J9.K84",
     "sureTricks": 8,
-    "tableStory": "In the 1997 European Championships (Board 23), East held ♣A932 and West held ♣T6, and both tables reached the same 9-card position at Trick 5 after East won ♣A and returned ♣2. Hans Göthe rose with ♣K from hand to preserve tempo and made 3NT against S. & G. Tredinnick, while Antonio Francés ducked with ♣8, letting West's routine third-hand ♣T force dummy's ♣J for down 1. Both lines catch distinct layouts, but the solver prefers rising with ♣K (75.2%) over ducking ♣8 (63.9%).",
+    "tableStory": "In the 1997 European Championships (Board 23), East held ♣A932 and West held ♣T6, and both tables reached the same 9-card position at Trick 5 after East won ♣A and returned ♣2. Hans Göthe rose with ♣K from hand to preserve tempo and made 3NT against S. & G. Tredinnick, while Antonio Francés ducked with ♣8, letting West's third-hand ♣T force dummy's ♣J for down 1. Both lines catch distinct layouts, but the solver prefers rising with ♣K (75.2%) over ducking ♣8 (63.9%).",
     "target": 9,
     "title": "3NT — Hans Göthe vs Antonio Francés (European Champs 1997, Bd 23)",
     "totalLayouts": "24310",
@@ -1151,7 +1157,7 @@
         "contrast": "Chip Martel chose ♠J (made 3NT) vs Michael Seamon's ♠A (-2)",
         "headline": "♠J (86.2%)",
         "plan": "Play ♠J, ♠8, ♥7, ♥A.",
-        "shortSummary": "Plays ♠J, ♠8, ♥7, ♥A (86.2%) — wins on ♠ 2-5 and ♥ 2-5 or 3-4 or 4-3 or 5-2 and ♦ 2-3 or 3-2; ♠ 4-3 or 5-2 and ♥ 3-4 or 4-3 and ♦ 1-4 and ♠K in East.",
+        "shortSummary": "Diamonds split 3-2 with hearts behaving, or 4-1 diamonds when ♠K sits in East.",
         "watchOut": "Gives up layouts where rising with ♠A immediately blocks/prevents a switch.",
         "whenItMakes": "♠ 2-5 and ♥ 2-5 or 3-4 or 4-3 or 5-2 and ♦ 2-3 or 3-2; ♠ 4-3 or 5-2 and ♥ 3-4 or 4-3 and ♦ 1-4 and ♠K in East"
       },
@@ -1275,7 +1281,7 @@
           "contrast": "Alternative (26.4%) vs Best (50.0%)",
           "headline": "♦8 (26.4%)",
           "plan": "Play ♦8, ♣A, ♣T, ♣Q.",
-          "shortSummary": "Alternative line (26.4%): ♦8, ♣A, ♣T, ♣Q — wins on not (♠ 1-5 or 2-4 or 4-2) and ♥ 1-4 and ♦ 4-3 or 5-2; ♠ 1-5 or 2-4 and ♥ 3-2 and ♦ 4-3 and ♠K in East.",
+          "shortSummary": "Diamonds split 4-3 or 5-2 with favorable spade and heart lies (often with ♠K in East).",
           "watchOut": "",
           "whenItMakes": "not (♠ 1-5 or 2-4 or 4-2) and ♥ 1-4 and ♦ 4-3 or 5-2; ♠ 1-5 or 2-4 and ♥ 3-2 and ♦ 4-3 and ♠K in East"
         },
@@ -1333,7 +1339,7 @@
           "contrast": "Alternative (6.1%) vs Best (50.0%)",
           "headline": "♦3 (6.1%)",
           "plan": "Play ♦3, ♣A, ♣T, ♣Q.",
-          "shortSummary": "Alternative line (6.1%): ♦3, ♣A, ♣T, ♣Q — wins on ♥ 2-3 and not (♦ 2-5 or 4-3) and ♠K in East and ♦Q in East and ♣K in East; not (♥ 1-4 or 2-3) and ♠K in East a.",
+          "shortSummary": "East holds ♠K, ♦Q, and ♣K with trumps 3-2 or 4-1 (or 2-3 with diamonds 3-4 or 5-2).",
           "watchOut": "",
           "whenItMakes": "♥ 2-3 and not (♦ 2-5 or 4-3) and ♠K in East and ♦Q in East and ♣K in East; not (♥ 1-4 or 2-3) and ♠K in East a"
         },
@@ -1429,7 +1435,7 @@
         "contrast": "Andrei Gromov chose ♦K (made 4♥) vs Jacek Pszczoła's ♦2 (-1)",
         "headline": "♦K (50.0%)",
         "plan": "Play ♦K, ♥A, ♣8, ♥J.",
-        "shortSummary": "Plays ♦K, ♥A, ♣8, ♥J (50.0%) — wins on ♠ 0-6 and ♥ 1-4 and ♦ 4-3 or 5-2 and ♠K in West; not (♠ 6-0) and ♥ 4-1 and ♦ 3-4 and ♠K in West.",
+        "shortSummary": "West holds ♠K (virtually any distribution where clubs are not 8-0).",
         "watchOut": "Gives up a smaller slice of layouts where ducking ♦2/♦8 scores.",
         "whenItMakes": "♠ 0-6 and ♥ 1-4 and ♦ 4-3 or 5-2 and ♠K in West; not (♠ 6-0) and ♥ 4-1 and ♦ 3-4 and ♠K in West"
       },
@@ -1511,7 +1517,7 @@
           "contrast": "Alternative line (40.0%) vs ♥J (60.0%)",
           "headline": "♥K (40.0%)",
           "plan": "Play ♥K, ♥5, ♦Q. Makes on ♥Q in West and ♦K in West; or ♥Q in East and ♦K in East.",
-          "shortSummary": "Rises with ♥K (40%) — gains +20% when East holds ♥Q and ♦K; gives up 40% when West holds ♥Q and East holds ♦K.",
+          "shortSummary": "The same defender holds both ♥Q and ♦K.",
           "watchOut": "",
           "whenItMakes": "Makes on ♥Q in West and ♦K in West; or ♥Q in East and ♦K in East"
         },
@@ -1556,7 +1562,7 @@
         "contrast": "Li Xin chose ♥K (10 tricks) vs Janice Molson's ♥J (8 tricks)",
         "headline": "♥J (60.0%)",
         "plan": "Play ♥J, ♥5, ♥9. Makes when ♥Q in West.",
-        "shortSummary": "Finesses ♥Q in West (60% by vacant spaces).",
+        "shortSummary": "West holds ♥Q.",
         "watchOut": "At the table: Li Xin (♥K) vs Janice Molson (♥J).",
         "whenItMakes": "Makes when ♥Q in West"
       },
@@ -1678,7 +1684,10 @@
           "♦K",
           "♠9"
         ],
-        "probPct": 12.0
+        "probPct": 12.0,
+        "phoneNarrative": {
+          "shortSummary": "East holds ♥A, West holds ♥T, and hearts do not split 3-3."
+        }
       }
     ],
     "attribution": {
@@ -1718,7 +1727,10 @@
         "♥3",
         "♦7"
       ],
-      "probPct": 44.0
+      "probPct": 44.0,
+      "phoneNarrative": {
+        "shortSummary": "West holds ♥A."
+      }
     },
     "biddingNote": "Cap Gemini 1997, Board 16. Trick 7 (N to play; 7 cards left). Default constraint: E 1♣–3♣ (≥4♣), W 2♣ (≥3♣).",
     "category": "Match Swings",
@@ -1851,7 +1863,7 @@
         "contrast": "Andrei Gromov chose ♣A (10 tricks) vs L. Andersson's ♦4 (8 tricks)",
         "headline": "♣A — 100% Sure",
         "plan": "Play ♣A, ♣4, ♣6. Lead ♣A, ♣4 — 100% guaranteed against every legal distribution.",
-        "shortSummary": "Cashes club winners first — 100% sure against every distribution.",
+        "shortSummary": "Cashes club winners first; guaranteed against every legal distribution.",
         "watchOut": "At the table: Andrei Gromov (♣A) vs L. Andersson (♦4).",
         "whenItMakes": "Lead ♣A, ♣4 — 100% guaranteed against every legal distribution"
       },
@@ -1986,7 +1998,7 @@
         "contrast": "R. Liberman rose with ♥A (10 tricks) vs A. Simons's finesse (9 tricks)",
         "headline": "♥A (95.9%)",
         "plan": "Play ♥A, ♥7, ♦K. Makes on ♥ 2-3 or 3-2; or ♠ 3-4 and not (♥ 2-3 or 3-2) and ♦ 2-4 and ♣ 4-4 or 5-3.",
-        "shortSummary": "Cashes ♥A to keep trump control against 3-2 trumps with ♥KJ offside; matches DD ceiling (95.9%).",
+        "shortSummary": "Trumps split 3-2, plus many 4-1 trump breaks with favorable minor-suit splits.",
         "watchOut": "At the table: R. Liberman (♥A) vs A. Simons (low finesse).",
         "whenItMakes": "Makes on ♥ 2-3 or 3-2; or ♠ 3-4 and not (♥ 2-3 or 3-2) and ♦ 2-4 and ♣ 4-4 or 5-3"
       },
@@ -2107,7 +2119,7 @@
         "contrast": "Jorgensen chose ♣A (6 tricks) vs Sylvan's ♣J (5 tricks)",
         "headline": "♣4 — 100% Sure",
         "plan": "Play ♣4, ♣A, ♦A. Lead ♣4, ♣A — 100% guaranteed against every legal distribution.",
-        "shortSummary": "Cashes ♣A immediately — 100% guaranteed for 6 sure tricks.",
+        "shortSummary": "Guaranteed against every legal distribution.",
         "watchOut": "At the table: Jorgensen (♣A) vs Sylvan (♣J).",
         "whenItMakes": "Lead ♣4, ♣A — 100% guaranteed against every legal distribution"
       },
@@ -2189,7 +2201,7 @@
     },
     "south": "J87.J53.AKJ.AJ92",
     "sureTricks": 6,
-    "tableStory": "In the 2000 World Olympiad (Board 21), clubs split 3-1 with ♣Q63 in West and singleton ♣5 in East, leaving declarer in an undertrick damage-control battle for 6 tricks (down 3 in 3NT). At Trick 8, after North led ♣4 and East showed out with ♦6, Jørgensen cashed ♣A (100% for 6 tricks) against Muller & De Boer, while Johan Sylvan finessed ♣J (39.7%) into West's known ♣Q6 and went down 4. Both plays score the same 11.9% for 7 tricks (down 2), and with West's ♣Q and heart cash-out routine, ♣J risked an extra undertrick for no gain.",
+    "tableStory": "In the 2000 World Olympiad (Board 21), clubs split 3-1 with ♣Q63 in West and singleton ♣5 in East, leaving declarer in an undertrick damage-control battle for 6 tricks (down 3 in 3NT). At Trick 8, after North led ♣4 and East showed out with ♦6, Jørgensen cashed ♣A (100% for 6 tricks) against Muller & De Boer, while Johan Sylvan finessed ♣J (39.7%) into West's known ♣Q6 and went down 4. Both plays score the same 11.9% for 7 tricks (down 2), so finessing ♣J into West's ♣Q and heart cash-out risked an extra undertrick for no gain.",
     "target": 6,
     "title": "3NT — Jørgensen vs Johan Sylvan (World Olympiad 2000, Bd 21)",
     "totalLayouts": "126",
@@ -2228,7 +2240,7 @@
         "contrast": "Verhees chose ♥T (7 tricks) vs Duboin's ♦7 (6 tricks)",
         "headline": "♥T — 100% Sure",
         "plan": "Play ♥T, ♠7.",
-        "shortSummary": "Plays ♥T, ♠7 — 100% guaranteed against every legal distribution.",
+        "shortSummary": "Preserves the diamond entry to hearts; guaranteed against every legal distribution.",
         "watchOut": "At the table: Verhees (♥T) vs Duboin (♦7).",
         "whenItMakes": "every legal distribution"
       },
@@ -2352,7 +2364,7 @@
         "contrast": "Bernstein chose ♦8 (9 tricks) vs Goldberg's ♥A (8 tricks)",
         "headline": "♦8 — 100% Sure",
         "plan": "Play ♦8, ♥7.",
-        "shortSummary": "Plays ♦8, ♥7 — 100% guaranteed against every legal distribution.",
+        "shortSummary": "Forces a fatal defensive exit; guaranteed against every legal distribution.",
         "watchOut": "At the table: Bernstein (♦8) vs Goldberg (♥A).",
         "whenItMakes": "every legal distribution"
       },
@@ -2437,7 +2449,7 @@
     },
     "south": "K84.AJ765.AQ83.2",
     "sureTricks": 9,
-    "tableStory": "With 2♥ cold at Trick 9 in Women's USBC 2017, this was an overtrick battle for 9 tricks (2♥ +1). Bernstein exited with ♦8, forcing the defense to lead into South's ♥AJ76 or concede dummy's ♣Q, and made 2♥ +1 (9 tricks); Goldberg cashed ♥A first, surrendering the endplay for 2♥ (8 tricks). The solver confirms ♦8 guarantees 9 tricks (100% vs 69.0% for ♥A), and with 0% chance of 10 tricks and a mechanical trump exit after ♥A, ♥A gives up the overtrick against any sensible defense.",
+    "tableStory": "With 2♥ cold at Trick 9 in Women's USBC 2017, this was an overtrick battle for 9 tricks (2♥ +1). Bernstein exited with ♦8, forcing the defense to lead into South's ♥AJ76 or concede dummy's ♣Q, and made 2♥ +1 (9 tricks); Goldberg cashed ♥A first, surrendering the endplay for 2♥ (8 tricks). The solver confirms ♦8 guarantees 9 tricks (100% vs 69.0% for ♥A), and with 0% chance of 10 tricks, cashing ♥A lets the defense exit safely in trumps to hold declarer to 8 tricks.",
     "target": 9,
     "title": "2♥ — Bernstein vs Goldberg (Women's USBC 2017)",
     "totalLayouts": "252",
@@ -2485,7 +2497,7 @@
         "contrast": "Whibley chose ♦9 (7 tricks) vs Hampson's ♠8 (6 tricks)",
         "headline": "♥8 — 100% Sure",
         "plan": "Play ♥8, ♦A, ♠K.",
-        "shortSummary": "Plays ♥8, ♦A — 100% guaranteed against every legal distribution.",
+        "shortSummary": "Preserves trump control; guaranteed against every legal distribution.",
         "watchOut": "At the table: Whibley (♦9) vs Hampson (♠8).",
         "whenItMakes": "every legal distribution"
       },
@@ -2608,7 +2620,7 @@
         "contrast": "Cohler chose ♣A (11 tricks) vs Wooldridge's ♣2 (9 tricks)",
         "headline": "♣A — 100% Sure",
         "plan": "Play ♣A, ♦J (♦Q), ♦8.",
-        "shortSummary": "Plays ♣A, ♦J (♦Q) — 100% guaranteed against every legal distribution.",
+        "shortSummary": "Maintains trump control and red-suit entries; guaranteed against every legal distribution.",
         "watchOut": "At the table: Cohler (♣A) vs Wooldridge (♣2).",
         "whenItMakes": "♠ 0-8, trumps 4-1, not ♦ 0-5/1-4"
       },
@@ -2705,7 +2717,7 @@
         "contrast": "Mouiel chose ♣6 (6 tricks) vs Karwur's ♠J (5 tricks)",
         "headline": "♣A — 100% Sure",
         "plan": "Play ♣A.",
-        "shortSummary": "Plays ♣A — 100% guaranteed against every legal distribution.",
+        "shortSummary": "Cashes sure club tricks immediately; guaranteed against every legal distribution.",
         "watchOut": "At the table: Mouiel (♣6) vs Karwur (♠J).",
         "whenItMakes": "every legal distribution"
       },
@@ -2772,7 +2784,7 @@
     },
     "south": "J9864.KQJ.AQ.AT6",
     "sureTricks": 6,
-    "tableStory": "With 1NT already doomed at Trick 6 in World Olympiad 2000, declarer needed two tricks for undertrick damage control (6 tricks, down 1). Mouiel led ♣6 toward dummy's ♣K542 to cash both sure club tricks immediately and finished down 1 (6 tricks), while Karwur led ♠J into the defense's ♠AKQT and went down 2 (5 tricks). With 0% chance of 7 tricks and an automatic spade win for the defense, ♠J offers no realistic trap and gives up a guaranteed down 1 (37.1% vs 100% for ♣6).",
+    "tableStory": "With 1NT already doomed at Trick 6 in World Olympiad 2000, declarer needed two tricks for undertrick damage control (6 tricks, down 1). Mouiel led ♣6 toward dummy's ♣K542 to cash both sure club tricks immediately and finished down 1 (6 tricks), while Karwur led ♠J into the defense's ♠AKQT and went down 2 (5 tricks). With 0% chance of 7 tricks, leading ♠J into ♠AKQT gives up a guaranteed down 1 (37.1% vs 100% for ♣6).",
     "target": 6,
     "title": "1NT — Mouiel vs Karwur (World Olympiad 2000)",
     "totalLayouts": "6435",
@@ -2816,7 +2828,7 @@
         "contrast": "Z Baldysz chose ♥5 (10 tricks) vs Vist's ♠A (8 tricks)",
         "headline": "♠A — 100% Sure",
         "plan": "Play ♠A, ♥J (♥A), ♦6.",
-        "shortSummary": "Plays ♠A, ♥J (♥A) — 100% guaranteed against every legal distribution.",
+        "shortSummary": "Guaranteed against every legal distribution.",
         "watchOut": "At the table: Z Baldysz (♥5) vs Vist (♠A).",
         "whenItMakes": "every legal distribution"
       },
@@ -2952,7 +2964,7 @@
         "contrast": "Livgard chose ♦J (11 tricks) vs Van Prooij's ♦9 (8 tricks)",
         "headline": "♦J (80.4%)",
         "plan": "Play ♦J, ♦8.",
-        "shortSummary": "Plays ♦J, ♦8 (80.4%) — wins on ♦Q in West; ♣ 2-6 or 4-4 and ♦Q in East.",
+        "shortSummary": "West holds ♦Q, or East holds ♦Q with clubs 4-4, 2-6, or favorable 5-3 club spots.",
         "watchOut": "At the table: Livgard (♦J) vs Van Prooij (♦9).",
         "whenItMakes": "♦Q in West; ♣ 2-6 or 4-4 and ♦Q in East"
       },
@@ -3031,7 +3043,7 @@
     },
     "south": "A986.JT76.J96.AQ",
     "sureTricks": 8,
-    "tableStory": "At Trick 8 of 3NT in Bermuda Bowl 2019 (Wuhan), declarer held ♠A plus ♦J9 opposite ♦KT85, needing three of six tricks. Livgard led ♦J, unblocking the suit to run all four diamonds whenever ♦Q sat in West, and made 3NT +2 (11 tricks); Van Prooijen led ♦9, misguessing the suit and going down 1 (8 tricks). There is no defensive-error edge in ♦9 (second-hand low is routine), and the solver prefers ♦J slightly for 9 tricks (80.4% vs 79.3%) and heavily for 10 tricks (54.5% vs 2.4%).",
+    "tableStory": "At Trick 8 of 3NT in Bermuda Bowl 2019 (Wuhan), declarer held ♠A plus ♦J9 opposite ♦KT85, needing three of six tricks. Livgard led ♦J, unblocking the suit to run all four diamonds whenever ♦Q sat in West, and made 3NT +2 (11 tricks); Van Prooijen led ♦9, misguessing the suit and going down 1 (8 tricks). Against best defense, the solver prefers ♦J slightly for 9 tricks (80.4% vs 79.3%) and heavily for 10 tricks (54.5% vs 2.4%).",
     "target": 9,
     "title": "3NT — Livgard vs Van Prooijen (Bermuda Bowl 2019 (Wuhan))",
     "totalLayouts": "924",
@@ -3077,7 +3089,7 @@
         "contrast": "De Wijs chose ♣A (11 tricks) vs Gitelman's ♥5 (10 tricks)",
         "headline": "♣A — 100% Sure",
         "plan": "Play ♣A, ♣6, ♠A.",
-        "shortSummary": "Plays ♣A, ♣6 — 100% guaranteed against every legal distribution.",
+        "shortSummary": "Clears clubs while keeping spade entries; guaranteed against every legal distribution.",
         "watchOut": "At the table: De Wijs (♣A) vs Gitelman (♥5).",
         "whenItMakes": "every legal distribution"
       },
@@ -3207,7 +3219,7 @@
         "contrast": "Perry Joh chose ♥3 (7 tricks) vs Geoff Hampson's ♠T (6 tricks)",
         "headline": "♥4 (♥J) — 100% Sure",
         "plan": "Play ♥4 (♥J), ♠8.",
-        "shortSummary": "Plays ♥4 (♥J), ♠8 — 100% guaranteed against every legal distribution.",
+        "shortSummary": "Establishes hearts immediately; guaranteed against every legal distribution.",
         "watchOut": "At the table: Perry Joh (♥3) vs Geoff Hampson (♠T).",
         "whenItMakes": "♠ 0-6, ♥ 2-4, ♦ 6-2"
       },
@@ -3268,7 +3280,7 @@
     },
     "south": "T2.Q43.A98.KQJ63",
     "sureTricks": 3,
-    "tableStory": "In Cavendish 2000, declarer fought for undertrick damage control (7 tricks, down 2) at Trick 5 of 3NT. Perry Johnson led ♥3 toward dummy's ♥AJ82 to establish hearts immediately and escaped for down 2 (7 tricks), while Geoff Hampson led ♠T into the defense's ♠AKJ96 and went down 3 (6 tricks). Leading ♠T offers no realistic defensive trap (winning a top spade is routine), and the solver confirms a low heart guarantees 7 tricks (100% vs 55.2%) while also scoring higher for 8 tricks (32.3% vs 10.0%).",
+    "tableStory": "In Cavendish 2000, declarer fought for undertrick damage control (7 tricks, down 2) at Trick 5 of 3NT. Perry Johnson led ♥3 toward dummy's ♥AJ82 to establish hearts immediately and escaped for down 2 (7 tricks), while Geoff Hampson led ♠T into the defense's ♠AKJ96 and went down 3 (6 tricks). Leading ♠T into ♠AKJ96 surrenders tempo; the solver confirms a low heart guarantees 7 tricks (100% vs 55.2%) and also scores higher for 8 tricks (32.3% vs 10.0%).",
     "target": 7,
     "title": "3NT — Perry Johnson vs Geoff Hampson (Cavendish 2000)",
     "totalLayouts": "5005",
@@ -3328,7 +3340,7 @@
         "contrast": "Fallenius chose ♠A (11 tricks) vs Hackett Ja's ♣3 (10 tricks)",
         "headline": "♠A — 100% Sure",
         "plan": "Play ♠A, ♦A, ♣J.",
-        "shortSummary": "Plays ♠A, ♦A — 100% guaranteed against every legal distribution.",
+        "shortSummary": "Unblocks spades to preserve dummy access; guaranteed against every legal distribution.",
         "watchOut": "At the table: Fallenius (♠A) vs Hackett Ja (♣3).",
         "whenItMakes": "every legal distribution"
       },
@@ -3422,7 +3434,7 @@
           "contrast": "Alternative (55.2%) vs Best (56.3%)",
           "headline": "♠8 (55.2%)",
           "plan": "Play ♠8, ♠6, ♣4, ♣A.",
-          "shortSummary": "Alternative line (55.2%): ♠8, ♠6, ♣4, ♣A — wins on ♠ 3-2; not (♠ 2-3 or 3-2) and ♦ 4-4 and ♣J in West and ♣T in West.",
+          "shortSummary": "Spades split 3-2, or 4-1 with ♦ 4-4 and ♣JT in West (or ♦ 5-3 and ♣JT in East).",
           "watchOut": "",
           "whenItMakes": "♠ 3-2; not (♠ 2-3 or 3-2) and ♦ 4-4 and ♣J in West and ♣T in West"
         },
@@ -3461,7 +3473,7 @@
           "contrast": "Alternative (8.9%) vs Best (56.3%)",
           "headline": "♥9 (8.9%)",
           "plan": "Play ♥9, ♣A, ♥7, ♠6.",
-          "shortSummary": "Alternative line (8.9%): ♥9, ♣A, ♥7, ♠6 — wins on ♠ 2-3 and ♦ 5-3; not (♠ 2-3 or 3-2) and ♦ 4-4 and ♣J in West and ♣T in West.",
+          "shortSummary": "Spades split 2-3 with diamonds 5-3, or 4-1 spades with ♦ 4-4 and ♣JT in West.",
           "watchOut": "",
           "whenItMakes": "♠ 2-3 and ♦ 5-3; not (♠ 2-3 or 3-2) and ♦ 4-4 and ♣J in West and ♣T in West"
         },
@@ -3526,7 +3538,7 @@
         "contrast": "J Liu chose ♥5 (10 tricks) vs T Grude's ♣4 (9 tricks)",
         "headline": "♣4 (56.3%)",
         "plan": "Play ♣4, ♣A, ♣K, ♥7.",
-        "shortSummary": "Plays ♣4, ♣A, ♣K, ♥7 (56.3%) — wins on ♠ 3-2; ♠ 2-3 and ♦ 6-2.",
+        "shortSummary": "Spades split 3-2, or 2-3 with diamonds 6-2 (plus 4-1 spades with ♦ 4-4 and ♣JT in West).",
         "watchOut": "At the table: J Liu (♥5) vs T Grude (♣4).",
         "whenItMakes": "♠ 3-2; ♠ 2-3 and ♦ 6-2"
       },
@@ -3630,7 +3642,7 @@
           "contrast": "Alternative (15.1%) vs Best (18.2%)",
           "headline": "♦J (15.1%)",
           "plan": "Play ♦J.",
-          "shortSummary": "Pareto alternative (15.1%): gains +7.9% over Best; gives up 11.1%.",
+          "shortSummary": "East holds ♥A and ♦KQ with 4-3 hearts, or West holds ♥A with favorable diamonds or 5-2 hearts.",
           "watchOut": "",
           "whenItMakes": "♥ 4-3, not ♣ 4-3, ♥A in East, ♦K in East, ♦Q in East"
         },
@@ -3661,7 +3673,7 @@
           "contrast": "Alternative (12.7%) vs Best (18.2%)",
           "headline": "♦7 (♦A) (12.7%)",
           "plan": "Play ♦7 (♦A), ♦5 (♦J).",
-          "shortSummary": "Pareto alternative (12.7%): gains +8.7% over Best; gives up 14.3%.",
+          "shortSummary": "Hearts split 5-2 or 2-5 (with ♣ 4-3 or ♥A in West), or 3-4/2-5 hearts with ♣ 3-4 and ♥A in East.",
           "watchOut": "",
           "whenItMakes": "not ♥ 3-4/4-3, ♣ 4-3"
         },
@@ -3714,7 +3726,7 @@
         "contrast": "Bessis chose ♦J (8 tricks) vs Silverstei's ♦7 (7 tricks)",
         "headline": "♠7 (18.2%)",
         "plan": "Play ♠7, ♦7.",
-        "shortSummary": "Plays ♠7, ♦7 (18.2%) — wins on not ♥ 3-4/4-3, ♣ 4-3, ♥A in East.",
+        "shortSummary": "East holds ♥A with 5-2 hearts (or 4-3 hearts, ♣ 4-3, ♥A in West, and favorable diamonds).",
         "watchOut": "At the table: Bessis (♦J) vs Silverstei (♦7).",
         "whenItMakes": "not ♥ 3-4/4-3, ♣ 4-3, ♥A in East"
       },
@@ -3827,7 +3839,7 @@
           "contrast": "Alternative (50.0%) vs Best (50.0%)",
           "headline": "♥T (♥A) (50.0%)",
           "plan": "Play ♥T (♥A), ♥J.",
-          "shortSummary": "Pareto alternative (50.0%): gains +7.1% over Best; gives up 7.1%.",
+          "shortSummary": "East holds ♥Q.",
           "watchOut": "",
           "whenItMakes": "♥Q in East"
         },
@@ -3853,7 +3865,7 @@
           "contrast": "Alternative (42.9%) vs Best (50.0%)",
           "headline": "♠8 (42.9%)",
           "plan": "Play ♠8, ♥T (♥A), ♥J.",
-          "shortSummary": "Pareto alternative (42.9%): gains +0.0% over Best; gives up 7.1%.",
+          "shortSummary": "The same defender holds both ♥Q and ♣A (squeeze).",
           "watchOut": "",
           "whenItMakes": "♥Q in East, ♣A in East"
         },
@@ -3909,7 +3921,7 @@
         "contrast": "Wooldridge chose ♠8 (13 tricks) vs Diamond's ♥K (12 tricks)",
         "headline": "♥K (50.0%)",
         "plan": "Play ♥K, ♥T (♥J), ♣K.",
-        "shortSummary": "Plays ♥K, ♥T (♥J) (50.0%) — wins on ♥Q in West.",
+        "shortSummary": "West holds ♥Q.",
         "watchOut": "At the table: Wooldridge (♠8) vs Diamond (♥K).",
         "whenItMakes": "♥Q in West"
       },
@@ -4037,7 +4049,7 @@
           "contrast": "Alternative (59.0%) vs Best (71.4%)",
           "headline": "♣K (59.0%)",
           "plan": "Play ♣K, ♣9.",
-          "shortSummary": "Pareto alternative (59.0%): gains +3.8% over Best; gives up 16.2%.",
+          "shortSummary": "West holds ♣A, or trumps split 3-3 with ♦Q in East.",
           "watchOut": "",
           "whenItMakes": "♣A in West"
         },
@@ -4073,7 +4085,7 @@
           "contrast": "Alternative (46.2%) vs Best (71.4%)",
           "headline": "♣3 (46.2%)",
           "plan": "Play ♣3, ♣9.",
-          "shortSummary": "Pareto alternative (46.2%): gains +1.9% over Best; gives up 27.1%.",
+          "shortSummary": "West holds ♣A with 3-3 trumps, or East holds ♣A with ♦Q in West (plus ♣Q/♦T help on 4-2 trumps).",
           "watchOut": "",
           "whenItMakes": "trumps 3-3, ♣A in West"
         },
@@ -4125,7 +4137,7 @@
         "contrast": "Garner chose ♣K (6 tricks) vs Bathurst's ♣3 (5 tricks)",
         "headline": "♣9 (71.4%)",
         "plan": "Play ♣9.",
-        "shortSummary": "Plays ♣9 (71.4%) — wins on ♠ 2-5, trumps 2-4/3-3, ♦ 4-3.",
+        "shortSummary": "West holds ♣A, or East holds ♣A with favorable trump and diamond splits (e.g. ♥ 3-3 or ♦ 4-3).",
         "watchOut": "At the table: Garner (♣K) vs Bathurst (♣3).",
         "whenItMakes": "♠ 2-5, trumps 2-4/3-3, ♦ 4-3"
       },
@@ -4259,7 +4271,7 @@
           "contrast": "Alternative (46.7%) vs Best (53.3%)",
           "headline": "♠J (46.7%)",
           "plan": "Play ♠J, ♠6.",
-          "shortSummary": "Pareto alternative (46.7%): gains +46.7% over Best; gives up 53.3%.",
+          "shortSummary": "Trumps split 3-1 (not 2-2).",
           "watchOut": "",
           "whenItMakes": "not trumps 2-2"
         },
@@ -4324,7 +4336,7 @@
         "contrast": "Romanski chose ♠5 (10 tricks) vs Muller's ♠K (9 tricks)",
         "headline": "♠K (53.3%)",
         "plan": "Play ♠K, ♠6.",
-        "shortSummary": "Plays ♠K, ♠6 (53.3%) — wins on trumps 2-2.",
+        "shortSummary": "Trumps split 2-2.",
         "watchOut": "At the table: Romanski (♠5) vs Muller (♠K).",
         "whenItMakes": "trumps 2-2"
       },
@@ -4394,7 +4406,7 @@
     },
     "south": "KJ98754.K6.8.QJT",
     "sureTricks": 9,
-    "tableStory": "At Trick 6 of 4♠ in European Team Champs Budapest 2016, declarer needed all eight remaining tricks after leading ♠6 to East's ♠3, with only ♠Q out. Romanski ducked with ♠5 to let ♠6 win, playing East for ♠Q3 so ♠K would drop it next, and made 4♠ (10 tricks); Muller rose with ♠K for a 2-2 split (♠Q in West) and went down 1 (9 tricks). With the defense automatic either way, this is a pure two-way guess where the solver slightly favors ♠K (53.3%) over ducking (46.7%).",
+    "tableStory": "At Trick 6 of 4♠ in European Team Champs Budapest 2016, declarer needed all eight remaining tricks after leading ♠6 to East's ♠3, with only ♠Q out. Romanski ducked with ♠5 to let ♠6 win, playing East for ♠Q3 so ♠K would drop it next, and made 4♠ (10 tricks); Muller rose with ♠K for a 2-2 split (♠Q in West) and went down 1 (9 tricks). This is a pure two-way guess where the solver slightly favors ♠K (53.3%) over ducking (46.7%).",
     "target": 10,
     "title": "4♠ — Romanski vs Muller (European Team Champs Budapest 2016)",
     "totalLayouts": "6435",
@@ -4429,7 +4441,7 @@
           "contrast": "Alternative (45.7%) vs Best (57.1%)",
           "headline": "♥9 (♥J) (45.7%)",
           "plan": "Play ♥9 (♥J).",
-          "shortSummary": "Pareto alternative (45.7%): gains +4.8% over Best; gives up 16.2%.",
+          "shortSummary": "Hearts split 4-4, West holds ♣A with ♥T or ♥Q (hearts not 5-3), or East holds ♣AJ with ♥Q in West.",
           "watchOut": "",
           "whenItMakes": "♥ 4-4, ♣A in East, ♣J in East"
         },
@@ -4480,7 +4492,7 @@
         "contrast": "Zhuang chose ♥8 (9 tricks) vs Padon's ♣K (8 tricks)",
         "headline": "♣K (57.1%)",
         "plan": "Play ♣K.",
-        "shortSummary": "Plays ♣K (57.1%) — wins on ♥ 4-4, ♣A in East, ♣J in East.",
+        "shortSummary": "Hearts split 4-4 or do not run, with a favorable lie of ♥QT and ♣AJ.",
         "watchOut": "At the table: Zhuang (♥8) vs Padon (♣K).",
         "whenItMakes": "♥ 4-4, ♣A in East, ♣J in East"
       },
@@ -4590,7 +4602,7 @@
           "contrast": "Alternative (63.9%) vs Best (72.2%)",
           "headline": "♣5 (♣K) (63.9%)",
           "plan": "Play ♣5 (♣K).",
-          "shortSummary": "Pareto alternative (63.9%): gains +0.0% over Best; gives up 8.3%.",
+          "shortSummary": "West holds ♣A, or East holds ♣AT with ♣Q in West.",
           "watchOut": "",
           "whenItMakes": "♣A in West"
         },
@@ -4641,7 +4653,7 @@
         "contrast": "Botta chose ♣9 (11 tricks) vs Kaplan's ♣5 (10 tricks)",
         "headline": "♣9 (♣K) (72.2%)",
         "plan": "Play ♣9 (♣K).",
-        "shortSummary": "Plays ♣9 (♣K) (72.2%) — wins on ♣A in West.",
+        "shortSummary": "West holds ♣A, or East holds both ♣A and ♣Q.",
         "watchOut": "At the table: Botta (♣9) vs Kaplan (♣5).",
         "whenItMakes": "♣A in West"
       },
@@ -4726,7 +4738,7 @@
     },
     "south": "984.KT.AKQ75.J95",
     "sureTricks": 10,
-    "tableStory": "With 4♠ already cold via dummy's ♠T2 at Trick 9 in Wuhan Cup 2025 (Herning), declarer needed one trick from ♣J95 opposite ♣K74 for an overtrick (4♠ +1, 11 tricks). Botta led ♣9 toward ♣K and made 4♠ +1 (11 tricks), whereas Kaplan led ♣5 to ♣K and settled for 4♠ (10 tricks). With no real defensive trap in play, the solver confirms ♣9 to ♣K (72.2%) is superior on layout odds to ♣5 to ♣K (63.9%).",
+    "tableStory": "With 4♠ already cold via dummy's ♠T2 at Trick 9 in Wuhan Cup 2025 (Herning), declarer needed one trick from ♣J95 opposite ♣K74 for an overtrick (4♠ +1, 11 tricks). Botta led ♣9 toward ♣K and made 4♠ +1 (11 tricks), whereas Kaplan led ♣5 to ♣K and settled for 4♠ (10 tricks). The solver confirms ♣9 to ♣K (72.2%) is superior on layout odds to ♣5 to ♣K (63.9%).",
     "target": 11,
     "title": "4♠ — Botta vs Kaplan (Wuhan Cup 2025 (Herning))",
     "totalLayouts": "252",
@@ -4772,7 +4784,7 @@
           "contrast": "Alternative (36.9%) vs Best (50.0%)",
           "headline": "♦5 (♦K) (36.9%)",
           "plan": "Play ♦5 (♦K).",
-          "shortSummary": "Pareto alternative (36.9%): gains +11.1% over Best; gives up 24.2%.",
+          "shortSummary": "West holds ♦A with favorable minor splits (or rare endplays when East holds ♦A).",
           "watchOut": "",
           "whenItMakes": "♦A in West, ♦Q in West, ♣J in West"
         },
@@ -4831,7 +4843,7 @@
         "contrast": "Kranyak chose ♣3 (9 tricks) vs Hamman's ♦3 (8 tricks)",
         "headline": "♣4 (♣T) (50.0%)",
         "plan": "Play ♣4 (♣T).",
-        "shortSummary": "Plays ♣4 (♣T) (50.0%) — wins on ♣J in West.",
+        "shortSummary": "West holds ♣J.",
         "watchOut": "At the table: Kranyak (♣3) vs Hamman (♦3).",
         "whenItMakes": "♣J in West"
       },
@@ -4995,7 +5007,7 @@
           "contrast": "Alternative (36.6%) vs Best (53.5%)",
           "headline": "♥Q (36.6%)",
           "plan": "Play ♥Q, ♠A, ♥J.",
-          "shortSummary": "Pareto alternative (36.6%): gains +14.6% over Best; gives up 31.5%.",
+          "shortSummary": "Trumps split 2-2 with favorable heart honors (♥AKT) and black-suit splits.",
           "watchOut": "",
           "whenItMakes": "♠ 3-3, trumps 2-2, ♣ 3-6/5-4, ♥T in West"
         },
@@ -5060,7 +5072,7 @@
         "contrast": "Rohowsky chose ♠J (11 tricks) vs Fredin's ♥Q (10 tricks)",
         "headline": "♠A (53.5%)",
         "plan": "Play ♠A, ♠J, ♥Q.",
-        "shortSummary": "Plays ♠A, ♠J (53.5%) — wins on ♠ 2-4, ♥ 4-3/5-2/6-1/7-0, trumps 1-3.",
+        "shortSummary": "Spades split 3-3 with favorable hearts and trumps, or matching 4-2 spades and 3-1 trumps.",
         "watchOut": "At the table: Rohowsky (♠J) vs Fredin (♥Q).",
         "whenItMakes": "♠ 2-4, ♥ 4-3/5-2/6-1/7-0, trumps 1-3"
       },
@@ -5133,7 +5145,7 @@
     },
     "south": "KQ5.5.AKJ863.T32",
     "sureTricks": 9,
-    "tableStory": "With 2♦ cold at Trick 7 in European Open Champs Montecatini 2017, this was an overtrick battle for 11 tricks (2♦ +3). With ♠K and ♠Q gone, Rohowsky cashed ♠J from ♠AJ first to shed South's ♥5 before touching hearts and made 2♦ +3 (11 tricks); Fredin led ♥Q immediately into the defense's ♥AK and made 2♦ +2 (10 tricks). With no defensive trap after ♥Q, the solver backs cashing the top spades first (53.5%) over ♥Q (36.6%) on timing and layout odds.",
+    "tableStory": "With 2♦ cold at Trick 7 in European Open Champs Montecatini 2017, this was an overtrick battle for 11 tricks (2♦ +3). With ♠K and ♠Q gone, Rohowsky cashed ♠J from ♠AJ first to shed South's ♥5 before touching hearts and made 2♦ +3 (11 tricks); Fredin led ♥Q immediately into the defense's ♥AK and made 2♦ +2 (10 tricks). The solver backs cashing the top spades first (53.5%) over ♥Q (36.6%) on timing and layout odds.",
     "target": 11,
     "title": "2♦ — Rohowsky vs Fredin (European Open Champs Montecatini 2017)",
     "totalLayouts": "3432",
@@ -5172,7 +5184,7 @@
           "contrast": "Alternative (44.3%) vs Best (71.5%)",
           "headline": "♣7 (44.3%)",
           "plan": "Play ♣7, ♣2, ♦A, ♦2.",
-          "shortSummary": "Alternative line (44.3%): ♣7, ♣2, ♦A, ♦2 — wins on ♦K in East and ♣A in West; not (♦ 3-4 or 4-3 or 5-2) and ♦K in West and ♣A in West.",
+          "shortSummary": "West holds ♣A (unless West also holds ♦K with ♦ 3-4, 4-3, or 5-2 and no club endplay).",
           "watchOut": "",
           "whenItMakes": "♦K in East and ♣A in West; not (♦ 3-4 or 4-3 or 5-2) and ♦K in West and ♣A in West"
         },
@@ -5229,7 +5241,7 @@
         "contrast": "Willenken chose ♣6 (9 tricks) vs M Gronkvis's ♣K (8 tricks)",
         "headline": "♣K (71.5%)",
         "plan": "Play ♣K, ♣2, ♦A, ♦2.",
-        "shortSummary": "Plays ♣K, ♣2, ♦A, ♦2 (71.5%) — wins on ♣A in East; ♦K in East and ♣A in West.",
+        "shortSummary": "East holds ♣A or ♦K (plus rare endplays when both are in West).",
         "watchOut": "At the table: Willenken (♣6) vs M Gronkvis (♣K).",
         "whenItMakes": "♣A in East; ♦K in East and ♣A in West"
       },
@@ -5305,7 +5317,7 @@
     },
     "south": "QT76.AJ3.AQ3.K76",
     "sureTricks": 8,
-    "tableStory": "At Trick 7 of 3♠ in World Bridge Series 2022 (Wroclaw), declarer needed four tricks after leading ♣2 from dummy to East's ♣8. Willenken ducked with ♣6, playing West for ♣A to preserve ♣K for an endplay, and made 3♠ (9 tricks); M. Grönkvist rose with ♣K for ♣A or ♦K in East and went down 1 (8 tricks). Even with endplay layouts counted, the solver prefers ♣K (71.5%) over ducking (44.3%), as defense is routine when East holds ♣A.",
+    "tableStory": "At Trick 7 of 3♠ in World Bridge Series 2022 (Wroclaw), declarer needed four tricks after leading ♣2 from dummy to East's ♣8. Willenken ducked with ♣6, playing West for ♣A to preserve ♣K for an endplay, and made 3♠ (9 tricks); M. Grönkvist rose with ♣K for ♣A or ♦K in East and went down 1 (8 tricks). Even with endplay layouts counted, the solver prefers ♣K (71.5%) over ducking (44.3%).",
     "target": 9,
     "title": "3♠ — Willenken vs M. Grönkvist (World Bridge Series 2022 (Wroclaw))",
     "totalLayouts": "792",
@@ -5335,7 +5347,10 @@
           "♠8",
           "♥9"
         ],
-        "probPct": 41.33
+        "probPct": 41.33,
+        "phoneNarrative": {
+          "shortSummary": "Trumps split 2-2 with ♠ 3-3 (or West holds ♠KQ and East holds ♣Q)."
+        }
       }
     ],
     "attribution": {
@@ -5374,7 +5389,10 @@
         "♠8",
         "♠J"
       ],
-      "probPct": 76.53
+      "probPct": 76.53,
+      "phoneNarrative": {
+        "shortSummary": "Trumps split 2-2 with ♠ 3-3, trumps split 3-1/1-3 with ♥ 4-4 (or ♠KQ in East), or ♣ 1-3."
+      }
     },
     "biddingNote": "Bermuda Bowl 2025 (Herning). Trick 9 (5 cards left). Default constraint: W 1♥ overcall (≥4♥).",
     "category": "Partscores",
@@ -5468,7 +5486,7 @@
     },
     "south": "AJ53.AJ92.K.J764",
     "sureTricks": 9,
-    "tableStory": "With 3♣ already secure at Trick 9 in Bermuda Bowl 2025 (Herning), declarer needed three of five tricks for an overtrick (3♣ +1, 10 tricks). Brogeland led ♥9 to ruff in dummy, scoring dummy's trumps while keeping South's ♠AJ53 intact, and made 3♣ +1 (10 tricks); S Rimstedt cashed ♠A first and made 3♣ (9 tricks). Given West's 1♥ overcall (4+ hearts) and routine defense after ♠A, the solver strongly favors ♥9 (76.5%) over ♠A (41.3%).",
+    "tableStory": "With 3♣ already secure at Trick 9 in Bermuda Bowl 2025 (Herning), declarer needed three of five tricks for an overtrick (3♣ +1, 10 tricks). Brogeland led ♥9 to ruff in dummy, scoring dummy's trumps while keeping South's ♠AJ53 intact, and made 3♣ +1 (10 tricks); S Rimstedt cashed ♠A first and made 3♣ (9 tricks). Given West's 1♥ overcall (4+ hearts), the solver strongly favors ♥9 (76.5%) over ♠A (41.3%).",
     "target": 10,
     "title": "3♣ — Brogeland vs S Rimstedt (Bermuda Bowl 2025 (Herning))",
     "totalLayouts": "196",
@@ -5498,7 +5516,10 @@
           "♥5",
           "♥7"
         ],
-        "probPct": 20.0
+        "probPct": 20.0,
+        "phoneNarrative": {
+          "shortSummary": "Trumps split 2-3 with East holding a spade honor (or both ♠KQ when spades are 3-3)."
+        }
       }
     ],
     "attribution": {
@@ -5543,7 +5564,10 @@
         "♦9",
         "♠T"
       ],
-      "probPct": 53.33
+      "probPct": 53.33,
+      "phoneNarrative": {
+        "shortSummary": "Trumps do not split 2-3, or trumps are 2-3 with both ♠K and ♠Q in West."
+      }
     },
     "biddingNote": "Senior USBC 2017. Trick 8 (6 cards left). Default constraint: W X (≥4♥), E 2♥ (≥3♥).",
     "category": "Partscores",
@@ -5671,7 +5695,10 @@
         "♠7",
         "♣J"
       ],
-      "probPct": 100.0
+      "probPct": 100.0,
+      "phoneNarrative": {
+        "shortSummary": "Guaranteed against every legal distribution."
+      }
     },
     "biddingNote": "USBC Trials 2000. Trick 5 (9 cards left). Default constraint: E 1NT (≥1♥), W 3♥ (≥5♥).",
     "category": "Partscores",
@@ -5795,7 +5822,10 @@
           "♦8",
           "♦5"
         ],
-        "probPct": 97.7
+        "probPct": 97.7,
+        "phoneNarrative": {
+          "shortSummary": "Makes on nearly all normal splits (fails on extreme 6-0 minor breaks, especially with ♠A in East)."
+        }
       }
     ],
     "attribution": {
@@ -5848,7 +5878,10 @@
         "♣5",
         "♦Q"
       ],
-      "probPct": 99.71
+      "probPct": 99.71,
+      "phoneNarrative": {
+        "shortSummary": "Makes on almost every layout (fails only when trumps are 1-4 with ♦ 6-0)."
+      }
     },
     "biddingNote": "Venice Cup 2022 (Salsomaggiore). Trick 4 (10 cards left). Default constraint: W 1♥–4♥ (≥5♥), E 3♥ (≥2♥).",
     "category": "Major-Suit Games",
@@ -5971,7 +6004,10 @@
           "♣Q",
           "♠3"
         ],
-        "probPct": 95.41
+        "probPct": 95.41,
+        "phoneNarrative": {
+          "shortSummary": "Trumps split 4-1 or better without a bad spade ruff (and some 5-0 splits when ♠Q is in West)."
+        }
       },
       {
         "clauses": [
@@ -6019,7 +6055,10 @@
           "♣Q",
           "♥K"
         ],
-        "probPct": 69.84
+        "probPct": 69.84,
+        "phoneNarrative": {
+          "shortSummary": "Spades split 3-3 or 4-2 with manageable trump and diamond breaks (plus rare ♥ 0-5 layouts)."
+        }
       }
     ],
     "attribution": {
@@ -6077,7 +6116,10 @@
         "♥K",
         "♥J"
       ],
-      "probPct": 98.45
+      "probPct": 98.45,
+      "phoneNarrative": {
+        "shortSummary": "Trumps split 4-1 or better (plus some 5-0 breaks without a 6-0 diamond or 7-2 club split)."
+      }
     },
     "biddingNote": "Venice Cup 2023 (Marrakech). Trick 5 (9 cards left). Default constraint: E 2♣ overcall (≥5♣).",
     "category": "Major-Suit Games",
@@ -6228,7 +6270,7 @@
           "contrast": "Alternative (51.7%) vs Best (52.6%)",
           "headline": "♠T (51.7%)",
           "plan": "Play ♠T, ♠6, ♦A, ♦2.",
-          "shortSummary": "Alternative line (51.7%): ♠T, ♠6, ♦A, ♦2 — wins on ♠ 1-3 and ♥ 0-7 and ♦ 6-1 or 7-0 and ♦K in East; ♠ 1-3 or 2-2 and ♥ 7-0 and ♦ 0-7 and ♥Q in East and ♦K in Eas.",
+          "shortSummary": "East holds ♦K with manageable red-suit splits (and ♥Q in East on extreme splits).",
           "watchOut": "",
           "whenItMakes": "♠ 1-3 and ♥ 0-7 and ♦ 6-1 or 7-0 and ♦K in East; ♠ 1-3 or 2-2 and ♥ 7-0 and ♦ 0-7 and ♥Q in East and ♦K in Eas"
         },
@@ -6316,7 +6358,7 @@
         "contrast": "Ashe chose ♠T (10 tricks) vs Kalita's ♠Q (9 tricks)",
         "headline": "♠6 (52.6%)",
         "plan": "Play ♠6, ♠T, ♦A, ♦2.",
-        "shortSummary": "Plays ♠6, ♠T, ♦A, ♦2 (52.6%) — wins on ♠ 1-3 and ♥ 1-6 and ♦ 5-2 or 6-1 or 7-0 and ♥A in East; ♠ 2-2 and ♥ 6-1 or 7-0 and ♦ 0-7 or 1-6 or 2-5 and ♥A .",
+        "shortSummary": "East holds ♥A with manageable red-suit splits.",
         "watchOut": "At the table: Ashe (♠T) vs Kalita (♠Q).",
         "whenItMakes": "♠ 1-3 and ♥ 1-6 and ♦ 5-2 or 6-1 or 7-0 and ♥A in East; ♠ 2-2 and ♥ 6-1 or 7-0 and ♦ 0-7 or 1-6 or 2-5 and ♥A "
       },
@@ -6472,7 +6514,7 @@
         "contrast": "M. Rosenberg chose ♣9 (10 tricks) vs A. Petrunin's ♣Q (7 tricks)",
         "headline": "♣9 (♣K) (80.1%)",
         "plan": "Play ♣9 (♣K), ♦T (♦A), ♦K.",
-        "shortSummary": "Plays ♣9 (♣K), ♦T (♦A) (80.1%) — wins on ♠ 2-6, ♥ 1-5/5-1, ♦ 4-1.",
+        "shortSummary": "Diamonds split 3-2 (plus rare 4-1 diamond layouts with extreme major-suit splits).",
         "watchOut": "At the table: M. Rosenberg (♣9) vs A. Petrunin (♣Q).",
         "whenItMakes": "♠ 2-6, ♥ 1-5/5-1, ♦ 4-1"
       },
@@ -6596,7 +6638,10 @@
           "♥4",
           "♠6"
         ],
-        "probPct": 88.28
+        "probPct": 88.28,
+        "phoneNarrative": {
+          "shortSummary": "Clubs split 3-2 and trumps split 3-1 or 2-2 (plus some 4-1 club or 4-0 trump layouts)."
+        }
       },
       {
         "clauses": [
@@ -6644,7 +6689,10 @@
           "♥4",
           "♠6"
         ],
-        "probPct": 85.04
+        "probPct": 85.04,
+        "phoneNarrative": {
+          "shortSummary": "Clubs split 3-2 with trumps 3-1 or 2-2 (plus selected 4-1 club layouts with favorable hearts)."
+        }
       },
       {
         "clauses": [
@@ -6698,7 +6746,10 @@
           "♥A",
           "♥T"
         ],
-        "probPct": 82.39
+        "probPct": 82.39,
+        "phoneNarrative": {
+          "shortSummary": "Trumps split 2-2 or 3-1 with friendly club and heart breaks."
+        }
       }
     ],
     "attribution": {
@@ -6763,7 +6814,10 @@
         "♠9",
         "♥A"
       ],
-      "probPct": 89.42
+      "probPct": 89.42,
+      "phoneNarrative": {
+        "shortSummary": "Clubs split 3-2 with trumps not 0-4 (plus many 4-1 club layouts when hearts behave)."
+      }
     },
     "biddingNote": "USBC Trials 2019. Trick 4 (10 cards left). Default constraint: W 3♦ preempt (≥6♦).",
     "category": "Major-Suit Games",
@@ -6827,7 +6881,7 @@
     },
     "south": "K873.4.5.AK97653",
     "sureTricks": 2,
-    "tableStory": "At Trick 4 of 4♠ in the USBC Trials 2019, South needed eight of ten tricks with ♠K87 opposite ♠A9654 and ♣K97653 opposite a club void. Robbins led ♣K to cash a winner and establish clubs while testing the missing ♣QJ8, making 4♠ (10 tricks), whereas Koneru led ♣5 to ruff low in dummy and went down 1 (9 tricks). Given West's 3♦ preempt and routine defense, the solver confirms ♣K as best (89.4%), edging out ♣9 (88.3%) and ♣7 (85.0%).",
+    "tableStory": "At Trick 4 of 4♠ in the USBC Trials 2019, South needed eight of ten tricks with ♠K87 opposite ♠A9654 and ♣K97653 opposite a club void. Robbins led ♣K to cash a winner and establish clubs while testing the missing ♣QJ8, making 4♠ (10 tricks), whereas Koneru led ♣5 to ruff low in dummy and went down 1 (9 tricks). Given West's 3♦ preempt, the solver confirms ♣K as best (89.4%), edging out ♣9 (88.3%) and ♣7 (85.0%).",
     "target": 10,
     "title": "4♠ — Robbins vs Koneru (USBC Trials 2019)",
     "totalLayouts": "58058",
@@ -6907,7 +6961,10 @@
         "leads": [
           "♥8"
         ],
-        "probPct": 82.38
+        "probPct": 82.38,
+        "phoneNarrative": {
+          "shortSummary": "Trumps split 3-1 or 2-2 (plus some 4-0 splits) without severe heart or club breaks."
+        }
       }
     ],
     "attribution": {
@@ -7003,7 +7060,10 @@
         "♠J",
         "♣7"
       ],
-      "probPct": 82.48
+      "probPct": 82.48,
+      "phoneNarrative": {
+        "shortSummary": "Trumps split 2-2 or 3-1 without a severe heart break (and ♦K in West on some 3-1 splits)."
+      }
     },
     "biddingNote": "Venice Cup 2025 (Herning). Trick 3 (11 cards left). Default constraint: E 1♣–2♣ (≥5♣).",
     "category": "Minor-Suit Games",
@@ -7121,7 +7181,10 @@
           "♠A",
           "♣K"
         ],
-        "probPct": 91.0
+        "probPct": 91.0,
+        "phoneNarrative": {
+          "shortSummary": "Trumps split 3-2 (or 4-1 without a 4-1 heart break)."
+        }
       },
       {
         "clauses": [
@@ -7178,7 +7241,10 @@
           "♠4",
           "♥Q"
         ],
-        "probPct": 90.96
+        "probPct": 90.96,
+        "phoneNarrative": {
+          "shortSummary": "Trumps split 4-1 or better without a bad heart ruff or unfavorable ♠Q placement."
+        }
       }
     ],
     "attribution": {
@@ -7253,7 +7319,10 @@
         "♥A",
         "♥Q"
       ],
-      "probPct": 94.34
+      "probPct": 94.34,
+      "phoneNarrative": {
+        "shortSummary": "Trumps split 4-1 or better (avoiding 5-0 breaks and rare 1-4 trump / 4-1 heart traps)."
+      }
     },
     "biddingNote": "Venice Cup 2023 (Marrakech). Trick 4 (10 cards left). Default constraint: W 2♦ overcall (≥5♦), E 3♦ (≥3♦).",
     "category": "Major-Suit Games",
@@ -7381,7 +7450,10 @@
           "♣Q",
           "♣3"
         ],
-        "probPct": 43.25
+        "probPct": 43.25,
+        "phoneNarrative": {
+          "shortSummary": "East holds ♠A with manageable red-suit splits, or extreme spade splits favor declarer."
+        }
       },
       {
         "clauses": [
@@ -7443,7 +7515,10 @@
           "♥9",
           "♣Q"
         ],
-        "probPct": 33.87
+        "probPct": 33.87,
+        "phoneNarrative": {
+          "shortSummary": "Diamonds split 4-3 with East holding ♠A (or favorable spade and heart splits)."
+        }
       },
       {
         "clauses": [
@@ -7521,7 +7596,10 @@
           "♥J",
           "♥9"
         ],
-        "probPct": 26.47
+        "probPct": 26.47,
+        "phoneNarrative": {
+          "shortSummary": "West holds ♠A and East holds ♣K (with manageable red-suit splits)."
+        }
       }
     ],
     "attribution": {
@@ -7595,7 +7673,10 @@
         "♦T",
         "♣8"
       ],
-      "probPct": 54.8
+      "probPct": 54.8,
+      "phoneNarrative": {
+        "shortSummary": "West holds ♥Q with manageable minor splits, or spades and diamonds lie favorably."
+      }
     },
     "biddingNote": "Venice Cup 2019 (Wuhan). Trick 5 (9 cards left). Default constraint: E 1♥ response (≥4♥).",
     "category": "Partscores",
@@ -7665,7 +7746,7 @@
     },
     "south": "KQ6.AT.KT86.AQT5",
     "sureTricks": 2,
-    "tableStory": "At Trick 5 of 1NT in the Venice Cup 2019 (Wuhan), South needed five of nine tricks with ♥T opposite ♥J98 and tenaces in spades and clubs. Senior led ♥T to knock out ♥Q and establish dummy's hearts as tricks and entries, making 1NT +2 (9 tricks), while Leslie cashed ♣A first and went down 1 (6 tricks). Given East's 1♥ response and automatic defense when ♣A is cashed, the solver favors ♥T (54.8%) over ♣A (43.2%) and ♦K (33.9%).",
+    "tableStory": "At Trick 5 of 1NT in the Venice Cup 2019 (Wuhan), South needed five of nine tricks with ♥T opposite ♥J98 and tenaces in spades and clubs. Senior led ♥T to knock out ♥Q and establish dummy's hearts as tricks and entries, making 1NT +2 (9 tricks), while Leslie cashed ♣A first and went down 1 (6 tricks). Given East's 1♥ response, the solver favors ♥T (54.8%) over ♣A (43.2%) and ♦K (33.9%).",
     "target": 7,
     "title": "1NT — Senior vs Leslie (Venice Cup 2019 (Wuhan))",
     "totalLayouts": "24310",
@@ -7734,7 +7815,7 @@
           "contrast": "Alternative (35.0%) vs Best (36.8%)",
           "headline": "♦J (35.0%)",
           "plan": "Play ♦J, ♣9 (♣J), ♣A.",
-          "shortSummary": "Pareto alternative (35.0%): gains +9.1% over Best; gives up 10.8%.",
+          "shortSummary": "Trumps split 3-2 and East holds ♦Q (plus ♣K in East on bad diamond splits).",
           "watchOut": "",
           "whenItMakes": "♠ 1-7, trumps 3-2, not ♦ 0-6/1-5/6-0, ♦Q in East"
         },
@@ -7801,7 +7882,7 @@
           "contrast": "Alternative (25.2%) vs Best (36.8%)",
           "headline": "♣9 (♣J) (25.2%)",
           "plan": "Play ♣9 (♣J), ♦A, ♣A.",
-          "shortSummary": "Pareto alternative (25.2%): gains +9.4% over Best; gives up 21.0%.",
+          "shortSummary": "Trumps split 3-2 and East holds ♦Q with favorable diamond and club lies.",
           "watchOut": "",
           "whenItMakes": "♠ 1-7, trumps 3-2, not ♦ 0-6/1-5/6-0, ♦Q in East"
         },
@@ -7894,7 +7975,7 @@
         "contrast": "Zimmermann chose ♣9 (11 tricks) vs Overbeeke's ♦J (10 tricks)",
         "headline": "♥Q (36.8%)",
         "plan": "Play ♥Q, ♣9, ♣4.",
-        "shortSummary": "Plays ♥Q, ♣9 (36.8%) — wins on ♠ 1-7, trumps 3-2, ♦ 2-4/6-0, ♣K in East.",
+        "shortSummary": "Trumps split 3-2 and East holds ♣K (often needing ♣Q in East as well).",
         "watchOut": "At the table: Zimmermann (♣9) vs Overbeeke (♦J).",
         "whenItMakes": "♠ 1-7, trumps 3-2, ♦ 2-4/6-0, ♣K in East"
       },
@@ -8014,7 +8095,7 @@
           "contrast": "Alternative (24.5%) vs Best (54.1%)",
           "headline": "♠Q (24.5%)",
           "plan": "Play ♠Q, ♦9 (♦A), ♦8.",
-          "shortSummary": "Pareto alternative (24.5%): gains +4.2% over Best; gives up 33.9%.",
+          "shortSummary": "West holds ♥A and East holds ♦Q (with ♦ 3-2, or ♦T in West on bad diamond splits).",
           "watchOut": "",
           "whenItMakes": "♦ 2-3/3-2, ♥A in West, ♦Q in East"
         },
@@ -8069,7 +8150,7 @@
           "contrast": "Alternative (18.6%) vs Best (54.1%)",
           "headline": "♦9 (♦A) (18.6%)",
           "plan": "Play ♦9 (♦A), ♦8 (♦K), ♠Q.",
-          "shortSummary": "Pareto alternative (18.6%): gains +0.0% over Best; gives up 35.5%.",
+          "shortSummary": "West holds ♥A with ♦Q in West on 3-2 diamonds (or ♦Q in East and ♦T in West otherwise).",
           "watchOut": "",
           "whenItMakes": "♦ 2-3/3-2, ♥A in West, ♦Q in West"
         },
@@ -8137,7 +8218,7 @@
         "contrast": "Mauberquez chose ♠Q (11 tricks) vs Anklesaria's ♦2 (7 tricks)",
         "headline": "♦4 (♦A) (54.1%)",
         "plan": "Play ♦4 (♦A), ♦8 (♦K), ♠Q.",
-        "shortSummary": "Plays ♦4 (♦A), ♦8 (♦K) (54.1%) — wins on ♠ 4-1, not ♥ 7-1/8-0, ♦ 2-3.",
+        "shortSummary": "Diamonds split 2-3, or 3-2 with ♦Q in West (plus ♦ 1-4 with ♦Q in East and rare heart lies).",
         "watchOut": "At the table: Mauberquez (♠Q) vs Anklesaria (♦2).",
         "whenItMakes": "♠ 4-1, not ♥ 7-1/8-0, ♦ 2-3"
       },
@@ -8250,7 +8331,10 @@
           "♣7",
           "♦K"
         ],
-        "probPct": 40.17
+        "probPct": 40.17,
+        "phoneNarrative": {
+          "shortSummary": "Trumps split 2-2 with ♦ 3-3 (or West holds ♣K when diamonds do not split)."
+        }
       }
     ],
     "attribution": {
@@ -8335,7 +8419,10 @@
         "♠T",
         "♣T"
       ],
-      "probPct": 58.03
+      "probPct": 58.03,
+      "phoneNarrative": {
+        "shortSummary": "Trumps split 1-3 with ♦ 3-3 (or West holds ♣K with trumps 2-2, 3-1, or 1-3)."
+      }
     },
     "biddingNote": "European Open Champs Poznan 2025. Trick 5 (9 cards left). Default constraint: E 1♥ overcall (≥4♥).",
     "category": "Major-Suit Games",
@@ -8405,7 +8492,7 @@
     },
     "south": "J9743.Q98.A94.T7",
     "sureTricks": 9,
-    "tableStory": "In this European Open Champs Poznan 2025 overtrick battle for 4♠ +1 (11 tricks), North needed all nine remaining tricks with ♠KT5 opposite ♠J974 and ♣AQ opposite ♣T7. Puillet cashed ♠K first, playing for ♠Q to drop, and made 4♠ +1 (11 tricks), while Seamon-Molson crossed with ♦7 to ♦A to finesse ♠J and made 4♠ (10 tricks). With the defense automatic either way and East's 1♥ overcall pointing to shorter spades in East, the solver favors ♦7 (58.0%) over ♠K (40.2%).",
+    "tableStory": "In this European Open Champs Poznan 2025 overtrick battle for 4♠ +1 (11 tricks), North needed all nine remaining tricks with ♠KT5 opposite ♠J974 and ♣AQ opposite ♣T7. Puillet cashed ♠K first, playing for ♠Q to drop, and made 4♠ +1 (11 tricks), while Seamon-Molson crossed with ♦7 to ♦A to finesse ♠J and made 4♠ (10 tricks). With East's 1♥ overcall pointing to shorter spades in East, the solver favors ♦7 (58.0%) over ♠K (40.2%).",
     "target": 11,
     "title": "4♠ — Puillet vs Seamon-Molson (European Open Champs Poznan 2025)",
     "totalLayouts": "37180",
@@ -8549,7 +8636,7 @@
           "contrast": "Alternative (37.1%) vs Best (44.2%)",
           "headline": "♦9 (37.1%)",
           "plan": "Play ♦9, ♠T (♠K), ♣K.",
-          "shortSummary": "Pareto alternative (37.1%): gains +10.6% over Best; gives up 17.7%.",
+          "shortSummary": "West holds ♦T with manageable trump and red-suit splits.",
           "watchOut": "",
           "whenItMakes": "trumps 1-4, ♥ 5-4/6-3, ♦ 4-3, ♦T in West"
         },
@@ -8698,7 +8785,7 @@
         "contrast": "Combescure chose ♦9 (10 tricks) vs Sellden's ♦A (9 tricks)",
         "headline": "♦A (44.2%)",
         "plan": "Play ♦A, ♠T, ♣A.",
-        "shortSummary": "Plays ♦A, ♠T (44.2%) — wins on trumps 2-3, ♥ 3-6/4-5, ♦ 4-3.",
+        "shortSummary": "Trumps split 3-2 with favorable red-suit breaks (often needing ♠J in East).",
         "watchOut": "At the table: Combescure (♦9) vs Sellden (♦A).",
         "whenItMakes": "trumps 2-3, ♥ 3-6/4-5, ♦ 4-3"
       },
@@ -8821,7 +8908,7 @@
           "contrast": "Alternative (12.1%) vs Best (78.6%)",
           "headline": "♠K (12.1%)",
           "plan": "Play ♠K, ♠4, ♥J, ♥5.",
-          "shortSummary": "Alternative line (12.1%): ♠K, ♠4, ♥J, ♥5 — wins on ♠ 1-6 or 3-4 and ♥ 4-1 and ♦ 6-4; ♠ 2-5 and ♥ 4-1 and ♦ 3-7 or 7-3.",
+          "shortSummary": "Trumps split 4-1 with favorable spade and diamond breaks (or ♥ 3-2 with ♠A in West).",
           "watchOut": "",
           "whenItMakes": "♠ 1-6 or 3-4 and ♥ 4-1 and ♦ 6-4; ♠ 2-5 and ♥ 4-1 and ♦ 3-7 or 7-3"
         },
@@ -8895,7 +8982,7 @@
         "contrast": "Leleu chose ♥J (10 tricks) vs Plejdrup's ♥3 (9 tricks)",
         "headline": "♥J (78.6%)",
         "plan": "Play ♥J, ♥K, ♦T, ♥3.",
-        "shortSummary": "Plays ♥J, ♥K, ♦T, ♥3 (78.6%) — wins on ♥ 2-3 or 3-2.",
+        "shortSummary": "Trumps split 3-2.",
         "watchOut": "At the table: Leleu (♥J) vs Plejdrup (♥3).",
         "whenItMakes": "♥ 2-3 or 3-2"
       },
@@ -8944,7 +9031,7 @@
     },
     "south": "Q4.KT852.T3.QJ94",
     "sureTricks": 2,
-    "tableStory": "At Trick 3 of 4♥ in the Venice Cup 2025 (Herning), declarer was in dummy needing eight of eleven tricks with ♥J3 opposite ♥KT85 and both black aces missing. Leleu led ♥J to force a cover from ♥Q or let the jack run while keeping ♥3 in dummy to ruff ♦T, making 4♥ (10 tricks), while Plejdrup led ♥3 instead, stranding ♥J and losing trump timing, and went down 1 (9 tricks). Since East ducks ♥3 automatically, the solver strongly prefers ♥J (78.6%) against any sensible defense.",
+    "tableStory": "At Trick 3 of 4♥ in the Venice Cup 2025 (Herning), declarer was in dummy needing eight of eleven tricks with ♥J3 opposite ♥KT85 and both black aces missing. Leleu led ♥J to force a cover from ♥Q or let the jack run while keeping ♥3 in dummy to ruff ♦T, making 4♥ (10 tricks), while Plejdrup led ♥3 instead, stranding ♥J and losing trump timing, and went down 1 (9 tricks). Because East can duck ♥3, the solver strongly prefers ♥J (78.6%) against best defense.",
     "target": 10,
     "title": "4♥ — Leleu vs Plejdrup (Venice Cup 2025 (Herning))",
     "totalLayouts": "705432",
@@ -9064,7 +9151,7 @@
           "contrast": "Alternative (26.8%) vs Best (32.4%)",
           "headline": "♠K (26.8%)",
           "plan": "Play ♠K, ♦A, ♠Q.",
-          "shortSummary": "Pareto alternative (26.8%): gains +16.3% over Best; gives up 22.0%.",
+          "shortSummary": "Hearts split 4-4 with favorable minor-suit breaks (and ♣Q in East on some layouts).",
           "watchOut": "",
           "whenItMakes": "♠ 1-7/3-5/4-4, ♥ 4-4, ♦ 5-1"
         },
@@ -9186,7 +9273,7 @@
           "contrast": "Alternative (25.5%) vs Best (32.4%)",
           "headline": "♣J (♣K) (25.5%)",
           "plan": "Play ♣J (♣K), ♣7.",
-          "shortSummary": "Pareto alternative (25.5%): gains +12.0% over Best; gives up 19.0%.",
+          "shortSummary": "East holds ♣Q or minors break favorably, with hearts 4-4 or blocked.",
           "watchOut": "",
           "whenItMakes": "♠ 0-8, ♥ 4-4/5-3, ♦ 6-0"
         },
@@ -9327,7 +9414,7 @@
         "contrast": "Passell chose ♠K (10 tricks) vs Klukowski's ♣J (7 tricks)",
         "headline": "♦A (32.4%)",
         "plan": "Play ♦A, ♣A, ♣J.",
-        "shortSummary": "Plays ♦A, ♣A (32.4%) — wins on ♠ 0-8, ♥ 5-3, ♦ 6-0.",
+        "shortSummary": "Clubs split 2-2 (or ♦/♠ lie favorably with ♠A in West) and hearts do not cash out.",
         "watchOut": "At the table: Passell (♠K) vs Klukowski (♣J).",
         "whenItMakes": "♠ 0-8, ♥ 5-3, ♦ 6-0"
       },
@@ -9436,7 +9523,7 @@
           "contrast": "Alternative (25.6%) vs Best (55.7%)",
           "headline": "♠A (25.6%)",
           "plan": "Play ♠A, ♥T.",
-          "shortSummary": "Pareto alternative (25.6%): gains +1.6% over Best; gives up 31.6%.",
+          "shortSummary": "Spades split 2-4 with an extreme heart split (or ♥ 3-3/4-2, ♦ 4-3, and ♥A in East).",
           "watchOut": "",
           "whenItMakes": "♠ 2-4, ♥ 0-6, ♦ 4-3/5-2/6-1/7-0"
         },
@@ -9501,7 +9588,7 @@
           "contrast": "Alternative (18.1%) vs Best (55.7%)",
           "headline": "♥5 (18.1%)",
           "plan": "Play ♥5.",
-          "shortSummary": "Pareto alternative (18.1%): gains +1.3% over Best; gives up 38.8%.",
+          "shortSummary": "West holds ♥A with favorable heart and minor-suit splits.",
           "watchOut": "",
           "whenItMakes": "♥ 3-3, ♦ 3-4, ♣ 3-4/5-2, ♥A in West"
         },
@@ -9580,7 +9667,7 @@
         "contrast": "Brink chose ♠A (9 tricks) vs Greco's ♥T (8 tricks)",
         "headline": "♥T (♥K) (55.7%)",
         "plan": "Play ♥T (♥K).",
-        "shortSummary": "Plays ♥T (♥K) (55.7%) — wins on ♥A in East.",
+        "shortSummary": "East holds ♥A (or West holds singleton ♥A with favorable minor splits).",
         "watchOut": "At the table: Brink (♠A) vs Greco (♥T).",
         "whenItMakes": "♥A in East"
       },
@@ -9709,7 +9796,7 @@
           "contrast": "Alternative (53.8%) vs Best (76.4%)",
           "headline": "♥K (53.8%)",
           "plan": "Play ♥K.",
-          "shortSummary": "Pareto alternative (53.8%): gains +0.4% over Best; gives up 23.0%.",
+          "shortSummary": "Diamonds split 3-3 (or extreme 6-1/7-0 heart splits allow an extra trick).",
           "watchOut": "",
           "whenItMakes": "♠ 0-6, ♥ 5-2/6-1/7-0, ♦ 3-3"
         },
@@ -9782,7 +9869,7 @@
           "contrast": "Alternative (53.6%) vs Best (76.4%)",
           "headline": "♠7 (53.6%)",
           "plan": "Play ♠7, ♣8 (♣A), ♦Q.",
-          "shortSummary": "Pareto alternative (53.6%): gains +0.4% over Best; gives up 23.2%.",
+          "shortSummary": "Diamonds split 3-3 (plus rare ♦ 2-4 layouts with extreme spades, ♣ 4-3, and ♥A in West).",
           "watchOut": "",
           "whenItMakes": "♦ 3-3"
         },
@@ -9885,7 +9972,7 @@
         "contrast": "Edmonds chose ♦Q (8 tricks) vs Klems's ♠4 (6 tricks)",
         "headline": "♦Q (76.4%)",
         "plan": "Play ♦Q, ♠7.",
-        "shortSummary": "Plays ♦Q, ♠7 (76.4%) — wins on ♠ 0-6, ♥ 5-2/6-1/7-0, ♦ 3-3.",
+        "shortSummary": "Diamonds split 3-3, or East holds ♥A (plus rare extreme heart splits).",
         "watchOut": "At the table: Edmonds (♦Q) vs Klems (♠4).",
         "whenItMakes": "♠ 0-6, ♥ 5-2/6-1/7-0, ♦ 3-3"
       },
@@ -9946,7 +10033,7 @@
     },
     "south": "T764.K2.KQ63.AKJ",
     "sureTricks": 3,
-    "tableStory": "At Trick 5 of 1NT in the World Bridge Series 2022 (Wroclaw), South had six tricks in hand (three won plus ♦Q, ♠A, and ♣A) and needed one more. Edmonds cashed ♦Q first to test whether ♦T8 fell 1-1 to set up ♦6 and tighten the defense, making 1NT +1 (8 tricks), while Klems led ♠4 toward ♠A92 and went down 1 (6 tricks). With no defensive trap after ♠4, the solver strongly backs ♦Q (76.4%) over ♥K (53.8%) and ♠7 (53.6%).",
+    "tableStory": "At Trick 5 of 1NT in the World Bridge Series 2022 (Wroclaw), South had six tricks in hand (three won plus ♦Q, ♠A, and ♣A) and needed one more. Edmonds cashed ♦Q first to test whether ♦T8 fell 1-1 to set up ♦6 and tighten the defense, making 1NT +1 (8 tricks), while Klems led ♠4 toward ♠A92 and went down 1 (6 tricks). The solver strongly backs ♦Q (76.4%) over ♥K (53.8%) and ♠7 (53.6%).",
     "target": 7,
     "title": "1NT — Edmonds vs Klems (World Bridge Series 2022 (Wroclaw))",
     "totalLayouts": "48620",
@@ -10014,7 +10101,7 @@
         "contrast": "Quantin chose ♠9 (11 tricks) vs Brink's ♦2 (10 tricks)",
         "headline": "♣A (84.2%)",
         "plan": "Play ♣A, ♦2 (♦A), ♦9.",
-        "shortSummary": "Plays ♣A, ♦2 (♦A) (84.2%) — wins on trumps 2-3, ♥ 3-4, ♦ 3-4/4-3.",
+        "shortSummary": "Diamonds split 3-4 or 4-3, or 5-2/2-5 without an early defensive ruff (including ♦T onside).",
         "watchOut": "At the table: Quantin (♠9) vs Brink (♦2).",
         "whenItMakes": "trumps 2-3, ♥ 3-4, ♦ 3-4/4-3"
       },
@@ -10087,7 +10174,7 @@
     },
     "south": "J8652.KQ4.AQ94.Q",
     "sureTricks": 10,
-    "tableStory": "In this European Winter Games 2016 overtrick battle for 4♠ +1 (11 tricks), dummy needed all seven tricks with ♠9, ♦2, and ♣A6542 opposite ♠J86, ♦AQ9, and ♣Q (only ♠T out). Quantin drew ♠T first with ♠9 and made 4♠ +1 (11 tricks), while Brink led ♦2 toward ♦AQ9 and made 4♠ (10 tricks). The solver prefers cashing ♣A first (84.2%) to unblock ♣Q before crossing to ♦A to ruff ♦9 with ♠9; drawing ♠T early forfeits that ruff against routine defense.",
+    "tableStory": "In this European Winter Games 2016 overtrick battle for 4♠ +1 (11 tricks), dummy needed all seven tricks with ♠9, ♦2, and ♣A6542 opposite ♠J86, ♦AQ9, and ♣Q (only ♠T out). Quantin drew ♠T first with ♠9 and made 4♠ +1 (11 tricks), while Brink led ♦2 toward ♦AQ9 and made 4♠ (10 tricks). The solver prefers cashing ♣A first (84.2%) to unblock ♣Q before crossing to ♦A to ruff ♦9 with ♠9; drawing ♠T early forfeits that ruff against best defense.",
     "target": 11,
     "title": "4♠ — Quantin vs Brink (European Winter Games 2016)",
     "totalLayouts": "3432",
@@ -10157,7 +10244,7 @@
         "contrast": "Kwiecien chose ♦9 (11 tricks) vs Konow's ♥2 (10 tricks)",
         "headline": "♦J (ruffing ♠9) (93.9%)",
         "plan": "Play ♦J (ruffing ♠9), ♠A, ♣K.",
-        "shortSummary": "Plays ♦J (ruffing ♠9), ♠A (93.9%) — wins on not trumps 2-3.",
+        "shortSummary": "Trumps are not 2-3, or West holds ♦K or ♦T (failing mainly when East holds both ♦K and ♦T with ♠ 2-3).",
         "watchOut": "At the table: Kwiecien (♦9) vs Konow (♥2).",
         "whenItMakes": "not trumps 2-3"
       },
@@ -10236,7 +10323,7 @@
     },
     "south": "A983.73.AQ.AK642",
     "sureTricks": 10,
-    "tableStory": "In this World Transnational 2025 (Herning) overtrick battle for 4♠ +1 (11 tricks), declarer needed four of six tricks with ♠A9 and ♣K6 in South (only ♠T and ♣J remained out). Kwiecien led ♦9 to ruff in hand, cashing ♠A and clubs unless overruffed, and made 4♠ +1 (11 tricks), while Konow exited ♥2 and made 4♠ (10 tricks). The solver backs ruffing a diamond at 93.9% vs 34.3% for ♥2, which hands over the lead for a routine heart tap to promote ♠T.",
+    "tableStory": "In this World Transnational 2025 (Herning) overtrick battle for 4♠ +1 (11 tricks), declarer needed four of six tricks with ♠A9 and ♣K6 in South (only ♠T and ♣J remained out). Kwiecien led ♦9 to ruff in hand, cashing ♠A and clubs unless overruffed, and made 4♠ +1 (11 tricks), while Konow exited ♥2 and made 4♠ (10 tricks). The solver backs ruffing a diamond at 93.9% vs 34.3% for ♥2, which hands over the lead for a heart tap to promote ♠T.",
     "target": 11,
     "title": "4♠ — Kwiecien vs Konow (World Transnational 2025 (Herning))",
     "totalLayouts": "924",
@@ -10294,7 +10381,10 @@
         "♠3",
         "♠Q"
       ],
-      "probPct": 37.12
+      "probPct": 37.12,
+      "phoneNarrative": {
+        "shortSummary": "Diamonds split 3-2 with favorable minor distribution, or East holds ♥J to avoid losing the club race."
+      }
     },
     "biddingNote": "World Transnational 2025 (Herning). Trick 7 (7 cards left).",
     "category": "Partscores",
@@ -10409,7 +10499,7 @@
         "contrast": "Baroni chose ♥Q (11 tricks) vs Marcinowsk's ♣Q (10 tricks)",
         "headline": "♣Q — 100% Sure",
         "plan": "Play ♣Q, ♣J.",
-        "shortSummary": "Plays ♣Q, ♣J — 100% guaranteed against every legal distribution.",
+        "shortSummary": "Guaranteed against every legal distribution.",
         "watchOut": "At the table: Baroni (♥Q) vs Marcinowsk (♣Q).",
         "whenItMakes": "every legal distribution"
       },
@@ -10482,7 +10572,7 @@
     },
     "south": "K97.QJ4.AK.KQJ76",
     "sureTricks": 11,
-    "tableStory": "In this World Bridge Games 2024 Mixed (Buenos Aires) undertrick damage-control spot in 6NT, South needed six of seven tricks for down 1 (11 tricks) with ♣QJ, ♠AT8, and ♥A all high (only ♠6 and ♣T98 remained out). Baroni tried ♥Q first and went down 1 (11 tricks), while Marcinowski cashed ♣Q yet later slipped to down 2 (10 tricks). Cashing ♣Q and ♣J guarantees 11 tricks (100.0% vs 74.2% for ♥Q), since losing ♥Q to ♥K exposes the wide-open diamonds (♦JT3) against automatic defense.",
+    "tableStory": "In this World Bridge Games 2024 Mixed (Buenos Aires) undertrick damage-control spot in 6NT, South needed six of seven tricks for down 1 (11 tricks) with ♣QJ, ♠AT8, and ♥A all high (only ♠6 and ♣T98 remained out). Baroni tried ♥Q first and went down 1 (11 tricks), while Marcinowski cashed ♣Q yet later slipped to down 2 (10 tricks). Cashing ♣Q and ♣J guarantees 11 tricks (100.0% vs 74.2% for ♥Q), since losing ♥Q to ♥K exposes the wide-open diamonds (♦JT3) to best defense.",
     "target": 11,
     "title": "6NT — Baroni vs Marcinowski (World Bridge Games 2024 Mixed (Buenos Aires))",
     "totalLayouts": "330",
@@ -10529,7 +10619,7 @@
         "contrast": "Meckstroth chose ♣8 (10 tricks) vs Milgrim's ♠T (9 tricks)",
         "headline": "♣8 (ruffing ♠J) (50.0%)",
         "plan": "Play ♣8 (ruffing ♠J), ♠7 (♠T), ♣Q.",
-        "shortSummary": "Plays ♣8 (ruffing ♠J), ♠7 (♠T) (50.0%) — wins on trumps 3-2/4-1, ♥ 1-7, ♦ 4-2, ♠Q in East.",
+        "shortSummary": "East holds ♠Q with trumps 3-2 or 4-1 (failing on 5-0 trumps or ♠Q in West).",
         "watchOut": "At the table: Meckstroth (♣8) vs Milgrim (♠T).",
         "whenItMakes": "trumps 3-2/4-1, ♥ 1-7, ♦ 4-2, ♠Q in East"
       },
@@ -10654,7 +10744,7 @@
         "contrast": "Ja Thompso chose ♦5 (10 tricks) vs Nadar's ♠5 (9 tricks)",
         "headline": "♥9 (ruffing ♠9) (18.2%)",
         "plan": "Play ♥9 (ruffing ♠9), ♣Q (ruffing ♠6), ♦6.",
-        "shortSummary": "Plays ♥9 (ruffing ♠9), ♣Q (ruffing ♠6) (18.2%) — wins on trumps 2-2, ♥ 5-3.",
+        "shortSummary": "Trumps split 2-2 and hearts split 5-3 so the crossruff holds up.",
         "watchOut": "At the table: Ja Thompso (♦5) vs Nadar (♠5).",
         "whenItMakes": "trumps 2-2, ♥ 5-3"
       },
@@ -10762,7 +10852,10 @@
           "♣K",
           "♥J"
         ],
-        "probPct": 72.38
+        "probPct": 72.38,
+        "phoneNarrative": {
+          "shortSummary": "West holds ♦A, or East holds both ♦A and ♣Q."
+        }
       }
     ],
     "attribution": {
@@ -10812,7 +10905,10 @@
         "♣K",
         "♥K"
       ],
-      "probPct": 76.19
+      "probPct": 76.19,
+      "phoneNarrative": {
+        "shortSummary": "West holds ♦A or ♣Q (failing only when East holds both)."
+      }
     },
     "biddingNote": "Cavendish 2001. Trick 5 (9 cards left). Default constraint: W 4♠ preempt (≥7♠).",
     "category": "Major-Suit Games",
@@ -10953,7 +11049,7 @@
         "contrast": "Nunn chose ♦4 (10 tricks) vs Plejdrup's ♠5 (9 tricks)",
         "headline": "♠9 (♠A) (85.7%)",
         "plan": "Play ♠9 (♠A), ♥K (discarding ♦T), ♥4.",
-        "shortSummary": "Plays ♠9 (♠A), ♥K (discarding ♦T) (85.7%) — wins on trumps 1-4/2-3/3-2, ♥ 3-4, ♦ 3-2.",
+        "shortSummary": "Trumps split 3-2 or 2-3 (without 7-0 hearts), or 4-1 with ♥Q well placed.",
         "watchOut": "At the table: Nunn (♦4) vs Plejdrup (♠5).",
         "whenItMakes": "trumps 1-4/2-3/3-2, ♥ 3-4, ♦ 3-2"
       },
@@ -11077,7 +11173,7 @@
         "contrast": "Demirev chose ♠A (7 tricks) vs Lindqvist's ♦5 (6 tricks)",
         "headline": "♠A (13.8%)",
         "plan": "Play ♠A.",
-        "shortSummary": "Plays ♠A (13.8%) — wins on not ♠ 3-3, not ♣ 5-4/7-2, ♠K in West.",
+        "shortSummary": "West holds ♠K (with favorable spade and club splits), plus rare club endplays when East holds ♠K.",
         "watchOut": "At the table: Demirev (♠A) vs Lindqvist (♦5).",
         "whenItMakes": "not ♠ 3-3, not ♣ 5-4/7-2, ♠K in West"
       },
@@ -11144,7 +11240,7 @@
     },
     "south": "A8732.A95.AQ5.KJ",
     "sureTricks": 6,
-    "tableStory": "In Vanderbilt 2018, 3NT was already hopeless at Trick 6 with both hands void in clubs, turning the play into undertrick damage control for 7 tricks (down 2). Demirev cashed ♠A first, playing for a singleton ♠K or a spade strip, and escaped for down 2 (7 tricks); Lindqvist exited ♦5 into ♦KJ and went down 3 (6 tricks). The solver confirms ♠A is best (13.8%, and 4.8% vs 0.0% for 8 tricks), as exiting ♦5 lets the defense cash clubs automatically.",
+    "tableStory": "In Vanderbilt 2018, 3NT was already hopeless at Trick 6 with both hands void in clubs, turning the play into undertrick damage control for 7 tricks (down 2). Demirev cashed ♠A first, playing for a singleton ♠K or a spade strip, and escaped for down 2 (7 tricks); Lindqvist exited ♦5 into ♦KJ and went down 3 (6 tricks). The solver confirms ♠A is best (13.8%, and 4.8% vs 0.0% for 8 tricks), as exiting ♦5 lets the defense run the clubs immediately.",
     "target": 7,
     "title": "3NT — Demirev vs Lindqvist (Vanderbilt 2018)",
     "totalLayouts": "210",
@@ -11232,7 +11328,7 @@
           "contrast": "Alternative (72.8%) vs Best (81.3%)",
           "headline": "♠K (72.8%)",
           "plan": "Play ♠K, ♠J (discarding ♣J), ♠7.",
-          "shortSummary": "Pareto alternative (72.8%): gains +7.8% over Best; gives up 16.3%.",
+          "shortSummary": "Trumps split 3-2 or 2-3 with benign side splits, or 4-1 when ♦A lies in West.",
           "watchOut": "",
           "whenItMakes": "♠ 1-6, trumps 1-4/2-3, ♦ 8-0"
         },
@@ -11316,7 +11412,7 @@
           "contrast": "Alternative (67.9%) vs Best (81.3%)",
           "headline": "♦2 (67.9%)",
           "plan": "Play ♦2, ♣J.",
-          "shortSummary": "Pareto alternative (67.9%): gains +0.9% over Best; gives up 14.3%.",
+          "shortSummary": "Trumps split 3-2 or 2-3 with manageable diamonds, or ♦A lies in West on awkward breaks.",
           "watchOut": "",
           "whenItMakes": "♠ 2-5, trumps 1-4, ♦ 8-0"
         },
@@ -11407,7 +11503,7 @@
         "contrast": "Bertens chose ♠K (8 tricks) vs Maas's ♥K (7 tricks)",
         "headline": "♥K (81.3%)",
         "plan": "Play ♥K, ♠K, ♠J.",
-        "shortSummary": "Plays ♥K, ♠K (81.3%) — wins on ♠ 1-6, trumps 1-4/2-3, ♦ 8-0.",
+        "shortSummary": "Trumps split 3-2 or 2-3 without a defensive ruff, plus select 4-1 splits with ♦A well placed.",
         "watchOut": "At the table: Bertens (♠K) vs Maas (♥K).",
         "whenItMakes": "♠ 1-6, trumps 1-4/2-3, ♦ 8-0"
       },
@@ -11533,7 +11629,7 @@
         "contrast": "Ventin chose ♠Q (10 tricks) vs Gawrys's ♥6 (9 tricks)",
         "headline": "♠Q (95.0%)",
         "plan": "Play ♠Q.",
-        "shortSummary": "Plays ♠Q (95.0%) — wins on ♠ 2-5 and ♥ 1-3 and not (♦ 0-7 or 1-6 or 2-5); ♠ 4-3 or 5-2 and ♥ 2-2 and not (♦ 6-1 or 7-0).",
+        "shortSummary": "Trumps split 2-2 or 1-3, or 3-1 unless a defender gets an early ruff on a 5-2 spade break.",
         "watchOut": "At the table: Ventin (♠Q) vs Gawrys (♥6).",
         "whenItMakes": "♠ 2-5 and ♥ 1-3 and not (♦ 0-7 or 1-6 or 2-5); ♠ 4-3 or 5-2 and ♥ 2-2 and not (♦ 6-1 or 7-0)"
       },
@@ -11655,7 +11751,7 @@
         "contrast": "Kristensen chose ♥9 (13 tricks) vs Santoso's ♠5 (12 tricks)",
         "headline": "♦K (53.7%)",
         "plan": "Play ♦K, ♥9 (ruffing ♠9), ♦7.",
-        "shortSummary": "Plays ♦K, ♥9 (ruffing ♠9) (53.7%) — wins on trumps 2-2, ♥ 3-3, not ♦ 0-7/1-6/7-0.",
+        "shortSummary": "Hearts split 3-3 (avoiding extreme 7-0/1-6 diamond breaks), plus rare 4-2 hearts with ♦ 1-6.",
         "watchOut": "At the table: Kristensen (♥9) vs Santoso (♠5).",
         "whenItMakes": "trumps 2-2, ♥ 3-3, not ♦ 0-7/1-6/7-0"
       },
@@ -11805,7 +11901,7 @@
           "contrast": "Alternative (78.3%) vs Best (84.9%)",
           "headline": "♣6 (78.3%)",
           "plan": "Play ♣6, ♣A, ♠A, ♠3.",
-          "shortSummary": "Alternative line (78.3%): ♣6, ♣A, ♠A, ♠3 — wins on ♠ 0-6 and ♥ 5-2 or 6-1 and ♦ 3-2; ♠ 2-4 or 3-3 and ♥ 6-1 and ♦ 1-4 and ♠J in East.",
+          "shortSummary": "Diamonds split 3-2 or 2-3 with manageable clubs, or 4-1/1-4 when ♠J lies in East or West has 4+ spades.",
           "watchOut": "",
           "whenItMakes": "♠ 0-6 and ♥ 5-2 or 6-1 and ♦ 3-2; ♠ 2-4 or 3-3 and ♥ 6-1 and ♦ 1-4 and ♠J in East"
         },
@@ -11888,7 +11984,7 @@
         "contrast": "Guido Ferraro chose ♠3 (9 tricks) vs Franky Karwur's ♠T (7 tricks)",
         "headline": "♠3 (84.9%)",
         "plan": "Play ♠3, ♠A, ♠K, ♠T.",
-        "shortSummary": "Plays ♠3, ♠A, ♠K, ♠T (84.9%) — wins on ♦ 2-3 or 3-2; ♠ 3-3 and ♦ 0-5 or 1-4 or 5-0 and ♠J in West.",
+        "shortSummary": "Diamonds split 3-2 or 2-3, or spades split 3-3 (with ♠J well placed if diamonds are 4-1 or 5-0).",
         "watchOut": "At the table: Guido Ferraro (♠3) vs Franky Karwur (♠T).",
         "whenItMakes": "♦ 2-3 or 3-2; ♠ 3-3 and ♦ 0-5 or 1-4 or 5-0 and ♠J in West"
       },
@@ -12006,7 +12102,10 @@
           "♠3",
           "♥J"
         ],
-        "probPct": 18.25
+        "probPct": 18.25,
+        "phoneNarrative": {
+          "shortSummary": "Trumps split 4-1 (West long) without an awkward 5-2 club and bad diamond break."
+        }
       },
       {
         "clauses": [
@@ -12069,7 +12168,10 @@
           "♦K",
           "♠T"
         ],
-        "probPct": 18.25
+        "probPct": 18.25,
+        "phoneNarrative": {
+          "shortSummary": "Trumps split 4-1 (West long) with compatible heart and diamond distributions."
+        }
       }
     ],
     "attribution": {
@@ -12137,7 +12239,10 @@
         "♣9",
         "♥2"
       ],
-      "probPct": 77.8
+      "probPct": 77.8,
+      "phoneNarrative": {
+        "shortSummary": "Trumps split 3-2 or 2-3 with benign diamonds, plus select 4-1 splits (failing on 1-4 trumps)."
+      }
     },
     "biddingNote": "European Champs 1997. Trick 4 (10 cards left). Default constraint: W 2♥ overcall (≥5♥).",
     "category": "Partscores",
@@ -12201,7 +12306,7 @@
     },
     "south": "AKQ973.T2.AQ.854",
     "sureTricks": 2,
-    "tableStory": "In European Champs 1997, declarer in 3♠ needed seven of the last ten tricks with ♠KQ973 opposite ♠T and ♦AQ opposite ♦K8754 after West's 2♥ overcall. Koch-Palmund drew trumps right away with ♠K (planning to overtake ♦Q with ♦K once trumps are gone) and made 3♠ (9 tricks), whereas Parezanin D cashed ♦A first and went down 1 (8 tricks). With the 2♥ constraint, the solver strongly endorses ♠K (77.8%) over ♦A or ♦Q (18.2% each), which invite an automatic diamond ruff.",
+    "tableStory": "In European Champs 1997, declarer in 3♠ needed seven of the last ten tricks with ♠KQ973 opposite ♠T and ♦AQ opposite ♦K8754 after West's 2♥ overcall. Koch-Palmund drew trumps right away with ♠K (planning to overtake ♦Q with ♦K once trumps are gone) and made 3♠ (9 tricks), whereas Parezanin D cashed ♦A first and went down 1 (8 tricks). With the 2♥ constraint, the solver strongly endorses ♠K (77.8%) over ♦A or ♦Q (18.2% each), which allow a diamond ruff.",
     "target": 9,
     "title": "3♠ — Koch-Palmund vs Parezanin D (European Champs 1997)",
     "totalLayouts": "60038",
@@ -12255,7 +12360,7 @@
         "contrast": "Roll chose ♣2 (8 tricks) vs Zimmermann's ♠8 (7 tricks)",
         "headline": "♣4 (♣A) (57.2%)",
         "plan": "Play ♣4 (♣A), ♥9.",
-        "shortSummary": "Plays ♣4 (♣A), ♥9 (57.2%) — wins on ♠ 1-6, ♥ 3-3, ♦ 5-2/6-1/7-0.",
+        "shortSummary": "Spades and diamonds split symmetrically (such as ♠ 4-3 with ♦ 3-4) or break sharply for a squeeze.",
         "watchOut": "At the table: Roll (♣2) vs Zimmermann (♠8).",
         "whenItMakes": "♠ 1-6, ♥ 3-3, ♦ 5-2/6-1/7-0"
       },
@@ -12402,7 +12507,10 @@
           "♠A",
           "♠8"
         ],
-        "probPct": 44.96
+        "probPct": 44.96,
+        "phoneNarrative": {
+          "shortSummary": "Trumps split 2-2 (with ♥ 3-5), 3-1 with ♠Q in West, or 1-3 with ♠Q in East and benign diamonds."
+        }
       },
       {
         "clauses": [
@@ -12472,7 +12580,10 @@
           "♠2",
           "♠T"
         ],
-        "probPct": 20.35
+        "probPct": 20.35,
+        "phoneNarrative": {
+          "shortSummary": "Trumps split 2-2 with ♠Q in East and no extreme diamond break."
+        }
       }
     ],
     "attribution": {
@@ -12556,7 +12667,10 @@
         "♠K",
         "♠J"
       ],
-      "probPct": 46.7
+      "probPct": 46.7,
+      "phoneNarrative": {
+        "shortSummary": "Hearts are 3-5 with ♠Q in East (on 2-2/1-3 trumps) or 3-1 trumps, plus select 0-4 spade layouts."
+      }
     },
     "biddingNote": "Cap Gemini 1997. Trick 4 (10 cards left). Default constraint: W 2♥ overcall (≥5♥).",
     "category": "Major-Suit Games",
@@ -12706,7 +12820,10 @@
           "♦8",
           "♠Q"
         ],
-        "probPct": 16.77
+        "probPct": 16.77,
+        "phoneNarrative": {
+          "shortSummary": "Trumps split 3-2/2-3 with 4-1 diamonds, or 4-1 trumps with 3-2 diamonds."
+        }
       },
       {
         "clauses": [
@@ -12774,7 +12891,10 @@
         "leads": [
           "♠Q"
         ],
-        "probPct": 14.42
+        "probPct": 14.42,
+        "phoneNarrative": {
+          "shortSummary": "Trumps split 3-2/2-3 with uneven diamonds, or 4-1/5-0 trumps with 5-5 hearts and 3-2 diamonds."
+        }
       },
       {
         "clauses": [
@@ -12863,7 +12983,10 @@
           "♠4",
           "♦A"
         ],
-        "probPct": 5.37
+        "probPct": 5.37,
+        "phoneNarrative": {
+          "shortSummary": "West holds ♦7, ♦5, and ♦2 (often with ♣Q in West) across favorable trump and heart splits."
+        }
       }
     ],
     "attribution": {
@@ -12948,7 +13071,10 @@
         "♠7",
         "♦T"
       ],
-      "probPct": 70.22
+      "probPct": 70.22,
+      "phoneNarrative": {
+        "shortSummary": "Trumps split 3-2 or 2-3 with diamonds breaking favorably (avoiding 5-0 and bad 4-1 splits)."
+      }
     },
     "biddingNote": "USBC Trials 2000. Trick 4 (10 cards left). Default constraint: W 2♥ overcall (≥5♥), E 3♥ (≥3♥).",
     "category": "Major-Suit Games",
@@ -13053,7 +13179,10 @@
           "♥J",
           "♣K"
         ],
-        "probPct": 33.53
+        "probPct": 33.53,
+        "phoneNarrative": {
+          "shortSummary": "West holds ♠K with spades 4-3 or 5-2 and no extreme diamond break."
+        }
       },
       {
         "clauses": [
@@ -13090,7 +13219,10 @@
           "♦3",
           "♣K"
         ],
-        "probPct": 16.41
+        "probPct": 16.41,
+        "phoneNarrative": {
+          "shortSummary": "East holds both ♠K and ♣Q with diamonds 4-4 or a favorable minor-suit squeeze layout."
+        }
       },
       {
         "clauses": [
@@ -13125,7 +13257,10 @@
           "♦3",
           "♣K"
         ],
-        "probPct": 10.23
+        "probPct": 10.23,
+        "phoneNarrative": {
+          "shortSummary": "East holds both ♠K and ♣Q with favorable diamond and club splits for an endplay."
+        }
       }
     ],
     "attribution": {
@@ -13175,7 +13310,10 @@
       "leads": [
         "♥J"
       ],
-      "probPct": 56.33
+      "probPct": 56.33,
+      "phoneNarrative": {
+        "shortSummary": "West holds ♣Q with no extreme diamond break."
+      }
     },
     "biddingNote": "Spingold 1998. Trick 4 (10 cards left). Default constraint: E 1♠ opening (≥4♠).",
     "category": "Partscores",
@@ -13277,7 +13415,10 @@
           "♠ 0-7 and ♥ 4-1 and ♦ 3-5 and ♣ 6-0",
           "♠ 0-7 and ♥ 4-1 and ♦ 4-4 and ♣ 5-1",
           "♠ 0-7 and ♥ 4-1 and ♦ 5-3 and ♣ 4-2"
-        ]
+        ],
+        "phoneNarrative": {
+          "shortSummary": "East holds ♥Q with manageable spade and diamond splits (plus select 4-1 heart layouts)."
+        }
       },
       {
         "clauses": [
@@ -13335,7 +13476,7 @@
           "contrast": "Alternative (35.1%) vs Best (47.2%)",
           "headline": "♥J (35.1%)",
           "plan": "Play ♥J, ♥2, ♥T, ♥K.",
-          "shortSummary": "Alternative line (35.1%): ♥J, ♥2, ♥T, ♥K — wins on not (♠ 7-0) and ♥ 2-3 and ♦ 5-3 and ♥Q in West; not (♠ 0-7) and ♥ 3-2 and ♦ 3-5 and ♥Q in West.",
+          "shortSummary": "West holds ♥Q with trumps 3-2 or 2-3 (plus rare 4-1 layouts) and no extreme spade break.",
           "watchOut": "",
           "whenItMakes": "not (♠ 7-0) and ♥ 2-3 and ♦ 5-3 and ♥Q in West; not (♠ 0-7) and ♥ 3-2 and ♦ 3-5 and ♥Q in West"
         },
@@ -13407,7 +13548,10 @@
         "♠ 2-5 and ♥ 3-2 and ♦ 5-3 and ♣ 3-3 and ♥Q in West",
         "♠ 2-5 and ♥ 4-1 and ♦ 3-5 and ♣ 4-2",
         "♠ 2-5 and ♥ 4-1 and ♦ 4-4 and ♣ 3-3"
-      ]
+      ],
+      "phoneNarrative": {
+        "shortSummary": "East holds ♥Q on a 3-2/2-3 trump break, or West holds ♥Q on a 4-1 or 5-0 break."
+      }
     },
     "biddingNote": "USBC Trials 1999. Trick 4 (10 cards left).",
     "category": "Major-Suit Games",
@@ -13541,7 +13685,7 @@
           "contrast": "Alternative (71.6%) vs Best (76.2%)",
           "headline": "♣A (71.6%)",
           "plan": "Play ♣A, ♣4, ♥K, ♥7.",
-          "shortSummary": "Alternative line (71.6%): ♣A, ♣4, ♥K, ♥7 — wins on ♠ 0-7 and ♥ 2-3 or 3-2 or 4-1 and ♦ 8-1; ♠ 0-7 or 1-6 and ♥ 3-2 and ♦ 7-2.",
+          "shortSummary": "Trumps split 3-2 or 2-3 (or select 4-1 breaks) without a defensive ruff, aided by ♥J in East.",
           "watchOut": "",
           "whenItMakes": "♠ 0-7 and ♥ 2-3 or 3-2 or 4-1 and ♦ 8-1; ♠ 0-7 or 1-6 and ♥ 3-2 and ♦ 7-2"
         },
@@ -13610,7 +13754,7 @@
           "contrast": "Alternative (25.0%) vs Best (76.2%)",
           "headline": "♣T (25.0%)",
           "plan": "Play ♣T, ♣K, ♠8, ♠A.",
-          "shortSummary": "Alternative line (25.0%): ♣T, ♣K, ♠8, ♠A — wins on ♠ 0-7 and ♥ 4-1 and ♦ 7-2; ♠ 3-4 or 4-3 and ♥ 1-4 and ♦ 7-2.",
+          "shortSummary": "Spades split 4-3 or 5-2 with favorable diamond breaks (including select 4-1 trump layouts).",
           "watchOut": "",
           "whenItMakes": "♠ 0-7 and ♥ 4-1 and ♦ 7-2; ♠ 3-4 or 4-3 and ♥ 1-4 and ♦ 7-2"
         },
@@ -13669,7 +13813,7 @@
           "contrast": "Alternative (10.3%) vs Best (76.2%)",
           "headline": "♠A (10.3%)",
           "plan": "Play ♠A, ♠8, ♣A, ♣4.",
-          "shortSummary": "Alternative line (10.3%): ♠A, ♠8, ♣A, ♣4 — wins on ♥ 0-5 or 4-1 or 5-0 and ♣ 2-3 or 3-2; ♥ 0-5 or 4-1 or 5-0 and not (♣ 2-3 or 3-2) and ♣Q in West.",
+          "shortSummary": "Trumps split 4-1 or 5-0 with clubs 3-2 or ♣Q in West (plus select 4-3 spade layouts).",
           "watchOut": "",
           "whenItMakes": "♥ 0-5 or 4-1 or 5-0 and ♣ 2-3 or 3-2; ♥ 0-5 or 4-1 or 5-0 and not (♣ 2-3 or 3-2) and ♣Q in West"
         },
@@ -13755,7 +13899,7 @@
         "contrast": "Livgard chose ♥K (11 tricks) vs Cornell's ♠A (9 tricks)",
         "headline": "♥K (76.2%)",
         "plan": "Play ♥K, ♥7, ♠A, ♠8.",
-        "shortSummary": "Plays ♥K, ♥7, ♠A, ♠8 (76.2%) — wins on ♥ 2-3 or 3-2 and ♣ 2-3 or 3-2; ♥ 3-2 and not (♣ 2-3 or 3-2) and ♥A in East and ♥J in West and ♣Q in East.",
+        "shortSummary": "Trumps split 3-2 or 2-3 with 3-2 clubs, or uneven clubs when ♥A, ♥J, or ♣Q lies favorably.",
         "watchOut": "At the table: Livgard (♥K) vs Cornell (♠A).",
         "whenItMakes": "♥ 2-3 or 3-2 and ♣ 2-3 or 3-2; ♥ 3-2 and not (♣ 2-3 or 3-2) and ♥A in East and ♥J in West and ♣Q in East"
       },
@@ -13859,7 +14003,10 @@
         "♥J",
         "♦J"
       ],
-      "probPct": 37.84
+      "probPct": 37.84,
+      "phoneNarrative": {
+        "shortSummary": "East holds ♦K."
+      }
     },
     "biddingNote": "Cap Gemini 2002. Trick 8 (6 cards left). Default constraint: W 3♣ preempt (≥6♣).",
     "category": "Major-Suit Games",
@@ -13947,7 +14094,7 @@
     },
     "south": "T65.AKQ4.AQT98.Q",
     "sureTricks": 8,
-    "tableStory": "In Cap Gemini 2002, declarer in 4♥ had already lost four tricks, creating an undertrick damage-control battle to take all six remaining tricks for down 1 (9 tricks). Kwiecien drew ♥T with ♥4 to reach dummy's ♥J for the diamond finesse against East's ♦K and escaped for down 1 (9 tricks), while Brenner cashed ♦A for a singleton ♦K and went down 3 (7 tricks). After West's 3♣ preempt, the solver backs drawing trumps first (♥Q, 37.8%), as cashing ♦A fails automatically whenever ♦K is guarded.",
+    "tableStory": "In Cap Gemini 2002, declarer in 4♥ had already lost four tricks, creating an undertrick damage-control battle to take all six remaining tricks for down 1 (9 tricks). Kwiecien drew ♥T with ♥4 to reach dummy's ♥J for the diamond finesse against East's ♦K and escaped for down 1 (9 tricks), while Brenner cashed ♦A for a singleton ♦K and went down 3 (7 tricks). After West's 3♣ preempt, the solver backs drawing trumps first (♥Q, 37.8%), as cashing ♦A fails whenever ♦K is guarded.",
     "target": 9,
     "title": "4♥ — Kwiecien vs Brenner (Cap Gemini 2002)",
     "totalLayouts": "74",
@@ -13996,7 +14143,10 @@
         "♠4",
         "♠J"
       ],
-      "probPct": 54.55
+      "probPct": 54.55,
+      "phoneNarrative": {
+        "shortSummary": "West holds ♣A and spades do not split 3-3 (avoiding a 7-1 club break)."
+      }
     },
     "biddingNote": "Cap Gemini 2001. Trick 6 (8 cards left).",
     "category": "3NT Contracts",
@@ -14104,7 +14254,10 @@
         "♠3",
         "♦7"
       ],
-      "probPct": 55.56
+      "probPct": 55.56,
+      "phoneNarrative": {
+        "shortSummary": "West holds ♠Q."
+      }
     },
     "biddingNote": "World Bridge Teams 2019 (Wuhan). Trick 9 (5 cards left). Default constraint: E 1♥ (≥4♥), W 2♥ (≥3♥).",
     "category": "Partscores",
@@ -14198,7 +14351,7 @@
     },
     "south": "T832.432.52.AQJ8",
     "sureTricks": 7,
-    "tableStory": "In World Bridge Teams 2019 (Wuhan), declarer in 2♠ needed four of the last five tricks with ♠T83 opposite ♠AKJ and six trumps out after East's 1♥ and West's 2♥ raise. Vergoed led ♠3 to finesse ♠J against West's ♠Q and made 2♠ (8 tricks), whereas J Wolpert led ♥4 to ruff in dummy first and went down 1 (7 tricks). With both defenders void in the minors, ruffing ♥4 first invites an automatic overruff; the solver confirms the trump finesse (♠8 to ♠J, 55.6%) is best.",
+    "tableStory": "In World Bridge Teams 2019 (Wuhan), declarer in 2♠ needed four of the last five tricks with ♠T83 opposite ♠AKJ and six trumps out after East's 1♥ and West's 2♥ raise. Vergoed led ♠3 to finesse ♠J against West's ♠Q and made 2♠ (8 tricks), whereas J Wolpert led ♥4 to ruff in dummy first and went down 1 (7 tricks). With both defenders void in the minors, ruffing ♥4 first invites an overruff; the solver confirms the trump finesse (♠8 to ♠J, 55.6%) is best.",
     "target": 8,
     "title": "2♠ — Vergoed vs J Wolpert (World Bridge Teams 2019 (Wuhan))",
     "totalLayouts": "180",
@@ -14234,7 +14387,10 @@
           "♥A",
           "♣K"
         ],
-        "probPct": 46.74
+        "probPct": 46.74,
+        "phoneNarrative": {
+          "shortSummary": "West holds ♥Q (and hearts are not 5-0)."
+        }
       }
     ],
     "attribution": {
@@ -14287,7 +14443,10 @@
         "♥J",
         "♣K"
       ],
-      "probPct": 53.26
+      "probPct": 53.26,
+      "phoneNarrative": {
+        "shortSummary": "East holds ♥Q."
+      }
     },
     "biddingNote": "European Champions' Cup 2022. Trick 5 (9 cards left). Default constraint: W 2♦ overcall (≥5♦), E 3♦ (≥3♦).",
     "category": "Major-Suit Games",
@@ -14395,7 +14554,7 @@
           "contrast": "Alternative (73.6%) vs Best (74.2%)",
           "headline": "♣7 (ruffing ♠Q) (73.6%)",
           "plan": "Play ♣7 (ruffing ♠Q), ♠A, ♥9.",
-          "shortSummary": "Pareto alternative (73.6%): gains +10.0% over Best; gives up 10.6%.",
+          "shortSummary": "Trumps split 3-1, 2-2 (unless ♠K is in East with ♥ 4-2), or 1-3 with ♠K in East.",
           "watchOut": "",
           "whenItMakes": "trumps 3-1"
         },
@@ -14449,7 +14608,7 @@
         "contrast": "Bianchedi chose ♠4 (9 tricks) vs Hurd's ♠J (8 tricks)",
         "headline": "♠7 (♠A) (74.2%)",
         "plan": "Play ♠7 (♠A), ♥9 (ruffing ♠J), ♣7.",
-        "shortSummary": "Plays ♠7 (♠A), ♥9 (ruffing ♠J) (74.2%) — wins on trumps 3-1/4-0.",
+        "shortSummary": "Trumps split 3-1 or 4-0 (West long), 2-2 with ♠K in West, or 1-3 with ♠K in East.",
         "watchOut": "At the table: Bianchedi (♠4) vs Hurd (♠J).",
         "whenItMakes": "trumps 3-1/4-0"
       },
@@ -14522,7 +14681,7 @@
     },
     "south": "JT7543.Q.J75.763",
     "sureTricks": 8,
-    "tableStory": "In Cavendish Monaco 2017, declarer in 4♠ had lost three tricks, facing undertrick damage control for six of the last seven tricks and down 1 (9 tricks) with ♠JT754 opposite ♠AQ2. Bianchedi led low (♠4) to keep trump flexibility and escaped for down 1 (9 tricks), while Hurd finessed ♠J into ♠K and went down 2 (8 tricks). Finessing ♠J lets East win ♠K and return a routine trump to cut down club ruffs; the solver rates ♠7 to ♠A (74.2%) and ruffing ♣7 with ♠Q (73.6%) nearly even.",
+    "tableStory": "In Cavendish Monaco 2017, declarer in 4♠ had lost three tricks, facing undertrick damage control for six of the last seven tricks and down 1 (9 tricks) with ♠JT754 opposite ♠AQ2. Bianchedi led low (♠4) to keep trump flexibility and escaped for down 1 (9 tricks), while Hurd finessed ♠J into ♠K and went down 2 (8 tricks). Finessing ♠J lets East win ♠K and return a trump to cut down club ruffs; the solver rates ♠7 to ♠A (74.2%) and ruffing ♣7 with ♠Q (73.6%) nearly even.",
     "target": 9,
     "title": "4♠ — Bianchedi vs Hurd (Cavendish Monaco 2017)",
     "totalLayouts": "330",
@@ -14606,7 +14765,7 @@
           "contrast": "Alternative (47.1%) vs Best (53.1%)",
           "headline": "♣J (47.1%)",
           "plan": "Play ♣J, ♣3.",
-          "shortSummary": "Pareto alternative (47.1%): gains +46.9% over Best; gives up 52.9%.",
+          "shortSummary": "Clubs split 3-1 with ♣Q in East (so the ♣J finesse wins).",
           "watchOut": "",
           "whenItMakes": "not ♣ 2-2"
         },
@@ -14707,7 +14866,7 @@
         "contrast": "Lucka chose ♣J (9 tricks) vs Pepic's ♣K (8 tricks)",
         "headline": "♣3 (53.1%)",
         "plan": "Play ♣3.",
-        "shortSummary": "Plays ♣3 (53.1%) — wins on ♠ 1-6, ♥ 3-3, ♦ 7-2.",
+        "shortSummary": "Clubs split 2-2 (dropping ♣Q), plus rare ♥ 5-1 endplays.",
         "watchOut": "At the table: Lucka (♣J) vs Pepic (♣K).",
         "whenItMakes": "♠ 1-6, ♥ 3-3, ♦ 7-2"
       },
@@ -14771,7 +14930,7 @@
     },
     "south": "KT84.A74.A7.KJ86",
     "sureTricks": 6,
-    "tableStory": "In European Open Champs Poznan 2025, dummy led ♣3 and East played ♣T in 3NT, leaving South (♣KJ8 opposite ♣954) a pure guess for the lone missing ♣Q. Lucka finessed ♣J, playing East for ♣QT, and made 3NT (9 tricks), while Pepic rose ♣K to drop singleton ♣Q in West and went down 1 (8 tricks). With no defensive trap in play, the solver rates the choice close, edging the drop (53.1%) over the ♣J finesse (47.1%).",
+    "tableStory": "In European Open Champs Poznan 2025, dummy led ♣3 and East played ♣T in 3NT, leaving South (♣KJ8 opposite ♣954) a pure guess for the lone missing ♣Q. Lucka finessed ♣J, playing East for ♣QT, and made 3NT (9 tricks), while Pepic rose ♣K to drop singleton ♣Q in West and went down 1 (8 tricks). The solver rates the choice close, edging the drop (53.1%) over the ♣J finesse (47.1%).",
     "target": 9,
     "title": "3NT — Lucka vs Pepic (European Open Champs Poznan 2025)",
     "totalLayouts": "24310",
@@ -14800,7 +14959,10 @@
           "♣K",
           "♣T"
         ],
-        "probPct": 48.75
+        "probPct": 48.75,
+        "phoneNarrative": {
+          "shortSummary": "East holds ♣Q."
+        }
       }
     ],
     "attribution": {
@@ -14842,7 +15004,10 @@
         "♣3",
         "♣K"
       ],
-      "probPct": 51.25
+      "probPct": 51.25,
+      "phoneNarrative": {
+        "shortSummary": "West holds ♣Q."
+      }
     },
     "biddingNote": "Venice Cup 2017 (Lyon). Trick 7 (7 cards left). Default constraint: E 1♥ opening (≥4♥).",
     "category": "3NT Contracts",
@@ -14960,7 +15125,7 @@
           "contrast": "Alternative (42.9%) vs Best (50.0%)",
           "headline": "♥4 (discarding ♠J) (42.9%)",
           "plan": "Play ♥4 (discarding ♠J), ♦5 (♦A), ♦T.",
-          "shortSummary": "Pareto alternative (42.9%): gains +2.9% over Best; gives up 10.0%.",
+          "shortSummary": "♠A and ♦Q lie in the same hand (both in West or both in East).",
           "watchOut": "",
           "whenItMakes": "♠A in West, ♦Q in West"
         },
@@ -15016,7 +15181,7 @@
         "contrast": "Nowosadzki chose ♥4 (12 tricks) vs Helness's ♦K (11 tricks)",
         "headline": "♦5 (♦J) (50.0%)",
         "plan": "Play ♦5 (♦J), ♦A.",
-        "shortSummary": "Plays ♦5 (♦J), ♦A (50.0%) — wins on ♦Q in West.",
+        "shortSummary": "West holds ♦Q.",
         "watchOut": "At the table: Nowosadzki (♥4) vs Helness (♦K).",
         "whenItMakes": "♦Q in West"
       },
@@ -15144,7 +15309,7 @@
           "contrast": "Alternative (70.0%) vs Best (81.7%)",
           "headline": "♥J (discarding ♦T) (70.0%)",
           "plan": "Play ♥J (discarding ♦T), ♦A, ♥8.",
-          "shortSummary": "Pareto alternative (70.0%): gains +17.5% over Best; gives up 29.2%.",
+          "shortSummary": "♥T is in East (unless ♥ 4-2 and ♦ 5-3), or ♥T is in West with favorable diamonds.",
           "watchOut": "",
           "whenItMakes": "not ♥ 4-2, ♥T in East"
         },
@@ -15198,7 +15363,7 @@
         "contrast": "Tutty chose ♥J (10 tricks) vs Weinstein's ♠5 (8 tricks)",
         "headline": "♦A (81.7%)",
         "plan": "Play ♦A, ♥J (discarding ♠Q), ♦8.",
-        "shortSummary": "Plays ♦A, ♥J (discarding ♠Q) (81.7%) — wins on ♥ 4-2, ♦ 5-3, ♥T in East.",
+        "shortSummary": "♥T is in East (unless ♥ 4-2 and ♦ 6-2), or ♥T is in West with favorable diamonds.",
         "watchOut": "At the table: Tutty (♥J) vs Weinstein (♠5).",
         "whenItMakes": "♥ 4-2, ♦ 5-3, ♥T in East"
       },
@@ -15322,7 +15487,7 @@
           "contrast": "Alternative (31.6%) vs Best (48.3%)",
           "headline": "♥A (31.6%)",
           "plan": "Play ♥A, ♥J, ♠J.",
-          "shortSummary": "Pareto alternative (31.6%): gains +5.2% over Best; gives up 21.9%.",
+          "shortSummary": "Trumps 2-3 with ♥Q in West, or trumps 3-2 with favorable ♥Q and ♦T placement.",
           "watchOut": "",
           "whenItMakes": "trumps 2-3, ♥Q in West"
         },
@@ -15391,7 +15556,7 @@
         "contrast": "Neve chose ♥5 (10 tricks) vs Zamir's ♥A (9 tricks)",
         "headline": "♠J (48.3%)",
         "plan": "Play ♠J, ♦8 (ruffing ♠7), ♥6.",
-        "shortSummary": "Plays ♠J, ♦8 (ruffing ♠7) (48.3%) — wins on trumps 2-3, ♥ 0-5/4-1/5-0, ♦ 4-3.",
+        "shortSummary": "Trumps 2-3 with ♥Q in East, or trumps 3-2 with ♥Q in West (plus extreme heart splits).",
         "watchOut": "At the table: Neve (♥5) vs Zamir (♥A).",
         "whenItMakes": "trumps 2-3, ♥ 0-5/4-1/5-0, ♦ 4-3"
       },
@@ -15498,7 +15663,7 @@
           "contrast": "Alternative (84.9%) vs Best (100.0%)",
           "headline": "♠6 (84.9%)",
           "plan": "Play ♠6, ♠8.",
-          "shortSummary": "Pareto alternative (84.9%): gains +0.0% over Best; gives up 15.1%.",
+          "shortSummary": "Diamonds do not split 2-5 when trumps are 3-2 or 2-3.",
           "watchOut": "",
           "whenItMakes": "trumps 1-4/4-1, ♥ 4-1, ♦ 2-5/3-4/4-3/5-2"
         },
@@ -15542,7 +15707,7 @@
         "contrast": "Borker chose ♠A (11 tricks) vs Merblum's ♠K (9 tricks)",
         "headline": "♠8 (100.0%)",
         "plan": "Play ♠8.",
-        "shortSummary": "Plays ♠8 — 100% guaranteed against every legal distribution.",
+        "shortSummary": "Virtually guaranteed (fails only on ♠ 4-1, ♦ 5-2, and ♣ 0-9).",
         "watchOut": "At the table: Borker (♠A) vs Merblum (♠K).",
         "whenItMakes": "trumps 1-4/2-3/3-2, ♥ 4-1, ♦ 2-5/3-4/4-3/5-2"
       },
@@ -15643,7 +15808,7 @@
           "contrast": "Alternative (87.6%) vs Best (87.6%)",
           "headline": "♦A (87.6%)",
           "plan": "Play ♦A, ♦3, ♦Q, ♦4.",
-          "shortSummary": "Alternative line (87.6%): ♦A, ♦3, ♦Q, ♦4 — wins on not (♠ 4-4) and ♦ 2-4 or 3-3 or 4-2; ♠ 4-4 and ♦ 1-5 or 2-4 or 3-3.",
+          "shortSummary": "Diamonds split 4-2, 3-3, or 2-4, or 1-5 with ♠ 4-4 or ♦J/♦T in East.",
           "watchOut": "",
           "whenItMakes": "not (♠ 4-4) and ♦ 2-4 or 3-3 or 4-2; ♠ 4-4 and ♦ 1-5 or 2-4 or 3-3"
         },
@@ -15681,7 +15846,7 @@
           "contrast": "Alternative (8.2%) vs Best (87.6%)",
           "headline": "♦9 (8.2%)",
           "plan": "Play ♦9, ♦3, ♦A, ♦4.",
-          "shortSummary": "Alternative line (8.2%): ♦9, ♦3, ♦A, ♦4 — wins on ♠ 5-3 and ♦ 1-5 and ♦J in West and ♦T in West; ♠ 4-4 and not (♦ 1-5 or 2-4 or 3-3).",
+          "shortSummary": "Extreme diamond breaks (0-6, 5-1, or 6-0), or ♠ 5-3 with ♦ 1-5 and ♦JT in West.",
           "watchOut": "",
           "whenItMakes": "♠ 5-3 and ♦ 1-5 and ♦J in West and ♦T in West; ♠ 4-4 and not (♦ 1-5 or 2-4 or 3-3)"
         },
@@ -15733,7 +15898,7 @@
         "contrast": "B Moss chose ♦A (9 tricks) vs Katz's ♦Q (8 tricks)",
         "headline": "♦3 (87.6%)",
         "plan": "Play ♦3, ♦Q, ♦A, ♦4.",
-        "shortSummary": "Plays ♦3, ♦Q, ♦A, ♦4 (87.6%) — wins on ♠ 3-5 and ♥ 5-0 and ♦ 2-4 or 3-3 or 4-2; ♠ 3-5 or 5-3 and ♥ 5-0 and ♦ 1-5 and ♦J in East.",
+        "shortSummary": "Diamonds split 4-2, 3-3, or 2-4, or 1-5 with ♦J in East (or ♠ 4-4).",
         "watchOut": "At the table: B Moss (♦A) vs Katz (♦Q).",
         "whenItMakes": "♠ 3-5 and ♥ 5-0 and ♦ 2-4 or 3-3 or 4-2; ♠ 3-5 or 5-3 and ♥ 5-0 and ♦ 1-5 and ♦J in East"
       },
@@ -15837,7 +16002,7 @@
           "contrast": "Alternative (18.2%) vs Best (58.0%)",
           "headline": "♣J (18.2%)",
           "plan": "Play ♣J, ♠J, ♣5, ♦7.",
-          "shortSummary": "Alternative line (18.2%): ♣J, ♠J, ♣5, ♦7 — wins on ♠Q in East and ♦A in East.",
+          "shortSummary": "East holds both ♠Q and ♦A.",
           "watchOut": "",
           "whenItMakes": "♠Q in East and ♦A in East"
         },
@@ -15886,7 +16051,7 @@
         "contrast": "Boyd chose ♣J (9 tricks) vs Hamman's ♣A (8 tricks)",
         "headline": "♠K (58.0%)",
         "plan": "Play ♠K, ♠J, ♣J, ♦7.",
-        "shortSummary": "Plays ♠K, ♠J, ♣J, ♦7 (58.0%) — wins on ♠ 0-7 and ♥ 5-2 and ♦ 6-1; ♠ 1-6 and ♥ 5-2 and ♦ 5-2.",
+        "shortSummary": "West holds ♠Q, or spades split 0-7, 1-6, or 5-2.",
         "watchOut": "At the table: Boyd (♣J) vs Hamman (♣A).",
         "whenItMakes": "♠ 0-7 and ♥ 5-2 and ♦ 6-1; ♠ 1-6 and ♥ 5-2 and ♦ 5-2"
       },
@@ -16008,7 +16173,7 @@
           "contrast": "Alternative (6.1%) vs Best (50.0%)",
           "headline": "♠5 (6.1%)",
           "plan": "Play ♠5, ♦5.",
-          "shortSummary": "Pareto alternative (6.1%): gains +2.2% over Best; gives up 46.1%.",
+          "shortSummary": "West holds ♠Q with specific heart and club splits allowing an endplay.",
           "watchOut": "",
           "whenItMakes": "♥ 3-5, not ♣ 4-3, ♠Q in West, ♣Q in East"
         },
@@ -16064,7 +16229,7 @@
         "contrast": "Veri chose ♥2 (9 tricks) vs Lee's ♣8 (8 tricks)",
         "headline": "♥2 (50.0%)",
         "plan": "Play ♥2, ♦5.",
-        "shortSummary": "Plays ♥2, ♦5 (50.0%) — wins on ♠Q in East.",
+        "shortSummary": "East holds ♠Q (plus rare endplays with ♠Q in West and ♣Q in East).",
         "watchOut": "At the table: Veri (♥2) vs Lee (♣8).",
         "whenItMakes": "♠Q in East"
       },
@@ -16216,7 +16381,7 @@
           "contrast": "Alternative (15.7%) vs Best (89.5%)",
           "headline": "♣J (ruffing ♠6) (15.7%)",
           "plan": "Play ♣J (ruffing ♠6), ♥T (ruffing ♠Q), ♣9.",
-          "shortSummary": "Pareto alternative (15.7%): gains +8.2% over Best; gives up 82.0%.",
+          "shortSummary": "Trumps split 1-4, or 4-1/5-0 with favorable side-suit honor placement.",
           "watchOut": "",
           "whenItMakes": "trumps 1-4"
         },
@@ -16284,7 +16449,7 @@
         "contrast": "Meckstroth chose ♦T (11 tricks) vs Ventin's ♣J (8 tricks)",
         "headline": "♣9 (ruffing ♠T) (89.5%)",
         "plan": "Play ♣9 (ruffing ♠T), ♠6 (♠Q), ♣J.",
-        "shortSummary": "Plays ♣9 (ruffing ♠T), ♠6 (♠Q) (89.5%) — wins on trumps 1-4, ♥ 3-5/5-3, ♦ 5-2.",
+        "shortSummary": "Trumps split 3-2 or 2-3, plus most 4-1 and 1-4 trump breaks.",
         "watchOut": "At the table: Meckstroth (♦T) vs Ventin (♣J).",
         "whenItMakes": "trumps 1-4, ♥ 3-5/5-3, ♦ 5-2"
       },
@@ -16363,7 +16528,7 @@
     },
     "south": "AQJ73.9.T8.QJ953",
     "sureTricks": 9,
-    "tableStory": "In European Winter Games 2018, both declarers reached Trick 8 in 4♠ needing four of the last six tricks with South's ♠QJ ♦T ♣J95 opposite dummy's ♠T6 ♥T ♦Q76. Meckstroth led ♦T to develop a diamond trick while keeping dummy's trumps intact and made 4♠ +1 (11 tricks), whereas Ventin played ♣J and went down 2 (8 tricks). Single-dummy analysis favors ruffing a club high with ♠T (♣9 ruffed with ♠T, 89.5%), whereas ruffing low with ♠6 (15.7%) invites an automatic overruff.",
+    "tableStory": "In European Winter Games 2018, both declarers reached Trick 8 in 4♠ needing four of the last six tricks with South's ♠QJ ♦T ♣J95 opposite dummy's ♠T6 ♥T ♦Q76. Meckstroth led ♦T to develop a diamond trick while keeping dummy's trumps intact and made 4♠ +1 (11 tricks), whereas Ventin played ♣J and went down 2 (8 tricks). Single-dummy analysis favors ruffing a club high with ♠T (♣9 ruffed with ♠T, 89.5%), whereas ruffing low with ♠6 (15.7%) runs straight into an overruff.",
     "target": 10,
     "title": "4♠ — Meckstroth vs Ventin (European Winter Games 2018)",
     "totalLayouts": "924",
@@ -16398,7 +16563,10 @@
           "♠J",
           "♦6"
         ],
-        "probPct": 32.87
+        "probPct": 32.87,
+        "phoneNarrative": {
+          "shortSummary": "East holds ♠K, or trumps split 3-2 or 2-3 with ♠K in West."
+        }
       }
     ],
     "attribution": {
@@ -16446,7 +16614,10 @@
         "♠A",
         "♦Q"
       ],
-      "probPct": 43.36
+      "probPct": 43.36,
+      "phoneNarrative": {
+        "shortSummary": "West holds ♣K and ♠K (with trumps 1-4 or 2-3), or West holds ♣K with ♠ 3-2 or 0-5."
+      }
     },
     "biddingNote": "World Bridge Series 2022 (Wroclaw). Trick 4 (10 cards left).",
     "category": "Partscores",
@@ -16567,7 +16738,7 @@
           "contrast": "Alternative (96.3%) vs Best (99.9%)",
           "headline": "♣K (96.3%)",
           "plan": "Play ♣K, ♠A, ♦9.",
-          "shortSummary": "Pareto alternative (96.3%): gains +0.0% over Best; gives up 3.6%.",
+          "shortSummary": "Trumps are not 5-0 and either ♣A is in West or hearts/diamonds avoid bad breaks.",
           "watchOut": "",
           "whenItMakes": "trumps 0-5, ♥ 3-4, ♦ 2-4/3-3/4-2"
         },
@@ -16625,7 +16796,7 @@
         "contrast": "Livgard chose ♦6 (10 tricks) vs K Bertheau's ♠A (9 tricks)",
         "headline": "♦9 (ruffing ♠Q) (99.9%)",
         "plan": "Play ♦9 (ruffing ♠Q), ♠8 (♠A), ♠K.",
-        "shortSummary": "Plays ♦9 (ruffing ♠Q), ♠8 (♠A) (99.9%) — wins on trumps 0-5, ♥ 2-5, ♦ 3-3/4-2.",
+        "shortSummary": "Virtually guaranteed (fails only on ♠ 0-5, ♥ 5-2, ♦ 2-4, and ♣ 6-2).",
         "watchOut": "At the table: Livgard (♦6) vs K Bertheau (♠A).",
         "whenItMakes": "trumps 0-5, ♥ 2-5, ♦ 3-3/4-2"
       },
@@ -16749,7 +16920,7 @@
           "contrast": "Alternative (52.6%) vs Best (88.4%)",
           "headline": "♠Q (52.6%)",
           "plan": "Play ♠Q, ♠8, ♥T, ♥J.",
-          "shortSummary": "Alternative line (52.6%): ♠Q, ♠8, ♥T, ♥J — wins on ♠ 1-3 and ♥ 1-5 and not (♦ 0-8 or 1-7 or 2-6 or 8-0) and ♥Q in East; ♠ 1-3 and ♥ 2-4 or 3-3 or 6-0 and not (♦ .",
+          "shortSummary": "East holds ♥Q (unless hearts split 0-6).",
           "watchOut": "",
           "whenItMakes": "♠ 1-3 and ♥ 1-5 and not (♦ 0-8 or 1-7 or 2-6 or 8-0) and ♥Q in East; ♠ 1-3 and ♥ 2-4 or 3-3 or 6-0 and not (♦ "
         },
@@ -16828,7 +16999,7 @@
         "contrast": "Sellden chose ♥4 (13 tricks) vs Gawrys's ♠Q (12 tricks)",
         "headline": "♥8 (88.4%)",
         "plan": "Play ♥8, ♥K, ♥J, ♥A.",
-        "shortSummary": "Plays ♥8, ♥K, ♥J, ♥A (88.4%) — wins on ♠ 1-3 and ♥ 0-6 and ♦ 4-4 or 5-3 or 6-2 or 7-1; ♠ 1-3 and ♥ 1-5 and not (♦ 0-8 or 1-7 or 2-6 or 8-0) and ♥Q in.",
+        "shortSummary": "Hearts split 4-2, 3-3, 2-4, or 0-6, or 5-1/1-5 with ♥Q in the long hand.",
         "watchOut": "At the table: Sellden (♥4) vs Gawrys (♠Q).",
         "whenItMakes": "♠ 1-3 and ♥ 0-6 and ♦ 4-4 or 5-3 or 6-2 or 7-1; ♠ 1-3 and ♥ 1-5 and not (♦ 0-8 or 1-7 or 2-6 or 8-0) and ♥Q in"
       },
@@ -16975,7 +17146,7 @@
           "contrast": "Alternative (47.4%) vs Best (79.1%)",
           "headline": "♣J (47.4%)",
           "plan": "Play ♣J, ♣9.",
-          "shortSummary": "Pareto alternative (47.4%): gains +20.9% over Best; gives up 52.6%.",
+          "shortSummary": "Clubs do not split 2-2 and West holds ♣Q.",
           "watchOut": "",
           "whenItMakes": "not ♣ 2-2"
         },
@@ -17074,7 +17245,7 @@
         "contrast": "Pejacsevic chose ♣4 (12 tricks) vs Kazmucha's ♣K (7 tricks)",
         "headline": "♣9 (79.1%)",
         "plan": "Play ♣9.",
-        "shortSummary": "Plays ♣9 (79.1%) — wins on ♠ 0-7, ♥ 5-2/6-1, ♦ 6-2.",
+        "shortSummary": "Clubs split 2-2, or ♣ 1-3 with favorable diamonds (♦ 6-2, 4-4, or ♦T in West).",
         "watchOut": "At the table: Pejacsevic (♣4) vs Kazmucha (♣K).",
         "whenItMakes": "♠ 0-7, ♥ 5-2/6-1, ♦ 6-2"
       },
@@ -17132,7 +17303,7 @@
     },
     "south": "AT64.A9752.A4.A9",
     "sureTricks": 7,
-    "tableStory": "In Bermuda Bowl 2019 (Wuhan), both tables reached Trick 4 in 3NT needing seven of the last ten tricks; after South led ♣9 and West played ♣7, only ♣Q was missing opposite dummy's ♣KJT854. Pejacsevic ducked with ♣4 to let ♣9 ride and keep dummy's clubs running, making 3NT +3 (12 tricks), while Kazmucha rose ♣K hoping ♣Q would drop and went down 2 (7 tricks). Single-dummy analysis strongly favors letting ♣9 run (79.1%) over ♣J (47.4%), while rising ♣K simply strands ♣Q in West against routine defense.",
+    "tableStory": "In Bermuda Bowl 2019 (Wuhan), both tables reached Trick 4 in 3NT needing seven of the last ten tricks; after South led ♣9 and West played ♣7, only ♣Q was missing opposite dummy's ♣KJT854. Pejacsevic ducked with ♣4 to let ♣9 ride and keep dummy's clubs running, making 3NT +3 (12 tricks), while Kazmucha rose ♣K hoping ♣Q would drop and went down 2 (7 tricks). Single-dummy analysis strongly favors letting ♣9 run (79.1%) over ♣J (47.4%), while rising ♣K simply strands ♣Q in West against best defense.",
     "target": 9,
     "title": "3NT — Pejacsevic vs Kazmucha (Bermuda Bowl 2019 (Wuhan))",
     "totalLayouts": "92378",
@@ -17186,7 +17357,7 @@
           "contrast": "Alternative (60.0%) vs Best (60.5%)",
           "headline": "♥A (60.0%)",
           "plan": "Play ♥A, ♣T (♣A), ♦J.",
-          "shortSummary": "Pareto alternative (60.0%): gains +0.1% over Best; gives up 0.6%.",
+          "shortSummary": "East holds ♥Q (except when hearts split 1-5).",
           "watchOut": "",
           "whenItMakes": "♠ 2-6, ♥ 4-2/5-1/6-0, ♦ 1-5, ♥Q in East"
         },
@@ -17234,7 +17405,7 @@
           "contrast": "Alternative (21.1%) vs Best (60.5%)",
           "headline": "♠J (21.1%)",
           "plan": "Play ♠J.",
-          "shortSummary": "Pareto alternative (21.1%): gains +0.2% over Best; gives up 39.6%.",
+          "shortSummary": "West holds ♥Q with favorable spade and heart splits (sometimes needing ♠Q in West).",
           "watchOut": "",
           "whenItMakes": "♠ 3-5, ♥ 3-3/4-2/5-1, ♦ 1-5, ♥Q in West"
         },
@@ -17296,7 +17467,7 @@
         "contrast": "Ingimarsso chose ♣3 (11 tricks) vs Matziaris's ♥3 (8 tricks)",
         "headline": "♣T (♣A) (60.5%)",
         "plan": "Play ♣T (♣A), ♦J (discarding ♠J), ♦T.",
-        "shortSummary": "Plays ♣T (♣A), ♦J (discarding ♠J) (60.5%) — wins on not ♠ 0-8/1-7/7-1/8-0, ♥ 6-0, ♦ 1-5.",
+        "shortSummary": "East holds ♥Q (or ♥ 6-0, ♠ 3-5 with ♥ 3-3, or ♠ 6-2 with ♥ 1-5).",
         "watchOut": "At the table: Ingimarsso (♣3) vs Matziaris (♥3).",
         "whenItMakes": "not ♠ 0-8/1-7/7-1/8-0, ♥ 6-0, ♦ 1-5"
       },
@@ -17417,7 +17588,7 @@
           "contrast": "Alternative (47.1%) vs Best (59.1%)",
           "headline": "♣J (♣K) (47.1%)",
           "plan": "Play ♣J (♣K).",
-          "shortSummary": "Pareto alternative (47.1%): gains +0.0% over Best; gives up 12.1%.",
+          "shortSummary": "West holds ♣A (unless clubs split 6-0).",
           "watchOut": "",
           "whenItMakes": "♠ 3-4, ♥ 1-5, ♦ 4-3/5-2/6-1/7-0, ♣A in West"
         },
@@ -17462,7 +17633,7 @@
           "contrast": "Alternative (45.9%) vs Best (59.1%)",
           "headline": "♠T (♠A) (45.9%)",
           "plan": "Play ♠T (♠A), ♠8 (discarding ♣J).",
-          "shortSummary": "Pareto alternative (45.9%): gains +22.9% over Best; gives up 36.1%.",
+          "shortSummary": "Spades split 5-2, diamonds split 7-0/0-7, or favorable spade/diamond breaks.",
           "watchOut": "",
           "whenItMakes": "♠ 3-4/4-3/5-2, ♥ 1-5, ♦ 7-0"
         },
@@ -17534,7 +17705,7 @@
         "contrast": "Eber chose ♣5 (7 tricks) vs F Brown's ♠T (6 tricks)",
         "headline": "♣2 (♣K) (59.1%)",
         "plan": "Play ♣2 (♣K).",
-        "shortSummary": "Plays ♣2 (♣K) (59.1%) — wins on ♣A in West.",
+        "shortSummary": "West holds ♣A, or East holds both ♣A and ♣Q with favorable spade/club splits.",
         "watchOut": "At the table: Eber (♣5) vs F Brown (♠T).",
         "whenItMakes": "♣A in West"
       },
@@ -17641,7 +17812,7 @@
           "contrast": "Alternative (85.5%) vs Best (89.4%)",
           "headline": "♠8 (♠K) (85.5%)",
           "plan": "Play ♠8 (♠K), ♣A, ♥K.",
-          "shortSummary": "Pareto alternative (85.5%): gains +0.7% over Best; gives up 4.6%.",
+          "shortSummary": "Trumps split 3-2/2-3 with normal hearts, or 4-1/1-4 with ♠A in East.",
           "watchOut": "",
           "whenItMakes": "trumps 2-3, ♥ 4-3/5-2, ♦ 2-6"
         },
@@ -17683,7 +17854,7 @@
           "contrast": "Alternative (74.5%) vs Best (89.4%)",
           "headline": "♠5 (♠K) (74.5%)",
           "plan": "Play ♠5 (♠K), ♣A, ♦9.",
-          "shortSummary": "Pareto alternative (74.5%): gains +1.7% over Best; gives up 16.6%.",
+          "shortSummary": "Trumps split 3-2 (unless ♥ 2-5), or 2-3/4-1/1-4 with ♠A in East.",
           "watchOut": "",
           "whenItMakes": "trumps 3-2, ♥ 3-4/4-3/5-2/6-1, ♦ 2-6"
         },
@@ -17751,7 +17922,7 @@
         "contrast": "Multon chose ♠5 (10 tricks) vs bianchedi's ♣3 (9 tricks)",
         "headline": "♥6 (♥K) (89.4%)",
         "plan": "Play ♥6 (♥K), ♥8 (ruffing ♠5), ♠8.",
-        "shortSummary": "Plays ♥6 (♥K), ♥8 (ruffing ♠5) (89.4%) — wins on trumps 2-3, ♥ 4-3/5-2, ♦ 2-6.",
+        "shortSummary": "Trumps split 3-2/2-3 with normal hearts, 4-1/5-0, or 1-4 with ♠A in East.",
         "watchOut": "At the table: Multon (♠5) vs bianchedi (♣3).",
         "whenItMakes": "trumps 2-3, ♥ 4-3/5-2, ♦ 2-6"
       },
@@ -17812,7 +17983,7 @@
     },
     "south": "KQ96.AK8.AK93.A4",
     "sureTricks": 4,
-    "tableStory": "In European Winter Games 2018, both tables reached Trick 5 in 4♠ needing six of the last nine tricks, with dummy on lead holding ♠875 ♥6 ♣KJ753 opposite South's ♠KQ96 ♥K8 ♦9 ♣A4. Multon led ♠5 toward his trump honors to drive out ♠A and made 4♠ (10 tricks), while Bianchedi led ♣3 and went down 1 (9 tricks). Single-dummy analysis rates ruffing a heart first (♥6 to ♥K, 89.4%) slightly ahead of ♠8 (85.5%) or ♠5 (74.5%), while ♣3 risks a ruff or loses trump timing against routine defense.",
+    "tableStory": "In European Winter Games 2018, both tables reached Trick 5 in 4♠ needing six of the last nine tricks, with dummy on lead holding ♠875 ♥6 ♣KJ753 opposite South's ♠KQ96 ♥K8 ♦9 ♣A4. Multon led ♠5 toward his trump honors to drive out ♠A and made 4♠ (10 tricks), while Bianchedi led ♣3 and went down 1 (9 tricks). Single-dummy analysis rates ruffing a heart first (♥6 to ♥K, 89.4%) slightly ahead of ♠8 (85.5%) or ♠5 (74.5%), while ♣3 risks a ruff or loses trump timing.",
     "target": 10,
     "title": "4♠ — Multon vs Bianchedi (European Winter Games 2018)",
     "totalLayouts": "5005",
@@ -17874,7 +18045,10 @@
         "♥2",
         "♦J"
       ],
-      "probPct": 60.7
+      "probPct": 60.7,
+      "phoneNarrative": {
+        "shortSummary": "Hearts split 2-2 or 4-0, or 3-1/1-3 with ♥Q in the long heart hand."
+      }
     },
     "biddingNote": "European Winter Games 2018. Trick 5 (9 cards left). Default constraint: E 1♠ (≥4♠), W 4♠ (≥3♠).",
     "category": "Minor-Suit Games",
@@ -17998,7 +18172,10 @@
           "♥A",
           "♣9"
         ],
-        "probPct": 11.68
+        "probPct": 11.68,
+        "phoneNarrative": {
+          "shortSummary": "East holds ♥Q and West holds ♦K (also needing ♣Q in East when clubs are 2-2)."
+        }
       }
     ],
     "attribution": {
@@ -18059,7 +18236,10 @@
         "♦3",
         "♥K"
       ],
-      "probPct": 59.61
+      "probPct": 59.61,
+      "phoneNarrative": {
+        "shortSummary": "Clubs split 2-2, or favorable ♥Q in East / ♦K in West on 3-1 club breaks."
+      }
     },
     "biddingNote": "Bermuda Bowl 2017 (Lyon). Trick 5 (9 cards left).",
     "category": "3NT Contracts",
@@ -18220,7 +18400,7 @@
           "contrast": "Alternative (47.6%) vs Best (52.4%)",
           "headline": "♣J (47.6%)",
           "plan": "Play ♣J, ♣3.",
-          "shortSummary": "Pareto alternative (47.6%): gains +47.6% over Best; gives up 52.4%.",
+          "shortSummary": "Clubs split 3-1 (so the ♣J finesse catches East's ♣Q).",
           "watchOut": "",
           "whenItMakes": "♠ 0-7/1-6, ♥ 2-5, ♦ 8-0"
         },
@@ -18342,7 +18522,7 @@
         "contrast": "Multon chose ♣A (10 tricks) vs Tuczynski's ♣J (8 tricks)",
         "headline": "♣3 (52.4%)",
         "plan": "Play ♣3.",
-        "shortSummary": "Plays ♣3 (52.4%) — wins on ♠ 0-7, ♥ 3-4, ♦ 8-0.",
+        "shortSummary": "Clubs split 2-2 (dropping West's singleton ♣Q).",
         "watchOut": "At the table: Multon (♣A) vs Tuczynski (♣J).",
         "whenItMakes": "♠ 0-7, ♥ 3-4, ♦ 8-0"
       },
@@ -18394,7 +18574,7 @@
     },
     "south": "J9.A95.QT6.AJ975",
     "sureTricks": 2,
-    "tableStory": "In Cavendish Monaco 2017, both tables reached Trick 3 in 3NT facing a pure guess for ♣Q, the only missing club; after dummy led ♣3 and East played ♣8, South held ♣AJ97 opposite ♣T6. Multon rose with ♣A to drop singleton ♣Q from West and made 3NT +1 (10 tricks), while Tuczynski finessed ♣J for ♣Q8 in East and went down 1 (8 tricks). With routine defense either way, single-dummy analysis edges playing for the drop (52.4%) over finessing ♣J (47.6%).",
+    "tableStory": "In Cavendish Monaco 2017, both tables reached Trick 3 in 3NT facing a pure guess for ♣Q, the only missing club; after dummy led ♣3 and East played ♣8, South held ♣AJ97 opposite ♣T6. Multon rose with ♣A to drop singleton ♣Q from West and made 3NT +1 (10 tricks), while Tuczynski finessed ♣J for ♣Q8 in East and went down 1 (8 tricks). With straightforward defense either way, single-dummy analysis edges playing for the drop (52.4%) over finessing ♣J (47.6%).",
     "target": 9,
     "title": "3NT — Multon vs Tuczynski (Cavendish Monaco 2017)",
     "totalLayouts": "352716",
@@ -18430,7 +18610,10 @@
           "♣3",
           "♣A"
         ],
-        "probPct": 53.75
+        "probPct": 53.75,
+        "phoneNarrative": {
+          "shortSummary": "Clubs split 2-2 (plus rare ♠ 6-2, ♦ 1-8 with ♦A in East)."
+        }
       }
     ],
     "attribution": {
@@ -18484,7 +18667,10 @@
         "♠K",
         "♠3"
       ],
-      "probPct": 74.65
+      "probPct": 74.65,
+      "phoneNarrative": {
+        "shortSummary": "Clubs split 2-2, or West holds ♠A."
+      }
     },
     "biddingNote": "Senior USBC 2017. Trick 5 (9 cards left). Default constraint: W 2♦ overcall (≥5♦).",
     "category": "Major-Suit Games",
@@ -18602,7 +18788,10 @@
           "♠A",
           "♠8"
         ],
-        "probPct": 88.69
+        "probPct": 88.69,
+        "phoneNarrative": {
+          "shortSummary": "Spades split 4-2, 3-3, or 2-4, or ♠ 0-6/1-5 with ♥ 1-3 (or ♥ 2-2 with ♠J right)."
+        }
       }
     ],
     "attribution": {
@@ -18671,7 +18860,10 @@
         "♠9",
         "♠Q"
       ],
-      "probPct": 93.81
+      "probPct": 93.81,
+      "phoneNarrative": {
+        "shortSummary": "Trumps split 2-2, or spades split 4-2, 3-3, or 2-4 (plus rare ♠ 1-5 layouts)."
+      }
     },
     "biddingNote": "Bermuda Bowl 2017 (Lyon). Trick 4 (10 cards left). Default constraint: E 1♦–3♦ (≥5♦), W 2♦ (≥3♦).",
     "category": "Slams",
@@ -18735,7 +18927,7 @@
     },
     "south": "A9876.QJ842.4.53",
     "sureTricks": 11,
-    "tableStory": "In Bermuda Bowl 2017 (Lyon), both declarers reached Trick 4 in 6♥ needing all ten remaining tricks with two trumps (♥73) still out, dummy holding ♠KQ ♥KT5 ♦Q ♣AK64 opposite South's ♠A9876 ♥QJ8 ♣53. Jia Li drew trumps first with ♥5 to guard against a spade ruff and made 6♥ (12 tricks), while B Moss cashed ♠K first and went down 1 (11 tricks). Under the diamond-bidding constraints, single-dummy analysis favors drawing trumps (♥K, 93.8%) over ♠K (88.7%), which runs into an automatic ruff when a defender is void.",
+    "tableStory": "In Bermuda Bowl 2017 (Lyon), both declarers reached Trick 4 in 6♥ needing all ten remaining tricks with two trumps (♥73) still out, dummy holding ♠KQ ♥KT5 ♦Q ♣AK64 opposite South's ♠A9876 ♥QJ8 ♣53. Jia Li drew trumps first with ♥5 to guard against a spade ruff and made 6♥ (12 tricks), while B Moss cashed ♠K first and went down 1 (11 tricks). Under the diamond-bidding constraints, single-dummy analysis favors drawing trumps (♥K, 93.8%) over ♠K (88.7%), which runs into a ruff when a defender is void.",
     "target": 12,
     "title": "6♥ — Jia Li vs B Moss (Bermuda Bowl 2017 (Lyon))",
     "totalLayouts": "89375",
@@ -18783,7 +18975,7 @@
           "contrast": "Alternative (53.3%) vs Best (54.4%)",
           "headline": "♥8 (53.3%)",
           "plan": "Play ♥8, ♦K, ♦Q, ♠5.",
-          "shortSummary": "Alternative line (53.3%): ♥8, ♦K, ♦Q, ♠5 — wins on ♥K in East.",
+          "shortSummary": "East holds ♥K.",
           "watchOut": "",
           "whenItMakes": "♥K in East"
         },
@@ -18828,7 +19020,7 @@
           "contrast": "Alternative (10.4%) vs Best (54.4%)",
           "headline": "♠5 (10.4%)",
           "plan": "Play ♠5, ♦K, ♦Q, ♠4.",
-          "shortSummary": "Alternative line (10.4%): ♠5, ♦K, ♦Q, ♠4 — wins on ♣ 3-3 and ♠A in West and ♥K in West; ♠ 0-7 or 1-6 or 6-1 or 7-0 and ♣ 4-2 and ♠A in West and ♥K in West.",
+          "shortSummary": "West holds both ♠A and ♥K with clubs 3-3 (or ♣ 4-2 and extreme spades).",
           "watchOut": "",
           "whenItMakes": "♣ 3-3 and ♠A in West and ♥K in West; ♠ 0-7 or 1-6 or 6-1 or 7-0 and ♣ 4-2 and ♠A in West and ♥K in West"
         },
@@ -18893,7 +19085,7 @@
         "contrast": "Tuczynski chose ♠4 (11 tricks) vs Duboin's ♥8 (10 tricks)",
         "headline": "♦K (54.4%)",
         "plan": "Play ♦K, ♠5, ♦Q, ♠4.",
-        "shortSummary": "Plays ♦K, ♠5, ♦Q, ♠4 (54.4%) — wins on ♠ 0-7 or 1-6 and ♥ 7-0 and ♦ 2-4; ♠ 5-2 and ♥ 2-5 and ♦ 2-4 and ♥K in East.",
+        "shortSummary": "Clubs split 3-3 (plus rare ♣ 4-2/2-4 layouts with favorable ♥K placement).",
         "watchOut": "At the table: Tuczynski (♠4) vs Duboin (♥8).",
         "whenItMakes": "♠ 0-7 or 1-6 and ♥ 7-0 and ♦ 2-4; ♠ 5-2 and ♥ 2-5 and ♦ 2-4 and ♥K in East"
       },
@@ -19050,7 +19242,7 @@
           "contrast": "Alternative (44.9%) vs Best (50.0%)",
           "headline": "♣K (44.9%)",
           "plan": "Play ♣K, ♦J, ♥T.",
-          "shortSummary": "Pareto alternative (44.9%): gains +9.4% over Best; gives up 14.6%.",
+          "shortSummary": "East holds ♠A (unless extreme spade/club breaks interfere).",
           "watchOut": "",
           "whenItMakes": "♠ 1-7, ♥ 2-3/3-2, ♦ 4-3, ♠A in East"
         },
@@ -19132,7 +19324,7 @@
           "contrast": "Alternative (10.1%) vs Best (50.0%)",
           "headline": "♠5 (♠J) (10.1%)",
           "plan": "Play ♠5 (♠J), ♥Q.",
-          "shortSummary": "Pareto alternative (10.1%): gains +0.0% over Best; gives up 40.0%.",
+          "shortSummary": "West holds ♠A, ♠Q, and ♣A with non-extreme spade splits.",
           "watchOut": "",
           "whenItMakes": "not ♠ 6-2/7-1/8-0, ♥ 3-2, ♦ 5-2, ♠A in West, ♠Q in West, ♣A in West"
         },
@@ -19233,7 +19425,7 @@
         "contrast": "Lie chose ♦J (8 tricks) vs G Mihai's ♥3 (6 tricks)",
         "headline": "♥T (♥Q) (50.0%)",
         "plan": "Play ♥T (♥Q), ♣T (♣K).",
-        "shortSummary": "Plays ♥T (♥Q), ♣T (♣K) (50.0%) — wins on ♠ 0-8, ♥ 2-3/3-2, ♦ 5-2, ♣A in East.",
+        "shortSummary": "East holds ♣A (unless clubs split 0-6).",
         "watchOut": "At the table: Lie (♦J) vs G Mihai (♥3).",
         "whenItMakes": "♠ 0-8, ♥ 2-3/3-2, ♦ 5-2, ♣A in East"
       },
@@ -19357,7 +19549,7 @@
           "contrast": "Alternative (45.4%) vs Best (57.4%)",
           "headline": "♠A (45.4%)",
           "plan": "Play ♠A, ♠2, ♠J, ♠9.",
-          "shortSummary": "Alternative line (45.4%): ♠A, ♠2, ♠J, ♠9 — wins on ♠ 2-3 or 3-2 or 4-1 and ♠Q in West; ♠ 4-1 and ♠Q in East and ♣Q in East and ♣T in East.",
+          "shortSummary": "West holds ♠Q (with trumps 4-1, 3-2, or 2-3), plus rare ♠ 1-4/4-1 layouts.",
           "watchOut": "",
           "whenItMakes": "♠ 2-3 or 3-2 or 4-1 and ♠Q in West; ♠ 4-1 and ♠Q in East and ♣Q in East and ♣T in East"
         },
@@ -19436,7 +19628,7 @@
           "contrast": "Alternative (45.2%) vs Best (57.4%)",
           "headline": "♠4 (45.2%)",
           "plan": "Play ♠4, ♠9, ♠2, ♠A.",
-          "shortSummary": "Alternative line (45.2%): ♠4, ♠9, ♠2, ♠A — wins on ♠ 0-5 and ♥ 3-4 or 4-3 and ♦ 5-3 and ♠Q in West; ♠ 5-0 and ♥ 1-6 or 2-5 or 3-4 or 4-3 and ♦ 3-5 and ♠Q in West.",
+          "shortSummary": "West holds ♠Q (also needing ♣Q in East on 5-0 and some 1-4 trump breaks).",
           "watchOut": "",
           "whenItMakes": "♠ 0-5 and ♥ 3-4 or 4-3 and ♦ 5-3 and ♠Q in West; ♠ 5-0 and ♥ 1-6 or 2-5 or 3-4 or 4-3 and ♦ 3-5 and ♠Q in West"
         },
@@ -19496,7 +19688,7 @@
           "contrast": "Alternative (43.1%) vs Best (57.4%)",
           "headline": "♠J (43.1%)",
           "plan": "Play ♠J, ♠2, ♠A, ♠9.",
-          "shortSummary": "Alternative line (43.1%): ♠J, ♠2, ♠A, ♠9 — wins on ♠ 2-3 or 3-2 or 4-1 and ♠Q in West; ♠ 0-5 and ♥ 4-3 and ♦ 5-3 and not (♣ 3-3) and ♣Q in West and ♣T in West.",
+          "shortSummary": "West holds ♠Q (with trumps 4-1, 3-2, or 2-3), plus rare ♠ 1-4/0-5 club layouts.",
           "watchOut": "",
           "whenItMakes": "♠ 2-3 or 3-2 or 4-1 and ♠Q in West; ♠ 0-5 and ♥ 4-3 and ♦ 5-3 and not (♣ 3-3) and ♣Q in West and ♣T in West"
         },
@@ -19583,7 +19775,7 @@
         "contrast": "Arnolds chose ♠4 (10 tricks) vs Campagnano's ♠A (9 tricks)",
         "headline": "♥K (57.4%)",
         "plan": "Play ♥K, ♥7, ♣A, ♣4.",
-        "shortSummary": "Plays ♥K, ♥7, ♣A, ♣4 (57.4%) — wins on ♠ 0-5 and ♥ 4-3 and ♦ 5-3; ♠ 1-4 and ♥ 3-4 and ♦ 4-4 or 5-3.",
+        "shortSummary": "Trumps split 3-2 or 4-1 with normal side splits, or ♠ 2-3/1-4 with ♠Q in East.",
         "watchOut": "At the table: Arnolds (♠4) vs Campagnano (♠A).",
         "whenItMakes": "♠ 0-5 and ♥ 4-3 and ♦ 5-3; ♠ 1-4 and ♥ 3-4 and ♦ 4-4 or 5-3"
       },
