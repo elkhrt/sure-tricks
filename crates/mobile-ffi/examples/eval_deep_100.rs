@@ -121,6 +121,7 @@ fn main() {
     let threads = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4);
     println!("Evaluating all {} showcase deals (Baseline WASM vs Deep Search) across {} cores...", n, threads);
 
+    let only_idx: Option<usize> = std::env::var("EVAL_ONLY").ok().and_then(|s| s.parse().ok());
     let next_idx = AtomicUsize::new(0);
     let done_cnt = AtomicUsize::new(0);
     let results: Mutex<Vec<EvalRow>> = Mutex::new(Vec::with_capacity(n));
@@ -132,6 +133,11 @@ fn main() {
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                 if idx >= n {
                     break;
+                }
+                if let Some(target_idx1) = only_idx {
+                    if idx + 1 != target_idx1 {
+                        continue;
+                    }
                 }
                 let d = &deals[idx];
                 let id = d["id"].as_str().unwrap_or("?").to_string();

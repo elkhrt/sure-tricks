@@ -851,6 +851,70 @@ fn universal_min_ew_trump_tricks(state: &State, ctx: &RootContext) -> u8 {
     min_ew
 }
 
+/// Exact universal 100%-sound side-suit guarded-winner lower bound (when `need_rem == rem`,
+/// i.e. NS must win ALL remaining tricks).
+///
+/// Theorem: For any non-trump suit `s`, let `H, P` be `{North, South}` with `h_s >= p_s_cnt >= 1`.
+/// If `∀ u != s: h_u <= p_u`, then `P` can never discard suit `s` on a non-`s` trick while still
+/// holding `s`, so NS must lead suit `s` at least `p_s_cnt` times and neither N nor S can ruff
+/// the first `p_s_cnt` leads of `s`. If a single defender `p` holds `k_p` pinned cards in `s`
+/// with `k_p > ns_higher` (cards of NS strictly above `top_rank(pinned_p[s])`) and
+/// `p_s_cnt > ns_higher`, then `p` keeps `g = ns_higher + 1` guards untouched across all
+/// `<= rem - p_s_cnt <= rem - g` non-`s` tricks and is 100% guaranteed to win `top_rank(pinned_p[s])`.
+#[inline]
+fn universal_ew_wins_sidesuit_on_runout(state: &State, ctx: &RootContext, rem: u8, need_rem: u8) -> bool {
+    if need_rem < rem || rem == 0 {
+        return false;
+    }
+    for s in 0..4 {
+        if ctx.trump.map_or(false, |t| t.index() == s) {
+            continue;
+        }
+        let n_s = state.ns_cards[0][s].count_ones() as u8;
+        let s_s = state.ns_cards[1][s].count_ones() as u8;
+        let (h_idx, p_idx, p_s_cnt) = if n_s >= s_s {
+            (0usize, 1usize, s_s)
+        } else {
+            (1usize, 0usize, n_s)
+        };
+        if p_s_cnt == 0 {
+            continue;
+        }
+        // Check `∀ u != s: h_u <= p_u` so `P` can never discard suit `s` before `s` is exhausted.
+        let mut h_le_p_other = true;
+        for u in 0..4 {
+            if u == s {
+                continue;
+            }
+            if state.ns_cards[h_idx][u].count_ones() > state.ns_cards[p_idx][u].count_ones() {
+                h_le_p_other = false;
+                break;
+            }
+        }
+        if !h_le_p_other {
+            continue;
+        }
+        let ns_s_mask = state.ns_cards[0][s] | state.ns_cards[1][s];
+        for def_pinned in [state.pinned_e[s], state.pinned_w[s]] {
+            if def_pinned == 0 {
+                continue;
+            }
+            let k_p = def_pinned.count_ones() as u8;
+            let top_p = 15 - def_pinned.leading_zeros() as u8;
+            let gt_mask = if top_p >= 12 {
+                0
+            } else {
+                (!((1u16 << (top_p + 1)) - 1)) & 0x1FFF
+            };
+            let ns_higher = (ns_s_mask & gt_mask).count_ones() as u8;
+            if k_p > ns_higher && p_s_cnt > ns_higher {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Minimum remaining cards `player` (East or West) holds in suit `s` across all `shapes`.
 #[inline]
 fn min_rem_len_for_shapes(
@@ -948,9 +1012,11 @@ fn can_ever_make_fast_inner(
                 return (true, false);
             }
         }
-        // O(1) 100%-universal unavoidable trump-loser lower bound on EW tricks!
+        // O(1) 100%-universal unavoidable trump-loser & side-suit guarded-winner lower bounds!
         let min_ew_t = universal_min_ew_trump_tricks(state, ctx);
-        if rem.saturating_sub(min_ew_t) < need_rem {
+        if rem.saturating_sub(min_ew_t) < need_rem
+            || universal_ew_wins_sidesuit_on_runout(state, ctx, rem, need_rem)
+        {
             return (false, false);
         }
         let key = OptimisticKey {

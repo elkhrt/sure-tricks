@@ -339,9 +339,9 @@
       "url": "https://github.com/ContractBridge/pbn-files/blob/master/1997-European_Team_Championship/Ope11.pbn"
     },
     "totalLayouts": "352716",
-    "ddWinPct": 99.28,
-    "ddDeadPct": 0.72,
-    "ddUnknownPct": 12.41,
+    "ddWinPct": 86.87,
+    "ddDeadPct": 13.13,
+    "ddUnknownPct": 0.0,
     "isSureTricks": false,
     "elapsedMs": 2190,
     "bestLine": {

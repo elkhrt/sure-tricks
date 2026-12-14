@@ -1216,7 +1216,8 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
             <div className={`mp-result-body ${!maxProbIsFresh ? 'is-stale' : ''}`}>
               <div className="mp-result-top">
                 <span className="mp-sd-badge">
-                  {hasCustomWeights ? 'Weighted' : 'SD'} {maxProbResult.bestProbPct.toFixed(1)}%
+                  {hasCustomWeights ? 'Weighted Best Line' : 'Best Line Found'}{' '}
+                  {maxProbResult.bestProbPct.toFixed(1)}%
                 </span>
                 {!hasCustomWeights && (() => {
                   const ddHigh = maxProbResult.ddWinPct;
@@ -1235,8 +1236,8 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                       }
                     >
                       {isExact
-                        ? `DD ${ddHigh.toFixed(1)}%`
-                        : `DD ${ddLow.toFixed(1)}–${ddHigh.toFixed(1)}%`}
+                        ? `Double-Dummy Ceiling ${ddHigh.toFixed(1)}%`
+                        : `Double-Dummy Ceiling ${ddLow.toFixed(1)}–${ddHigh.toFixed(1)}%`}
                     </span>
                   );
                 })()}
@@ -1394,7 +1395,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                   <span className="mp-sd-badge">
                     {activeDeal.isSureTricks
                       ? '100% SURE'
-                      : `SD ${activeDeal.bestLine.probPct.toFixed(1)}%`}
+                      : `Best Line Found ${activeDeal.bestLine.probPct.toFixed(1)}%`}
                   </span>
                   {(() => {
                     const ddHigh = activeDeal.ddWinPct;
@@ -1413,8 +1414,8 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                         }
                       >
                         {isExact
-                          ? `DD ${ddHigh.toFixed(1)}%`
-                          : `DD ${ddLow.toFixed(1)}–${ddHigh.toFixed(1)}%`}
+                          ? `Double-Dummy Ceiling ${ddHigh.toFixed(1)}%`
+                          : `Double-Dummy Ceiling ${ddLow.toFixed(1)}–${ddHigh.toFixed(1)}%`}
                       </span>
                     );
                   })()}
