@@ -17656,4 +17656,373 @@ mod tests {
         }
         assert_eq!(tested, 25);
     }
+
+    fn hand(s: &str) -> [SuitMask; 4] {
+        crate::parse_hand(s).unwrap()
+    }
+
+    /// Regression test (Bug #1): `build_state_with_explicit_pins` must not return `None` when
+    /// pinning `extra_e` cards (e.g. `♣J, ♣T`) triggers `propagate_forced_pins` and auto-pins
+    /// `extra_w` (`♣8`) before the `extra_w` loop runs.
+    #[test]
+    fn test_regression_build_state_with_explicit_pins_already_forced_card() {
+        let prob = DealProblem {
+            north: hand("...765"),
+            south: hand("...AK9"),
+            opp_cards: hand("AKQ...JT8"),
+            trump: Some(Suit::Clubs),
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: Some(vec![[1, 0, 0, 2]]), // ♣ 2-1: pinning ♣JT to East auto-pins ♣8 to West!
+        };
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+        let extra_e = hand("...JT");
+        let extra_w = hand("...8");
+        let built = build_state_with_explicit_pins(&root, &ctx, root.valid_shapes, &extra_e, &extra_w)
+            .expect("already-forced card ♣8 in West must not cause build_state_with_explicit_pins to return None");
+        assert_eq!(built.pinned_e[3] & extra_e[3], extra_e[3]);
+        assert_eq!(built.pinned_w[3] & extra_w[3], extra_w[3]);
+        assert!(count_layouts(&built, &ctx) > 0);
+    }
+
+    /// Regression test (Bug #2): Stage 5 Pass 5b trump tail top-up must test the lowest floating
+    /// card in a short (`<= 4`) trump suit (`♣8 in West` out of `♣JT8`), capturing overruff-avoidance
+    /// tail layouts that top-2-honors-only (`♣J`, `♣T`) cannot express as a single card pin.
+    #[test]
+    fn test_regression_stage5_trump_tail_topup_lowest_floating_trump() {
+        // Exact 2-shape setup: East has 4 cards (♠2 led); Opp has ♠A2 ♥432 ♣JT8 (8 cards).
+        // Shape 1: East [1, 1, 0, 2] -> West has ♠A (must follow ♠2!) -> ♣9 wins all 9 layouts unpinned.
+        // Shape 2: East [2, 0, 0, 2] -> West is VOID in ♠, has 1 club -> ♣9 wins iff West has ♣8 (1/3 = 1 layout)!
+        let prob2 = DealProblem {
+            north: hand("..A.765"),
+            south: hand("...AK94"),
+            opp_cards: hand("A2.432..JT8"), // 2 spades (A, 2), 3 hearts (4,3,2), 3 clubs (J,T,8) = 8 cards
+            trump: Some(Suit::Clubs),
+            lead: Player::East,
+            pinned_east: hand("2..."),
+            pinned_west: [0; 4],
+            // Shape 1: East [1, 1, 0, 2] -> West has ♠A (must follow ♠2!) -> ♣9 wins all 9 layouts unpinned
+            // Shape 2: East [2, 0, 0, 2] -> West is VOID in ♠, has 1 club -> ♣9 wins iff West has ♣8 (1/3 = 1 layout)!
+            allowed_east_shapes: Some(vec![[1, 1, 0, 2], [2, 0, 0, 2]]),
+        };
+        let (ctx, root) = RootContext::build(&prob2).unwrap();
+        let state = root.apply_move(&ctx, Card::parse("S2").unwrap()).unwrap();
+        let total = count_layouts(&state, &ctx);
+        assert_eq!(total, 12); // 9 + 3
+
+        let cfg = SymbolicSuitPlayConfig {
+            max_splits: 64,
+            max_dp_tricks: 0, // Force leaf + Stage 5 path!
+            ..SymbolicSuitPlayConfig::default()
+        };
+        let res = solve_symbolic_suitplay(&state, &ctx, 4, &cfg);
+        // Exact ♣9 coverage = 9 (West follows ♠A) + 1 (West void in ♠ with singleton ♣8) = 10/12!
+        assert_eq!(
+            res.best_combination.layouts, 10,
+            "expected Stage 5 trump tail top-up to capture ♣8 in West (10/12), got {}/{}",
+            res.best_combination.layouts, total
+        );
+    }
+
+    /// Regression test (Bug #7): Deal #53 (`1NT` Berkowitz vs O Rimstedt, 7c, 792 layouts) must
+    /// NOT drop from `63.64%` (`504/792`) to `34.85%` (`276/792`) when given a full `dp_node_budget`
+    /// that completes DP without aborting (Stage 5 must evaluate Pass 5b on the unpinned challenger).
+    #[test]
+    fn test_regression_deal53_stage5_unpinned_challenger_monotonic() {
+        let mut prob = DealProblem::full_deal(
+            hand("AQT7.A95.862.963"),
+            hand("3.KT63.T9753.AQJ"),
+            None,
+            Player::West,
+        );
+        for cs in ["C2", "CT", "DA", "DK", "H2", "S6"] {
+            let c = Card::parse(cs).unwrap();
+            prob.pinned_east[c.suit_idx()] |= c.bit();
+        }
+        for cs in ["C4", "C5", "CK", "D4", "DJ", "HQ"] {
+            let c = Card::parse(cs).unwrap();
+            prob.pinned_west[c.suit_idx()] |= c.bit();
+        }
+        let (ctx, mut state) = RootContext::build(&prob).unwrap();
+        for cs in [
+            "C5", "C3", "CT", "CQ", "DT", "D4", "D2", "DK", "C2", "CJ", "CK", "C6",
+            "C4", "C9", "S6", "CA", "D9", "DJ", "D6", "DA", "H2", "H3", "HQ", "HA",
+        ] {
+            state = state.apply_move(&ctx, Card::parse(cs).unwrap()).unwrap();
+        }
+        let cfg = SymbolicSuitPlayConfig {
+            root_sure_tricks_budget: Some(400_000),
+            max_splits: 256,
+            dd_win_node_budget: 250_000,
+            dd_dead_node_budget: 120_000,
+            dd_time_budget: None,
+            flatten_time_budget: None,
+            max_regions: None,
+            dp_leaf_node_budget: 250_000,
+            dp_node_budget: 40_000_000,
+            dp_time_budget: None,
+            max_front_size: 24,
+            max_dp_tricks: u8::MAX,
+            tt_mb: 16,
+        };
+        let res = solve_symbolic_suitplay_anytime(&state, &ctx, 8, &cfg, |_, _, _| {});
+        assert_eq!(res.total_layouts, 792);
+        assert!(
+            res.best_combination.layouts >= 504,
+            "Deal #53 regressed below 504/792 (63.64%): got {}/792 ({:.2}%)",
+            res.best_combination.layouts,
+            res.best_combination.prob_pct
+        );
+        let dd_ceil = res.total_layouts.saturating_sub(res.dd_dead_layouts);
+        assert!(res.best_combination.layouts <= dd_ceil);
+    }
+
+    /// Regression test (Bug #8): Anytime Round-1 seed before `u8::MAX` full DP prevents
+    /// abort collapse on 8-card deals (Deal #82) and tiny-layout 9–10c deals (Deal #86).
+    #[test]
+    fn test_regression_deal82_and_deal86_round1_seed_prevents_abort_collapse() {
+        // Deal #82 (8c 4♥, 330 layouts, target 9)
+        let mut prob82 = DealProblem::full_deal(
+            hand("632.AQ98.AQ98.54"),
+            hand("K8.KJ73.K43.KQ98"),
+            Some(Suit::Hearts),
+            Player::West,
+        );
+        for cs in ["C2", "H2", "S4", "SA", "ST"] {
+            let c = Card::parse(cs).unwrap();
+            prob82.pinned_east[c.suit_idx()] |= c.bit();
+        }
+        for cs in ["C6", "CA", "D2", "S7", "SJ", "SQ"] {
+            let c = Card::parse(cs).unwrap();
+            prob82.pinned_west[c.suit_idx()] |= c.bit();
+        }
+        let (ctx82, mut st82) = RootContext::build(&prob82).unwrap();
+        for cs in [
+            "SQ", "S2", "SA", "S8", "S4", "SK", "S7", "S3", "H3", "C6", "HA", "H2",
+            "C4", "C2", "CK", "CA", "SJ", "S6", "ST", "H7", "D3", "D2",
+        ] {
+            st82 = st82.apply_move(&ctx82, Card::parse(cs).unwrap()).unwrap();
+        }
+        let tight_cfg = SymbolicSuitPlayConfig {
+            root_sure_tricks_budget: Some(300_000),
+            max_splits: 128,
+            dd_win_node_budget: 250_000,
+            dd_dead_node_budget: 120_000,
+            dd_time_budget: None,
+            flatten_time_budget: None,
+            max_regions: None,
+            dp_leaf_node_budget: 250_000,
+            dp_node_budget: 1_500_000,
+            dp_time_budget: None,
+            max_front_size: 24,
+            max_dp_tricks: u8::MAX,
+            tt_mb: 8,
+        };
+        let res82 = solve_symbolic_suitplay_anytime(&st82, &ctx82, 9, &tight_cfg, |_, _, _| {});
+        assert!(
+            res82.best_combination.layouts >= 280,
+            "Deal #82 collapsed on tight budget: got {}/{} ({:.2}%)",
+            res82.best_combination.layouts,
+            res82.total_layouts,
+            res82.best_combination.prob_pct
+        );
+
+        // Deal #86 (10c 3♠, 286 layouts, target 9)
+        let mut prob86 = DealProblem::full_deal(
+            hand("AQ7.T432.KQ5.Q93"),
+            hand("J8652.9.A6.A8762"),
+            Some(Suit::Spades),
+            Player::West,
+        );
+        for cs in ["DJ", "HA", "HK"] {
+            let c = Card::parse(cs).unwrap();
+            prob86.pinned_east[c.suit_idx()] |= c.bit();
+        }
+        for cs in ["H5", "HQ", "S3"] {
+            let c = Card::parse(cs).unwrap();
+            prob86.pinned_west[c.suit_idx()] |= c.bit();
+        }
+        let (ctx86, mut st86) = RootContext::build(&prob86).unwrap();
+        for cs in [
+            "HQ", "H2", "HA", "H9", "DJ", "DA", "S3", "D5", "H5", "H3", "HK", "S2",
+        ] {
+            st86 = st86.apply_move(&ctx86, Card::parse(cs).unwrap()).unwrap();
+        }
+        let res86 = solve_symbolic_suitplay_anytime(&st86, &ctx86, 9, &tight_cfg, |_, _, _| {});
+        assert!(
+            res86.best_combination.layouts >= 124,
+            "Deal #86 collapsed to 0% on tight budget: got {}/{} ({:.2}%)",
+            res86.best_combination.layouts,
+            res86.total_layouts,
+            res86.best_combination.prob_pct
+        );
+    }
+
+    /// Regression test (Bugs #9 & #12): Anytime snapshots must be monotonically non-decreasing
+    /// and must NEVER emit tentative `alt_combinations` while `is_refining == true`.
+    #[test]
+    fn test_regression_anytime_snapshots_monotonic_and_no_tentative_alts() {
+        // Use Deal #82 (8c, 330 layouts -> runs Round 1 seed + Round 2 exact, fast!)
+        let mut prob = DealProblem::full_deal(
+            hand("632.AQ98.AQ98.54"),
+            hand("K8.KJ73.K43.KQ98"),
+            Some(Suit::Hearts),
+            Player::West,
+        );
+        for cs in ["C2", "H2", "S4", "SA", "ST"] {
+            let c = Card::parse(cs).unwrap();
+            prob.pinned_east[c.suit_idx()] |= c.bit();
+        }
+        for cs in ["C6", "CA", "D2", "S7", "SJ", "SQ"] {
+            let c = Card::parse(cs).unwrap();
+            prob.pinned_west[c.suit_idx()] |= c.bit();
+        }
+        let (ctx, mut state) = RootContext::build(&prob).unwrap();
+        for cs in [
+            "SQ", "S2", "SA", "S8", "S4", "SK", "S7", "S3", "H3", "C6", "HA", "H2",
+            "C4", "C2", "CK", "CA", "SJ", "S6", "ST", "H7", "D3", "D2",
+        ] {
+            state = state.apply_move(&ctx, Card::parse(cs).unwrap()).unwrap();
+        }
+        let cfg = SymbolicSuitPlayConfig {
+            max_splits: 128,
+            dp_node_budget: 2_000_000,
+            dp_leaf_node_budget: 250_000,
+            tt_mb: 8,
+            ..SymbolicSuitPlayConfig::default()
+        };
+        let mut prev_layouts = 0u128;
+        let final_res = solve_symbolic_suitplay_anytime(&state, &ctx, 9, &cfg, |snap, is_ref, _| {
+            assert!(
+                snap.best_combination.layouts >= prev_layouts,
+                "anytime snapshot regressed: {} < {}",
+                snap.best_combination.layouts,
+                prev_layouts
+            );
+            prev_layouts = snap.best_combination.layouts;
+            if is_ref {
+                assert!(
+                    snap.alt_combinations.is_empty(),
+                    "intermediate refining snapshot must not emit tentative alt_combinations"
+                );
+            }
+        });
+        assert!(final_res.best_combination.layouts >= prev_layouts);
+    }
+
+    /// Regression test (Bug #10): Forced-pin shapes (e.g. `3-0` trump break where all 3 opponent
+    /// trumps are auto-pinned to East/West) must merge with `2-1` and `1-2` unpinned shapes into
+    /// a single 100% strategy instead of shattering into isolated pin groups.
+    #[test]
+    fn test_regression_forced_pin_3_0_shape_merges_with_unpinned_shapes() {
+        // 4-card spade contract, target 4: N=♠543 ♥A, S=♠AKQ2; Opp=♠JT8 ♥K7654 (8 cards).
+        // Spades can split 3-0, 2-1, 1-2, 0-3. Cashing ♠A, ♠K, ♠Q, ♥A wins 100% across all splits!
+        let prob = DealProblem {
+            north: hand("543.A.."),
+            south: hand("AKQ2..."),
+            opp_cards: hand("JT8.K7654.."),
+            trump: Some(Suit::Spades),
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+        let cfg = SymbolicSuitPlayConfig {
+            max_splits: 64,
+            max_dp_tricks: 0,
+            ..SymbolicSuitPlayConfig::default()
+        };
+        let res = solve_symbolic_suitplay(&root, &ctx, 4, &cfg);
+        assert_eq!(
+            res.best_combination.layouts, res.total_layouts,
+            "expected 100% across 3-0/2-1/1-2/0-3 trump breaks, got {}/{}",
+            res.best_combination.layouts, res.total_layouts
+        );
+    }
+
+    /// Regression test (Bug #11): Same-shape 2-pin-diff combined chance (`♠K in West OR ♥K in West`
+    /// on a single shape) must be combined via `can_make_union` in `sym_suitplay_leaf_front` to
+    /// reach `75%` instead of being capped at `50%`.
+    #[test]
+    fn test_regression_same_shape_combined_chance_can_make_union() {
+        // 5-card NT, single shape [2, 1, 2, 0], target 4:
+        // N: ♠AQ ♥AQ ♦2, S: ♠32 ♥32 ♦A; Opp: ♠K54 ♥K54 ♦K987.
+        // S leads ♠2 -> ♠Q: wins if ♠K in W (1/3) OR ♥K in W (2/3) = 7/9 = 77.78% (vs 66.67% alone)!
+        let prob2 = DealProblem {
+            north: hand("AQ.AQ.2."),
+            south: hand("32.32.A."),
+            opp_cards: hand("K54.K54.K987."),
+            trump: None,
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: Some(vec![[2, 1, 2, 0]]),
+        };
+        let (ctx, root) = RootContext::build(&prob2).unwrap();
+        let cfg = SymbolicSuitPlayConfig {
+            max_splits: 64,
+            max_dp_tricks: 0, // Test leaf-front combined-chance fallback directly!
+            ..SymbolicSuitPlayConfig::default()
+        };
+        let res = solve_symbolic_suitplay(&root, &ctx, 4, &cfg);
+        assert!(
+            res.best_combination.prob_pct >= 77.0,
+            "expected 77.78% combined finesse chance on single shape, got {:.2}%",
+            res.best_combination.prob_pct
+        );
+    }
+
+    /// Regression test (Bug #5 integration): Deal #62 (`4♠` Kristensen vs Santoso, 8c, 12,870 layouts)
+    /// previously burned 1,024 splits leaving 20.9% DD-unknown; with guided splitting + Covering-Set
+    /// defender search it must resolve to `0` unknown and `3,003` DD-dead in `<= 64` splits.
+    #[test]
+    fn test_regression_deal62_guided_splitting_and_covering_set_zero_unknown() {
+        let mut prob = DealProblem::full_deal(
+            hand("AJ54.K9853.K8.J8"),
+            hand("KT987.AJ.A732.64"),
+            Some(Suit::Spades),
+            Player::West,
+        );
+        for cs in ["D5", "H2", "H6", "S2", "S3"] {
+            let c = Card::parse(cs).unwrap();
+            prob.pinned_east[c.suit_idx()] |= c.bit();
+        }
+        for cs in ["DJ", "H4", "HT", "S6", "SQ"] {
+            let c = Card::parse(cs).unwrap();
+            prob.pinned_west[c.suit_idx()] |= c.bit();
+        }
+        let (ctx, mut state) = RootContext::build(&prob).unwrap();
+        for cs in [
+            "DJ", "D8", "D5", "DA", "SK", "S6", "S4", "S2", "ST", "SQ", "SA", "S3",
+            "H3", "H2", "HA", "H4", "HJ", "HT", "HK", "H6",
+        ] {
+            state = state.apply_move(&ctx, Card::parse(cs).unwrap()).unwrap();
+        }
+        let cfg = SymbolicSuitPlayConfig {
+            root_sure_tricks_budget: Some(400_000),
+            max_splits: 64,
+            dd_win_node_budget: 350_000,
+            dd_dead_node_budget: 200_000,
+            dd_time_budget: None,
+            flatten_time_budget: None,
+            max_regions: None,
+            dp_leaf_node_budget: 250_000,
+            dp_node_budget: 4_000_000,
+            dp_time_budget: None,
+            max_front_size: 24,
+            max_dp_tricks: 0, // Fast Stage 1 check
+            tt_mb: 8,
+        };
+        let res = solve_symbolic_suitplay(&state, &ctx, 13, &cfg);
+        assert_eq!(res.total_layouts, 12_870);
+        assert_eq!(
+            res.dd_unknown_layouts, 0,
+            "Deal #62 should resolve to 0 unknown within 64 splits (used {} splits)",
+            res.dd_splits_used
+        );
+        assert_eq!(res.dd_dead_layouts, 3_003);
+        assert!(res.dd_splits_used <= 64);
+    }
 }

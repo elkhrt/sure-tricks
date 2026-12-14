@@ -3677,4 +3677,158 @@ mod tests {
         }
         assert_eq!(exact_count, 40, "all 40 small deals should partition exactly");
     }
+
+    /// Regression test (Bug #6): On a single-shape region (`n_shapes == 1`), `split_dd_region`
+    /// previously preferred ANY barrier-isolated low spot card (`rank < 8`) over touching honors
+    /// (`rank >= 8`). It must split on an honor (`rank >= 8`) first.
+    #[test]
+    fn test_regression_split_dd_region_prefers_honors_over_isolated_spot_on_single_shape() {
+        // 4-card NT, single shape [2, 1, 1, 0]:
+        // Spades: N=A2, S=34, Opp=KQ (touching honors, rank >= 8)
+        // Hearts: N=5,  S=6,  Opp=87 (spots)
+        // Diamonds: N=A, S=K, Opp=53 (isolated spot ♦5 separated by ♦4? Make ♦4 isolated between N=♦5 and S=♦3)
+        let prob = DealProblem {
+            north: hand("A2.A.5."),
+            south: hand("34.K.3."),
+            opp_cards: hand("KQ.76.42.98"),
+            trump: None,
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: Some(vec![[1, 1, 1, 1]]),
+        };
+        let (ctx, state) = RootContext::build(&prob).unwrap();
+        assert_eq!(state.valid_shapes.iter_ones().count(), 1);
+        let (pred, left, right) = split_dd_region(&state, &ctx).expect("should split");
+        assert!(count_layouts(&left, &ctx) > 0 && count_layouts(&right, &ctx) > 0);
+        match pred {
+            DdSplitPred::CardInEast(c) => {
+                assert!(
+                    c.rank() >= 8,
+                    "expected honor split (rank >= 8), got spot card {:?}",
+                    c
+                );
+            }
+            other => panic!("expected CardInEast honor split on single shape, got {:?}", other),
+        }
+    }
+
+    /// Regression test (Bug #3): Covering-Set defender search must respect `partner_can_compare`
+    /// on touching floating runs when `trick_len <= 1` (never falsely certifying a DD-makeable
+    /// region as DD-dead by collapsing `{top, bottom}` of a floating run).
+    #[test]
+    fn test_regression_covering_set_partner_can_compare_soundness() {
+        // 4-card NT where NS leads a low spade and EW holds a 3-card touching floating run `♠QJT`.
+        // Depending on whether 2nd hand plays high or low from `♠QJT`, partner can overtake or duck.
+        let prob = DealProblem {
+            north: hand("A2.A2.."),
+            south: hand("K3.K3.."),
+            opp_cards: hand("QJT4.QJT4.."),
+            trump: None,
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: Some(vec![[2, 2, 0, 0]]),
+        };
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+        // Play South's ♠3 so `trick_len == 1` and West (defender) is on play with `partner_can_compare == true`.
+        let mid = root.apply_move(&ctx, Card::parse("S3").unwrap()).unwrap();
+        let mut dd_solver = DdSolver::new(2);
+        let layouts = enumerate_concrete_layouts_exact(&mid, &ctx, 200);
+        for target in 1..=4u8 {
+            let any_dd_win = layouts.iter().any(|&(e, w)| {
+                let dd = DdState::from_concrete(&mid, &ctx, e, w);
+                dd_solver.reset_search_limits(None);
+                dd_solver.can_make_full(&dd, target).0
+            });
+            let (can_ever, ab) = can_ever_make_fast(&mid, &ctx, target, 50_000, &mut dd_solver);
+            if any_dd_win {
+                assert!(
+                    can_ever || ab,
+                    "soundness violation at target {}: true DD win exists but can_ever_make_fast returned (false, false)",
+                    target
+                );
+            }
+        }
+    }
+
+    /// Regression test (Bug #4): O(1) universal side-suit guarded-winner loser bound
+    /// (`universal_ew_wins_sidesuit_on_runout`) must certify runout dead regions in O(1)
+    /// and must NOT fire when `need_rem < rem` or when partner can discard the suit.
+    #[test]
+    fn test_regression_universal_sidesuit_guarded_winner_positive_and_negative() {
+        // Positive case (mirrors Deal #2 ♦ 0-3): 4-card club contract, need ALL 4 tricks.
+        // N: ♦J87 ♣3, S: ♦AKT ♣A, West pinned ♦Q65 (all 3 diamonds), East void in diamonds.
+        let prob_pos = DealProblem {
+            north: hand("..J87.3"),
+            south: hand("..AKT.A"),
+            opp_cards: hand("AK.AK.Q65.K"),
+            trump: Some(Suit::Clubs),
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: hand("..Q65."),
+            allowed_east_shapes: Some(vec![[2, 2, 0, 0], [2, 1, 0, 1], [1, 2, 0, 1]]),
+        };
+        let (ctx_pos, st_pos) = RootContext::build(&prob_pos).unwrap();
+        assert!(
+            universal_ew_wins_sidesuit_on_runout(&st_pos, &ctx_pos, 4, 4),
+            "expected O(1) side-suit bound to certify ♦Q65 guarded winner on 4/4 runout"
+        );
+        // Must NOT fire when `need_rem < rem` (3/4 tricks allowed to lose 1 diamond)
+        assert!(
+            !universal_ew_wins_sidesuit_on_runout(&st_pos, &ctx_pos, 4, 3),
+            "side-suit runout bound must not fire when need_rem < rem"
+        );
+        let mut dd_solver = DdSolver::new(2);
+        let (can_ever, ab) = can_ever_make_fast(&st_pos, &ctx_pos, 4, 1_000, &mut dd_solver);
+        assert!(!ab && !can_ever, "can_ever_make_fast must prove 4/4 dead in O(1)");
+
+        // Negative soundness case: H (South) has a longer non-diamond suit than P (North),
+        // so North could discard diamonds on South's spades and ruff West's ♦Q!
+        let prob_neg = DealProblem {
+            north: hand("..J87.3"),
+            south: hand("A..AKT."),
+            opp_cards: hand("KJ.AK.Q65.K"),
+            trump: Some(Suit::Clubs),
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: hand("..Q65."),
+            allowed_east_shapes: Some(vec![[1, 2, 0, 1]]),
+        };
+        let (ctx_neg, st_neg) = RootContext::build(&prob_neg).unwrap();
+        assert!(
+            !universal_ew_wins_sidesuit_on_runout(&st_neg, &ctx_neg, 4, 4),
+            "must NOT fire when H has a longer non-♦ suit than P (P can pitch ♦ and ruff)"
+        );
+    }
+
+    /// Regression test (Bug #5): Covering-Set defender search + universal trump-loser bound
+    /// must certify a 100%-DD-dead region with pinned high cards + floating spots as dead
+    /// (previously returned false-positive `(true, false)` by forcing defenders to pitch Aces).
+    #[test]
+    fn test_regression_covering_set_certifies_dead_region_with_pinned_aces_and_floating_spots() {
+        // 5-card trump (♠) endgame, target = 5 (need all 5).
+        // West has pinned ♦A + ♣A and 3 floating heart spots; NS has no diamonds/clubs to ruff
+        // West's ♦A when East leads or NS has to surrender a trump/side trick.
+        // Simpler: 4-card trump (♠), NS has ♠AK, ♥AK; EW has pinned ♠Q, ♠J in East (2 trumps)
+        // plus floating spots -> East's ♠QJ vs NS's ♠AK still loses 0 trumps, so give East ♠QJ9
+        // (3 trumps vs NS ♠AK = 1 unavoidable trump loser!).
+        let prob = DealProblem {
+            north: hand("A2.AK.."),
+            south: hand("K3.Q2.."),
+            opp_cards: hand("QJ9.J9876.."),
+            trump: Some(Suit::Spades),
+            lead: Player::South,
+            pinned_east: hand("QJ9..."),
+            pinned_west: [0; 4],
+            allowed_east_shapes: Some(vec![[3, 1, 0, 0]]),
+        };
+        let (ctx, state) = RootContext::build(&prob).unwrap();
+        let mut dd_solver = DdSolver::new(2);
+        let (can_ever, ab) = can_ever_make_fast(&state, &ctx, 4, 5_000, &mut dd_solver);
+        assert!(
+            !ab && !can_ever,
+            "expected universal trump-loser + covering-set to certify 4/4 dead"
+        );
+    }
 }
