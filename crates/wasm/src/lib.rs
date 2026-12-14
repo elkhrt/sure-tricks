@@ -1224,8 +1224,8 @@ fn solve_max_prob_inner(
     let cfg = SymbolicSuitPlayConfig {
         root_sure_tricks_budget: Some(if is_large { 600_000 } else { 400_000 }),
         max_splits: req.max_splits.unwrap_or(if cards_left >= 10 { 192 } else { 256 }),
-        dd_win_node_budget: 350_000,
-        dd_dead_node_budget: 180_000,
+        dd_win_node_budget: if cards_left >= 10 { 1_000_000 } else { 400_000 },
+        dd_dead_node_budget: if cards_left >= 10 { 350_000 } else { 200_000 },
         dd_time_budget: None,
         flatten_time_budget: None,
         max_regions: None,
