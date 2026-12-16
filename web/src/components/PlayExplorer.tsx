@@ -273,6 +273,10 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
   // Auto-play optimal defense after a brief 380ms visual beat
   const autoPlayCard =
     autoDefense && isDefenseTurn && resultIsFresh && !isSolving && bestMove ? bestMove : null;
+  // If Auto-Defense finished/aborted without a proven optimal card (e.g. node cap on a 13-card hand),
+  // hand control back to the user via the manual defender tray instead of spinning forever.
+  const autoDefenseStalled =
+    autoDefense && isDefenseTurn && resultIsFresh && !isSolving && !bestMove;
 
   useEffect(() => {
     if (!autoPlayCard) return;
@@ -525,6 +529,9 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
       if (autoPlayCard && bestMoveDisp) {
         return `${PLAYER_SHORT[activePlayer]} plays ${bestMoveDisp.symbol}${bestMoveDisp.rank}`;
       }
+      if (autoDefenseStalled) {
+        return `${PLAYER_SHORT[activePlayer]} to play · pick card below`;
+      }
       return `${PLAYER_SHORT[activePlayer]} thinking…`;
     }
     return `${PLAYER_SHORT[activePlayer]} to play`;
@@ -535,6 +542,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
     activePlayer,
     autoDefense,
     autoPlayCard,
+    autoDefenseStalled,
     bestMoveDisp,
   ]);
 
@@ -1209,7 +1217,7 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
               </span>
             ) : (
               <span className={`status-pill ${declTurn ? 'declarer' : 'defense'}`}>
-                {isDefenseTurn && autoDefense && !autoPlayCard ? (
+                {isDefenseTurn && autoDefense && !autoPlayCard && !autoDefenseStalled ? (
                   <Loader2 size={11} className="spin" />
                 ) : (
                   <span className="turn-pulse-dot" />
@@ -1221,8 +1229,8 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
             )}
           </div>
 
-          {/* Manual Defender Play Tray (shown when awaiting opening lead, or when Auto-Defense is OFF) */}
-          {(awaitingOpeningLead || (isDefenseTurn && !autoDefense)) && (
+          {/* Manual Defender Play Tray (shown when awaiting opening lead, Auto-Defense is OFF, or Auto-Defense hit budget limit) */}
+          {(awaitingOpeningLead || (isDefenseTurn && (!autoDefense || autoDefenseStalled))) && (
             <div
               className="defender-tray"
               aria-label={`${PLAYER_SHORT[activePlayer]} defense play tray`}
@@ -1233,10 +1241,12 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                   <span>
                     {awaitingOpeningLead
                       ? `${PLAYER_SHORT[activePlayer]} Opening Lead`
-                      : `${PLAYER_SHORT[activePlayer]} Defense`}
+                      : autoDefenseStalled
+                        ? `${PLAYER_SHORT[activePlayer]} Defense (budget limit · pick card)`
+                        : `${PLAYER_SHORT[activePlayer]} Defense`}
                   </span>
                 </div>
-                {!awaitingOpeningLead && (
+                {!awaitingOpeningLead && !autoDefenseStalled && (
                   <button
                     type="button"
                     className="btn-best-defense"
