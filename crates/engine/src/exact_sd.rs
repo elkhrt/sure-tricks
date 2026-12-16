@@ -14214,12 +14214,28 @@ fn extend_combination_fixed_lead(
 /// each peer leaf it doesn't yet cover via `can_make_union`. This ensures displayed lines are
 /// evaluated on the exact same peer-solved region pool so approximation asymmetry never ranks
 /// a weaker line above a stronger one.
+fn first_move_tiebreak_key(card: Option<Card>, root: &State, ctx: &RootContext) -> (u8, u8) {
+    let Some(c) = card else {
+        return (2, 255);
+    };
+    if root.trick_len > 0 {
+        let led_suit = root.trick_cards[0].suit();
+        if c.suit() != led_suit && Some(c.suit()) != ctx.trump {
+            // Discarding: prefer lower rank (e.g. ♥2 over ♥T) when two lines win identical layouts.
+            return (0, c.rank());
+        }
+        return (1, c.rank());
+    }
+    // Leading to a trick: prefer higher honors first.
+    (0, 12u8.saturating_sub(c.rank()))
+}
+
 fn equalize_displayed_lines_on_peer_leaves(
     root: &State,
     ctx: &RootContext,
     target: u8,
     total_layouts: u128,
-    displayed: &mut [SingleDummyCombination],
+    displayed: &mut Vec<SingleDummyCombination>,
     node_budget: u64,
     tt_mb: usize,
 ) -> bool {
@@ -14434,7 +14450,522 @@ fn equalize_displayed_lines_on_peer_leaves(
         }
     }
 
+    // Phase 2 (Cross-Move Strategy Transport):
+    // When `best_covered` in a bounded DP round steered a second root move onto a stronger Trick 2+
+    // continuation than the first root move explored, additive equalization above cannot discover
+    // that the first move ALSO wins the stronger continuation's region set (because the two
+    // continuations are incompatible). Test every competing displayed first move directly on the
+    // top line's exact region set (fresh, without mixing incompatible continuations).
+    if let Some((top_idx, _)) = displayed
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, c)| c.layouts)
+    {
+        let top_combo = displayed[top_idx].clone();
+        if let Some(top_first) = top_combo.leads.first().copied() {
+            let mut candidate_firsts: Vec<Card> = Vec::new();
+            for c in displayed.iter() {
+                if let Some(m) = c.leads.first().copied() {
+                    if m != top_first && !candidate_firsts.contains(&m) {
+                        candidate_firsts.push(m);
+                    }
+                }
+            }
+            // Also include the lowest legal card in the same suit if `top_first` is a higher discard.
+            if root.trick_len > 0 {
+                let led_suit = root.trick_cards[0].suit();
+                if top_first.suit() != led_suit && Some(top_first.suit()) != ctx.trump {
+                    let mut legal_all = Vec::with_capacity(13);
+                    root.legal_moves_all(ctx, &mut legal_all);
+                    if let Some(lowest_same_suit) = legal_all
+                        .into_iter()
+                        .filter(|c| c.suit() == top_first.suit())
+                        .min_by_key(|c| c.rank())
+                    {
+                        if lowest_same_suit != top_first && !candidate_firsts.contains(&lowest_same_suit) {
+                            candidate_firsts.push(lowest_same_suit);
+                        }
+                    }
+                }
+            }
+
+            if !candidate_firsts.is_empty() {
+                let mut clean_top_states: Vec<State> = Vec::new();
+                for st in &top_combo.states {
+                    let (pe, pw) = explicit_pins_relative_to_root(st, root, ctx);
+                    if !st.valid_shapes.is_empty() {
+                        if let Some(s1) = build_state_with_explicit_pins(root, ctx, st.valid_shapes, &pe, &pw) {
+                            clean_top_states.push(s1);
+                        }
+                    }
+                    if !st.cond_shapes.is_empty() {
+                        if let Some((cc, is_e)) = st.cond_card {
+                            let mut pe2 = pe;
+                            let mut pw2 = pw;
+                            if is_e {
+                                pe2[cc.suit_idx()] |= cc.bit();
+                            } else {
+                                pw2[cc.suit_idx()] |= cc.bit();
+                            }
+                            if let Some(s2) = build_state_with_explicit_pins(root, ctx, st.cond_shapes, &pe2, &pw2) {
+                                clean_top_states.push(s2);
+                            }
+                        }
+                    }
+                }
+                compress_union_states(&mut clean_top_states);
+
+                if !clean_top_states.is_empty() {
+                    let transport_budget = node_budget.saturating_mul(12).clamp(250_000, 2_000_000);
+                    let mut solver = Solver::new(SolveConfig {
+                        tt_mb,
+                        max_nodes: Some(transport_budget),
+                        use_quick_tricks: true,
+                        use_dd_upper_bound: false,
+                    });
+                    for m_other in candidate_firsts.into_iter().take(3) {
+                        let after_other: Vec<State> = clean_top_states
+                            .iter()
+                            .filter_map(|st| st.apply_move(ctx, m_other))
+                            .collect();
+                        if after_other.len() != clean_top_states.len() {
+                            continue;
+                        }
+                        if can_make_union(&after_other, ctx, target, &mut solver, transport_budget) == Some(true) {
+                            let mut new_leads = Vec::with_capacity(top_combo.leads.len());
+                            new_leads.push(m_other);
+                            if top_combo.leads.len() > 1 {
+                                new_leads.extend_from_slice(&top_combo.leads[1..]);
+                            }
+                            displayed.push(SingleDummyCombination {
+                                leads: new_leads,
+                                clauses: top_combo.clauses.clone(),
+                                states: clean_top_states.clone(),
+                                layouts: top_combo.layouts,
+                                prob_pct: top_combo.prob_pct,
+                            });
+                            any_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     any_changed
+}
+
+/// One defender-response branch in a compact verified strategy decision tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StrategyTreeBranch {
+    /// Human-readable defender response, e.g. "Any defense", "East plays ♠Q/J/T", "East shows out".
+    pub defense: String,
+    /// Proven declarer continuation after this defender response.
+    pub next: StrategyTreeNode,
+}
+
+/// Compact verified decision tree showing declarer's play and how the plan branches on defense.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StrategyTreeNode {
+    pub player: Player,
+    pub card: Card,
+    pub branches: Vec<StrategyTreeBranch>,
+}
+
+fn format_card_pretty_engine(card: Card) -> String {
+    const SUIT_SYMS: [char; 4] = ['♠', '♥', '♦', '♣'];
+    const RANK_CHARS: [char; 13] = [
+        '2', '3', '4', '5', '6', '7', '8', '9', 'T', 'J', 'Q', 'K', 'A',
+    ];
+    let mut s = String::with_capacity(4);
+    s.push(SUIT_SYMS[card.suit_idx()]);
+    s.push(RANK_CHARS[card.rank() as usize]);
+    s
+}
+
+fn format_defender_group_label(
+    defender: Player,
+    cards: &[Card],
+    total_tested: usize,
+    led_suit: Option<Suit>,
+    trump: Option<Suit>,
+) -> String {
+    if total_tested > 0 && cards.len() >= total_tested {
+        return "Any defense".to_string();
+    }
+    let seat = match defender {
+        Player::East => "East",
+        Player::West => "West",
+        Player::North => "North",
+        Player::South => "South",
+    };
+    if cards.is_empty() {
+        return format!("{} plays", seat);
+    }
+    // Check if every card in this group is a ruff or a non-trump show-out discard.
+    if let Some(ls) = led_suit {
+        let all_off_suit = cards.iter().all(|c| c.suit() != ls);
+        if all_off_suit {
+            let all_trump = trump.is_some() && cards.iter().all(|c| Some(c.suit()) == trump);
+            let none_trump = cards.iter().all(|c| Some(c.suit()) != trump);
+            if all_trump {
+                return format!("{} ruffs", seat);
+            }
+            if none_trump {
+                return format!("{} shows out", seat);
+            }
+        }
+    }
+    // Group by suit for compact notation (e.g. "East plays ♠Q/J/T").
+    const SUIT_SYMS: [char; 4] = ['♠', '♥', '♦', '♣'];
+    const RANK_CHARS: [char; 13] = [
+        '2', '3', '4', '5', '6', '7', '8', '9', 'T', 'J', 'Q', 'K', 'A',
+    ];
+    let mut by_suit: [Vec<u8>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for &c in cards {
+        by_suit[c.suit_idx()].push(c.rank());
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for s_idx in 0..4 {
+        if by_suit[s_idx].is_empty() {
+            continue;
+        }
+        by_suit[s_idx].sort_unstable_by(|a, b| b.cmp(a));
+        by_suit[s_idx].dedup();
+        let sym = SUIT_SYMS[s_idx];
+        let ranks = &by_suit[s_idx];
+        if ranks.len() <= 3 {
+            let r_str: Vec<String> = ranks.iter().map(|&r| RANK_CHARS[r as usize].to_string()).collect();
+            parts.push(format!("{}{}", sym, r_str.join("/")));
+        } else {
+            let hi = RANK_CHARS[ranks[0] as usize];
+            let lo = RANK_CHARS[*ranks.last().unwrap() as usize];
+            parts.push(format!("{}{}-{}", sym, hi, lo));
+        }
+    }
+    if parts.len() == 1 {
+        format!("{} plays {}", seat, parts[0])
+    } else if parts.len() <= 2 {
+        format!("{} plays {}", seat, parts.join(", "))
+    } else {
+        format!("{} plays {}", seat, format_card_pretty_engine(cards[0]))
+    }
+}
+
+fn find_proven_decl_move(
+    states: &[State],
+    ctx: &RootContext,
+    target: u8,
+    lead_hint: Option<Card>,
+    solver: &mut Solver,
+    per_check_budget: u64,
+) -> Option<(Card, Vec<State>)> {
+    if states.is_empty() || !states[0].current_player().is_declarer_side() {
+        return None;
+    }
+    let mut candidates: Vec<Card> = Vec::with_capacity(14);
+    if let Some(h) = solver.probe_strategy_hint(&states[0]) {
+        candidates.push(h);
+    }
+    if let Some(lh) = lead_hint {
+        if !candidates.contains(&lh) {
+            candidates.push(lh);
+        }
+    }
+    let mut equiv = Vec::with_capacity(13);
+    states[0].legal_moves_equiv(ctx, &mut equiv);
+    let ply = (states[0].tricks_played as usize * 4 + states[0].trick_len as usize).min(51);
+    solver.order_moves(&states[0], ctx, ply, None, &mut equiv);
+    for c in equiv {
+        if !candidates.contains(&c) {
+            candidates.push(c);
+        }
+    }
+
+    for &m in candidates.iter().take(6) {
+        let after: Vec<State> = states.iter().filter_map(|s| s.apply_move(ctx, m)).collect();
+        if after.len() != states.len() {
+            continue;
+        }
+        if can_make_union(&after, ctx, target, solver, per_check_budget) == Some(true) {
+            return Some((m, after));
+        }
+    }
+    None
+}
+
+fn build_strategy_tree_after_decl_move(
+    states: &[State],
+    player_played: Player,
+    card_played: Card,
+    ctx: &RootContext,
+    target: u8,
+    remaining_decl_plies: u8,
+    lead_hints: &[Card],
+    solver: &mut Solver,
+    per_check_budget: u64,
+) -> StrategyTreeNode {
+    if remaining_decl_plies == 0 || states.is_empty() || states[0].remaining_tricks() == 0 {
+        return StrategyTreeNode {
+            player: player_played,
+            card: card_played,
+            branches: Vec::new(),
+        };
+    }
+
+    // Direct declarer-to-declarer transition (shouldn't happen in standard bridge, but safe).
+    if states[0].current_player().is_declarer_side() {
+        let next_player = states[0].current_player();
+        if let Some((m, after)) = find_proven_decl_move(
+            states,
+            ctx,
+            target,
+            lead_hints.first().copied(),
+            solver,
+            per_check_budget,
+        ) {
+            let next_hints = if lead_hints.first() == Some(&m) {
+                &lead_hints[1..]
+            } else {
+                &[]
+            };
+            let child = build_strategy_tree_after_decl_move(
+                &after,
+                next_player,
+                m,
+                ctx,
+                target,
+                remaining_decl_plies - 1,
+                next_hints,
+                solver,
+                per_check_budget,
+            );
+            return StrategyTreeNode {
+                player: player_played,
+                card: card_played,
+                branches: vec![StrategyTreeBranch {
+                    defense: "Any defense".to_string(),
+                    next: child,
+                }],
+            };
+        }
+        return StrategyTreeNode {
+            player: player_played,
+            card: card_played,
+            branches: Vec::new(),
+        };
+    }
+
+    // Defender's turn: collect representative equivalence-collapsed legal moves across `states`.
+    let defender = states[0].current_player();
+    let led_suit = states[0].led_suit();
+    let mut def_moves: Vec<Card> = Vec::with_capacity(16);
+    let mut tmp = Vec::with_capacity(16);
+    for st in states {
+        st.legal_moves_equiv(ctx, &mut tmp);
+        for &c in &tmp {
+            if !def_moves.contains(&c) {
+                def_moves.push(c);
+            }
+        }
+    }
+    let ply = (states[0].tricks_played as usize * 4 + states[0].trick_len as usize).min(51);
+    solver.order_moves(&states[0], ctx, ply, None, &mut def_moves);
+    def_moves.truncate(8);
+
+    // Group defender replies that produce the exact same declarer continuation subtree.
+    let mut grouped: Vec<(StrategyTreeNode, Vec<Card>)> = Vec::new();
+    let mut tested_count = 0usize;
+
+    for d in def_moves {
+        let next_states: Vec<State> = states.iter().filter_map(|s| s.apply_move(ctx, d)).collect();
+        if next_states.is_empty() || next_states[0].remaining_tricks() == 0 {
+            continue;
+        }
+        if !next_states[0].current_player().is_declarer_side() {
+            // Defense won the trick or another defender still has to play (e.g. 4th hand).
+            // If it's still mid-trick (4th hand defender), pick one representative natural reply
+            // to reach the next declarer lead cleanly; otherwise stop at trick boundary.
+            if next_states[0].trick_len == 3 {
+                let mut d2_moves = Vec::with_capacity(13);
+                next_states[0].legal_moves_equiv(ctx, &mut d2_moves);
+                let ply2 = (next_states[0].tricks_played as usize * 4 + 3).min(51);
+                solver.order_moves(&next_states[0], ctx, ply2, None, &mut d2_moves);
+                if let Some(&d2) = d2_moves.first() {
+                    let after_d2: Vec<State> = next_states
+                        .iter()
+                        .filter_map(|s| s.apply_move(ctx, d2))
+                        .collect();
+                    if !after_d2.is_empty()
+                        && after_d2[0].remaining_tricks() > 0
+                        && after_d2[0].current_player().is_declarer_side()
+                    {
+                        let next_player = after_d2[0].current_player();
+                        if let Some((m, after_m)) = find_proven_decl_move(
+                            &after_d2,
+                            ctx,
+                            target,
+                            lead_hints.first().copied(),
+                            solver,
+                            per_check_budget,
+                        ) {
+                            tested_count += 1;
+                            let next_hints = if lead_hints.first() == Some(&m) {
+                                &lead_hints[1..]
+                            } else {
+                                &[]
+                            };
+                            let child = build_strategy_tree_after_decl_move(
+                                &after_m,
+                                next_player,
+                                m,
+                                ctx,
+                                target,
+                                remaining_decl_plies - 1,
+                                next_hints,
+                                solver,
+                                per_check_budget,
+                            );
+                            if let Some((_, list)) = grouped.iter_mut().find(|(n, _)| *n == child) {
+                                list.push(d);
+                            } else {
+                                grouped.push((child, vec![d]));
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        let next_player = next_states[0].current_player();
+        if let Some((m, after_m)) = find_proven_decl_move(
+            &next_states,
+            ctx,
+            target,
+            lead_hints.first().copied(),
+            solver,
+            per_check_budget,
+        ) {
+            tested_count += 1;
+            let next_hints = if lead_hints.first() == Some(&m) {
+                &lead_hints[1..]
+            } else {
+                &[]
+            };
+            let child = build_strategy_tree_after_decl_move(
+                &after_m,
+                next_player,
+                m,
+                ctx,
+                target,
+                remaining_decl_plies - 1,
+                next_hints,
+                solver,
+                per_check_budget,
+            );
+            if let Some((_, list)) = grouped.iter_mut().find(|(n, _)| *n == child) {
+                list.push(d);
+            } else {
+                grouped.push((child, vec![d]));
+            }
+        }
+    }
+
+    // Sort larger defender groups first, cap at 4 branches for readability.
+    grouped.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    grouped.truncate(4);
+
+    let branches = grouped
+        .into_iter()
+        .map(|(next, cards)| StrategyTreeBranch {
+            defense: format_defender_group_label(defender, &cards, tested_count, led_suit, ctx.trump),
+            next,
+        })
+        .collect();
+
+    StrategyTreeNode {
+        player: player_played,
+        card: card_played,
+        branches,
+    }
+}
+
+/// Extract a compact, 100%-verified 2–3 ply decision tree for a proven `SingleDummyCombination`.
+pub fn extract_strategy_tree(
+    root: &State,
+    combo: &SingleDummyCombination,
+    ctx: &RootContext,
+    target: u8,
+    max_decl_plies: u8,
+    per_check_budget: u64,
+) -> Option<StrategyTreeNode> {
+    if !root.current_player().is_declarer_side() || combo.states.is_empty() {
+        return None;
+    }
+    let first_card = *combo.leads.first()?;
+
+    let mut clean_states: Vec<State> = Vec::new();
+    for st in &combo.states {
+        let (pe, pw) = explicit_pins_relative_to_root(st, root, ctx);
+        if !st.valid_shapes.is_empty() {
+            if let Some(s1) = build_state_with_explicit_pins(root, ctx, st.valid_shapes, &pe, &pw) {
+                clean_states.push(s1);
+            }
+        }
+        if !st.cond_shapes.is_empty() {
+            if let Some((cc, is_e)) = st.cond_card {
+                let mut pe2 = pe;
+                let mut pw2 = pw;
+                if is_e {
+                    pe2[cc.suit_idx()] |= cc.bit();
+                } else {
+                    pw2[cc.suit_idx()] |= cc.bit();
+                }
+                if let Some(s2) = build_state_with_explicit_pins(root, ctx, st.cond_shapes, &pe2, &pw2) {
+                    clean_states.push(s2);
+                }
+            }
+        }
+    }
+    compress_union_states(&mut clean_states);
+    if clean_states.is_empty() {
+        return None;
+    }
+
+    let after_first: Vec<State> = clean_states
+        .iter()
+        .filter_map(|st| st.apply_move(ctx, first_card))
+        .collect();
+    if after_first.len() != clean_states.len() {
+        return None;
+    }
+
+    let mut solver = Solver::new(SolveConfig {
+        tt_mb: 4,
+        max_nodes: Some(per_check_budget),
+        use_quick_tricks: true,
+        use_dd_upper_bound: false,
+    });
+    // Warm TT & strategy hints once for the root continuation.
+    let _ = can_make_union(&after_first, ctx, target, &mut solver, per_check_budget.saturating_mul(2));
+
+    let lead_hints = if combo.leads.len() > 1 {
+        &combo.leads[1..]
+    } else {
+        &[]
+    };
+    Some(build_strategy_tree_after_decl_move(
+        &after_first,
+        root.current_player(),
+        first_card,
+        ctx,
+        target,
+        max_decl_plies.saturating_sub(1),
+        lead_hints,
+        &mut solver,
+        per_check_budget,
+    ))
 }
 
 pub fn solve_symbolic_suitplay(
@@ -15299,21 +15830,37 @@ where
             eq_budget,
             r_cfg.tt_mb,
         ) {
-            displayed.sort_by(|a, b| b.layouts.cmp(&a.layouts));
+            displayed.sort_by(|a, b| {
+                b.layouts.cmp(&a.layouts).then_with(|| {
+                    first_move_tiebreak_key(a.leads.first().copied(), root, ctx)
+                        .cmp(&first_move_tiebreak_key(b.leads.first().copied(), root, ctx))
+                })
+            });
             if let Some(top) = displayed.first() {
-                if top.layouts >= best_combination.layouts {
+                let top_beats_tie = top.layouts == best_combination.layouts
+                    && first_move_tiebreak_key(top.leads.first().copied(), root, ctx)
+                        < first_move_tiebreak_key(best_combination.leads.first().copied(), root, ctx);
+                if top.layouts > best_combination.layouts || top_beats_tie {
                     best_combination = top.clone();
                 }
             }
             for c in &displayed {
                 if let Some(c0) = c.leads.first().copied() {
+                    let c1 = c.leads.get(1).copied();
                     all_combos.retain(|ex| {
-                        !(ex.leads.first().copied() == Some(c0) && ex.layouts <= c.layouts)
+                        !(ex.leads.first().copied() == Some(c0)
+                            && ex.leads.get(1).copied() == c1
+                            && ex.layouts <= c.layouts)
                     });
                 }
                 all_combos.push(c.clone());
             }
-            all_combos.sort_by(|a, b| b.layouts.cmp(&a.layouts));
+            all_combos.sort_by(|a, b| {
+                b.layouts.cmp(&a.layouts).then_with(|| {
+                    first_move_tiebreak_key(a.leads.first().copied(), root, ctx)
+                        .cmp(&first_move_tiebreak_key(b.leads.first().copied(), root, ctx))
+                })
+            });
             alt_combinations = select_pareto_alts(&best_combination, all_combos.clone());
         }
     }

@@ -42,6 +42,7 @@ import {
   type LiveAiExplanation,
 } from '../llmNarrator';
 import type {
+  LineTreeNodeJson,
   MaxProbResponse,
   PinOwner,
   PlayerName,
@@ -218,15 +219,17 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
     () => typeof window !== 'undefined' && window.innerWidth >= 900,
   );
   const [hoveredLineCard, setHoveredLineCard] = useState<string | null>(null);
+  const [expandedTrees, setExpandedTrees] = useState<Record<string, boolean>>({});
   const [showRawClauses, setShowRawClauses] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiExplanation, setAiExplanation] = useState<LiveAiExplanation | null>(null);
 
-  // Clear stale AI explanation whenever deal, target, or playedCards changes
+  // Clear stale AI explanation & expanded trees whenever deal, target, or playedCards changes
   useEffect(() => {
     setAiExplanation(null);
     setAiError(null);
+    setExpandedTrees({});
   }, [activeDeal?.id, probTarget, playedCards.length, constraintsModified]);
   const [showTweakOpps, setShowTweakOpps] = useState(
     () => typeof window !== 'undefined' && window.innerWidth < 900,
@@ -595,6 +598,45 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
       .replace(/not \(trumps ([^)]+)\)/g, 'trumps not $1')
       .replace(/not \(([^)]+)\)/g, 'not $1');
     return s;
+  };
+
+  const toggleTree = (key: string) =>
+    setExpandedTrees((prev) => ({ ...prev, [key]: !prev[key] }));
+
+  const renderStrategyTree = (node: LineTreeNodeJson, depth = 0): React.ReactNode => {
+    // Collapse linear "Any defense" chains into a compact inline sequence (e.g. "N ♥2 → S ♠A → S ♣A")
+    const chain: Array<{ player: string; card: string }> = [{ player: node.player, card: node.card }];
+    let cur = node;
+    while (cur.branches.length === 1 && cur.branches[0].defense === 'Any defense') {
+      cur = cur.branches[0].next;
+      chain.push({ player: cur.player, card: cur.card });
+    }
+    const shortSeat = (p: string) => (p === 'North' ? 'N' : p === 'South' ? 'S' : p);
+    return (
+      <div className={`mp-tree-node depth-${depth}`}>
+        <div className="mp-tree-play-row">
+          {chain.map((step, idx) => (
+            <React.Fragment key={idx}>
+              {idx > 0 && <span className="mp-tree-arrow">→</span>}
+              <span className="mp-tree-step">
+                <span className="mp-tree-seat">{shortSeat(step.player)}</span>{' '}
+                <strong className="mp-tree-card">{step.card}</strong>
+              </span>
+            </React.Fragment>
+          ))}
+        </div>
+        {cur.branches.length > 0 && (
+          <ul className="mp-tree-branches">
+            {cur.branches.map((br, bIdx) => (
+              <li key={bIdx} className="mp-tree-branch">
+                <span className="mp-tree-def">{br.defense}:</span>
+                <div className="mp-tree-child">{renderStrategyTree(br.next, depth + 1)}</div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    );
   };
 
   // Truncate each displayed line right after its first distinguishing play vs other displayed lines.
@@ -1531,6 +1573,24 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                             {maxProbResult.bestLine.failClauses.slice(0, 3).map(formatLiveClause).join('; ')}
                           </div>
                         )}
+                      {maxProbResult.bestLine.tree && maxProbResult.bestLine.tree.branches.length > 0 && (
+                        <div className="mp-tree-wrap">
+                          <button
+                            type="button"
+                            className="mp-tree-toggle"
+                            onClick={() => toggleTree('best')}
+                            aria-expanded={Boolean(expandedTrees.best)}
+                          >
+                            {expandedTrees.best ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                            <span>{expandedTrees.best ? 'Hide play tree' : 'Show play tree'}</span>
+                          </button>
+                          {expandedTrees.best && (
+                            <div className="mp-tree-box">
+                              {renderStrategyTree(maxProbResult.bestLine.tree)}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })()}
@@ -1600,6 +1660,22 @@ export const PlayExplorer: React.FC<PlayExplorerProps> = ({
                       <div className="mp-line-desc">
                         {niceAltSummary || `${diffPrefix}${summarizeLiveClauses(alt.clauses)}`}
                       </div>
+                      {alt.tree && alt.tree.branches.length > 0 && (
+                        <div className="mp-tree-wrap">
+                          <button
+                            type="button"
+                            className="mp-tree-toggle"
+                            onClick={() => toggleTree(`alt-${i}`)}
+                            aria-expanded={Boolean(expandedTrees[`alt-${i}`])}
+                          >
+                            {expandedTrees[`alt-${i}`] ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                            <span>{expandedTrees[`alt-${i}`] ? 'Hide play tree' : 'Show play tree'}</span>
+                          </button>
+                          {expandedTrees[`alt-${i}`] && (
+                            <div className="mp-tree-box">{renderStrategyTree(alt.tree)}</div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}

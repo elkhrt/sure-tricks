@@ -43,6 +43,17 @@ export interface MaxProbRequest extends SolveRequest {
   maxSplits?: number;
 }
 
+export interface LineTreeBranchJson {
+  defense: string;
+  next: LineTreeNodeJson;
+}
+
+export interface LineTreeNodeJson {
+  player: string;
+  card: string;
+  branches: LineTreeBranchJson[];
+}
+
 export interface MaxProbLineJson {
   probPct: number;
   leads: string[];
@@ -52,6 +63,7 @@ export interface MaxProbLineJson {
   shapeWins?: Record<string, number>;
   gainsOverBestPct?: number;
   givesUpVsBestPct?: number;
+  tree?: LineTreeNodeJson;
 }
 
 export interface MaxProbResponse {

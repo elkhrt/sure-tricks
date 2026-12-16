@@ -2,8 +2,9 @@ use js_sys::{Date, Function};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use sure_tricks_engine::{
-    compare_two_plays, compute_fail_clauses, count_layouts, format_conditions, parse_hand,
-    solve_symbolic_suitplay_anytime, specify_play_regions,
+    compare_two_plays, compute_fail_clauses, count_layouts,
+    exact_sd::{extract_strategy_tree, StrategyTreeNode},
+    format_conditions, parse_hand, solve_symbolic_suitplay_anytime, specify_play_regions,
     types::{ShapeSet, SuitMask},
     Card, DealProblem, DominanceConfig, DominanceResult, PlayComparison, Player, RegionSummary,
     RootContext, SolveConfig, Solver, SpecConfig, State, Suit, SymbolicSuitPlayConfig,
@@ -1110,6 +1111,21 @@ pub struct MaxProbRequest {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LineTreeBranchJson {
+    pub defense: String,
+    pub next: LineTreeNodeJson,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineTreeNodeJson {
+    pub player: String,
+    pub card: String,
+    pub branches: Vec<LineTreeBranchJson>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MaxProbLineJson {
     pub prob_pct: f64,
     pub leads: Vec<String>,
@@ -1122,6 +1138,8 @@ pub struct MaxProbLineJson {
     pub gains_over_best_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gives_up_vs_best_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree: Option<LineTreeNodeJson>,
 }
 
 #[derive(Serialize)]
@@ -1214,6 +1232,7 @@ fn solve_max_prob_inner(
                     shape_wins: BTreeMap::new(),
                     gains_over_best_pct: None,
                     gives_up_vs_best_pct: None,
+                    tree: None,
                 },
                 alt_lines: Vec::new(),
                 move_probs: BTreeMap::new(),
@@ -1408,10 +1427,49 @@ fn solve_max_prob_inner(
                 shape_wins,
                 gains_over_best_pct: None,
                 gives_up_vs_best_pct: None,
+                tree: None,
             }
         };
 
-        let best_line = to_line(&res.best_combination);
+        fn convert_tree_node(
+            node: &StrategyTreeNode,
+            root_card_override: Option<Card>,
+        ) -> LineTreeNodeJson {
+            let card = root_card_override.unwrap_or(node.card);
+            LineTreeNodeJson {
+                player: match node.player {
+                    Player::North => "North".to_string(),
+                    Player::South => "South".to_string(),
+                    Player::East => "East".to_string(),
+                    Player::West => "West".to_string(),
+                },
+                card: format_card_pretty(card),
+                branches: node
+                    .branches
+                    .iter()
+                    .map(|b| LineTreeBranchJson {
+                        defense: b.defense.clone(),
+                        next: convert_tree_node(&b.next, None),
+                    })
+                    .collect(),
+            }
+        }
+
+        let tree_budget = if cards_left >= 10 { 60_000 } else { 30_000 };
+        let mut best_line = to_line(&res.best_combination);
+        if !is_refining {
+            if let Some(t) = extract_strategy_tree(
+                &state,
+                &res.best_combination,
+                &ctx,
+                req.target,
+                3,
+                tree_budget,
+            ) {
+                let canon_root = res.best_combination.leads.first().map(|&c| canonicalize_first(c));
+                best_line.tree = Some(convert_tree_node(&t, canon_root));
+            }
+        }
         let best_move = best_line.first_move.clone();
         let best_prob_pct = best_line.prob_pct;
 
@@ -1496,6 +1554,12 @@ fn solve_max_prob_inner(
                 seen_prefixes.insert(key);
             }
             if alt_lines.len() < 3 && ln.prob_pct >= 2.0 {
+                if !is_refining {
+                    if let Some(t) = extract_strategy_tree(&state, c, &ctx, req.target, 3, tree_budget) {
+                        let canon_root = c.leads.first().map(|&card| canonicalize_first(card));
+                        ln.tree = Some(convert_tree_node(&t, canon_root));
+                    }
+                }
                 alt_lines.push(ln);
             }
         }
