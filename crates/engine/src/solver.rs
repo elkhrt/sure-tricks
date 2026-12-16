@@ -484,12 +484,13 @@ impl Solver {
 
         let mut hi = max_possible;
 
-        // Tighten upper bound with a fast double-dummy solve on one concrete witness layout.
-        if self.config.use_dd_upper_bound && state.trick_len == 0 && rem >= 5 {
+        // Tighten upper bound with a fast double-dummy solve on concrete witness layouts
+        // (works both at trick start and mid-trick via DdState::from_concrete).
+        if self.config.use_dd_upper_bound && rem >= 5 {
             let allow_dd = self.config.max_nodes.map_or(true, |lim| lim >= 4_000);
             if allow_dd {
                 if let Some(dd_tricks) = self.dd_upper_bound(state, ctx) {
-                    hi = hi.min(state.tricks_ns + dd_tricks);
+                    hi = hi.min(dd_tricks);
                 }
             }
         }
@@ -767,11 +768,7 @@ impl Solver {
             let Some((e_hand, w_hand)) = state.extract_witness_for_shape(ctx, shape_idx) else {
                 continue;
             };
-            let dd_state = DdState::new(
-                [state.ns_cards[0], e_hand, state.ns_cards[1], w_hand],
-                ctx.trump,
-                state.lead,
-            );
+            let dd_state = DdState::from_concrete(state, ctx, e_hand, w_hand);
 
             dd_solver.clear();
             let (dd_tricks, _) = dd_solver.solve(&dd_state);
@@ -780,7 +777,7 @@ impl Solver {
                     Some(prev) => prev.min(dd_tricks),
                     None => dd_tricks,
                 });
-                if best_upper == Some(0) {
+                if best_upper == Some(state.tricks_ns) {
                     break;
                 }
             }
