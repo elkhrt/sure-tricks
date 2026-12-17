@@ -14260,13 +14260,16 @@ fn equalize_displayed_lines_on_peer_leaves(
     displayed: &mut Vec<SingleDummyCombination>,
     stage1_leaves: &[State],
     node_budget: u64,
+    time_budget: Option<std::time::Duration>,
     tt_mb: usize,
 ) -> bool {
     use crate::dominance::{coalesce_flat_clauses, FlatClause};
 
-    if displayed.len() < 2 || !root.current_player().is_declarer_side() {
+    if displayed.is_empty() || !root.current_player().is_declarer_side() {
         return false;
     }
+    let deadline = time_budget.map(|d| std::time::Instant::now() + d);
+    let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
 
     // 1. Collect all unique (pe, pw) -> ShapeSet groups proven across all displayed lines
     //    AND the un-merged Stage-1 DD-winning leaves (so Stage-2 over-merging cannot hide
@@ -14386,15 +14389,18 @@ fn equalize_displayed_lines_on_peer_leaves(
             tt_mb,
             max_nodes: Some(node_budget),
             use_quick_tricks: true,
-            use_dd_upper_bound: false,
+            use_dd_upper_bound: true,
         });
 
         let mut line_changed = false;
         let mut indiv_checks = 0usize;
         const MAX_INDIV_CHECKS_PER_LINE: usize = 32;
-        let solo_budget = node_budget.min(40_000);
+        let solo_budget = node_budget.min(200_000);
 
         for &((pe, pw), group_shapes, _) in &sorted_groups {
+            if expired() {
+                break;
+            }
             // Keep only shapes in this peer group where `cand(s_idx, pe, pw)` is strictly
             // disjoint from all existing states in `acc_states` (zero double-counting!).
             let mut rem_shapes = ShapeSet::EMPTY;
@@ -14446,7 +14452,7 @@ fn equalize_displayed_lines_on_peer_leaves(
             single_list.sort_by(|a, b| b.2.cmp(&a.2));
 
             for (_s_idx, cand_one, _) in single_list {
-                if indiv_checks >= MAX_INDIV_CHECKS_PER_LINE {
+                if indiv_checks >= MAX_INDIV_CHECKS_PER_LINE || expired() {
                     break;
                 }
                 if !acc_states.iter().all(|ex| states_provably_disjoint(&cand_one, ex)) {
@@ -14503,11 +14509,12 @@ fn equalize_displayed_lines_on_peer_leaves(
     // that the first move ALSO wins the stronger continuation's region set (because the two
     // continuations are incompatible). Test every competing displayed first move directly on the
     // top line's exact region set (fresh, without mixing incompatible continuations).
-    if let Some((top_idx, _)) = displayed
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, c)| c.layouts)
-    {
+    if displayed.len() >= 2 {
+        if let Some((top_idx, _)) = displayed
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, c)| c.layouts)
+        {
         let top_combo = displayed[top_idx].clone();
         if let Some(top_first) = top_combo.leads.first().copied() {
             let mut candidate_firsts: Vec<Card> = Vec::new();
@@ -14597,6 +14604,7 @@ fn equalize_displayed_lines_on_peer_leaves(
                 }
             }
         }
+    }
     }
 
     any_changed
@@ -15848,11 +15856,12 @@ where
     // the exact same union of peer-solved leaves, preventing approximation-asymmetry inversions
     // (e.g. a weaker line ranking above a stronger line merely because different leaves were
     // resolved for each line on 9+ card deals).
-        if !alt_combinations.is_empty()
+        if best_combination.layouts > 0
+            && best_combination.layouts < dd_ceiling
             && root.current_player().is_declarer_side()
             && (!anytime || is_last_round || is_dd_optimal)
         {
-            let eq_budget = r_cfg.dp_leaf_node_budget.min(120_000);
+            let eq_budget = r_cfg.dp_leaf_node_budget.min(400_000);
         let mut displayed: Vec<SingleDummyCombination> = Vec::with_capacity(4);
         displayed.push(best_combination.clone());
         let mut seen_first: Vec<Card> = best_combination.leads.first().copied().into_iter().collect();
@@ -15867,6 +15876,9 @@ where
                 }
             }
         }
+        let eq_time = r_cfg
+            .dp_time_budget
+            .map(|d| d.mul_f64(0.25).max(std::time::Duration::from_secs(2)));
         if equalize_displayed_lines_on_peer_leaves(
             root,
             ctx,
@@ -15875,6 +15887,7 @@ where
             &mut displayed,
             &stage1_leaves,
             eq_budget,
+            eq_time,
             r_cfg.tt_mb,
         ) {
             displayed.sort_by(|a, b| {
