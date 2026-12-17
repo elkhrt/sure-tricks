@@ -668,30 +668,93 @@ export const App: React.FC = () => {
     }
   };
 
-  // Load a different, ideally unseen showcase deal on each visit
+  // Load a deal from URL query params (?n=...&s=...&trump=...&lead=...&target=...) if present;
+  // otherwise load a different, ideally unseen showcase deal on each visit.
   const didInitShowcaseRef = useRef(false);
   useEffect(() => {
-    if (!didInitShowcaseRef.current && SHOWCASE_DEALS.length > 0) {
+    if (!didInitShowcaseRef.current) {
       didInitShowcaseRef.current = true;
-      let pool = SHOWCASE_DEALS;
       try {
-        const raw = localStorage.getItem('sure_tricks_seen_deals_v1');
-        const lastId = localStorage.getItem('sure_tricks_last_deal_v1');
-        const seen = new Set<string>(raw ? (JSON.parse(raw) as string[]) : []);
-        const unseen = SHOWCASE_DEALS.filter((d) => !seen.has(d.id));
-        if (unseen.length > 0) {
-          pool = unseen;
-        } else {
-          // All deals seen: reset cycle, excluding the immediately previous deal
-          localStorage.removeItem('sure_tricks_seen_deals_v1');
-          const notLast = SHOWCASE_DEALS.filter((d) => d.id !== lastId);
-          pool = notLast.length > 0 ? notLast : SHOWCASE_DEALS;
+        const params = new URLSearchParams(window.location.search);
+        const qNorth = params.get('n');
+        const qSouth = params.get('s');
+        if (qNorth && qSouth) {
+          const rawTrump = (params.get('trump') || 'NT').toUpperCase();
+          const qTrump: TrumpName =
+            rawTrump === 'S' || rawTrump === 'H' || rawTrump === 'D' || rawTrump === 'C' || rawTrump === 'NT'
+              ? rawTrump
+              : 'NT';
+          const rawLead = (params.get('lead') || 'S').toUpperCase();
+          const qLead: PlayerName =
+            rawLead === 'N' || rawLead === 'E' || rawLead === 'S' || rawLead === 'W'
+              ? rawLead
+              : 'S';
+          const qOpp = params.get('opp') || '';
+          const qPlayed = (params.get('played') || '')
+            .split(',')
+            .map((c) => c.trim().toUpperCase())
+            .filter(Boolean);
+          const qTarget = Number(params.get('target'));
+          const parseBounds = (raw: string | null, fallback: number): [number, number, number, number] => {
+            if (!raw) return [fallback, fallback, fallback, fallback];
+            const parts = raw.split(',').map((v) => Number(v.trim()));
+            if (parts.length === 4 && parts.every((v) => Number.isFinite(v) && v >= 0 && v <= 13)) {
+              return [parts[0], parts[1], parts[2], parts[3]];
+            }
+            return [fallback, fallback, fallback, fallback];
+          };
+          const qEMin = parseBounds(params.get('eMin'), 0);
+          const qEMax = parseBounds(params.get('eMax'), 13);
+          const qPinE = (params.get('pe') || '').split(',').map((c) => c.trim().toUpperCase()).filter(Boolean);
+          const qPinW = (params.get('pw') || '').split(',').map((c) => c.trim().toUpperCase()).filter(Boolean);
+
+          setActiveShowcaseDeal(null);
+          setSelectedPresetId('custom');
+          setNorth(qNorth);
+          setSouth(qSouth);
+          setOppCards(qOpp);
+          setTrump(qTrump);
+          setLead(qLead);
+          setPins(buildPinMap(qPinE, qPinW));
+          setEastSuitMin(qEMin);
+          setEastSuitMax(qEMax);
+          setExcludedShapes([]);
+          setShapeWeights({});
+          setSuitSplitWeights({});
+          setPlayedCards(qPlayed);
+          setReplayTargetCards(null);
+          setReplayPausedAtTrickEnd(false);
+          if (Number.isFinite(qTarget) && qTarget >= 1 && qTarget <= 13) {
+            setProbTarget(Math.round(qTarget));
+          }
+          setActiveTab('play');
+          return;
         }
       } catch {
-        // Fallback to full pool if localStorage unavailable
+        // Ignore malformed URL params and fall back to showcase deal
       }
-      const chosen = pool[Math.floor(Math.random() * pool.length)];
-      handleLoadShowcaseDeal(chosen);
+
+      if (SHOWCASE_DEALS.length > 0) {
+        let pool = SHOWCASE_DEALS;
+        try {
+          const raw = localStorage.getItem('sure_tricks_seen_deals_v1');
+          const lastId = localStorage.getItem('sure_tricks_last_deal_v1');
+          const seen = new Set<string>(raw ? (JSON.parse(raw) as string[]) : []);
+          const unseen = SHOWCASE_DEALS.filter((d) => !seen.has(d.id));
+          if (unseen.length > 0) {
+            pool = unseen;
+          } else {
+            // All deals seen: reset cycle, excluding the immediately previous deal
+            localStorage.removeItem('sure_tricks_seen_deals_v1');
+            const notLast = SHOWCASE_DEALS.filter((d) => d.id !== lastId);
+            pool = notLast.length > 0 ? notLast : SHOWCASE_DEALS;
+          }
+        } catch {
+          // Fallback to full pool if localStorage unavailable
+        }
+        const chosen = pool[Math.floor(Math.random() * pool.length)];
+        handleLoadShowcaseDeal(chosen);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
