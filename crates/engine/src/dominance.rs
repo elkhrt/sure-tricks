@@ -242,8 +242,11 @@ fn can_ever_make_inner(
         } else {
             // No card is guaranteed legal in every L in S:
             // Nature picks which floating card / void the defender holds to help declarer (OR).
+            // Use `legal_moves_all` (not `legal_moves_equiv`) because `legal_moves_equiv` omits
+            // `run_top` from floating runs, which can falsely prune endplays where Nature deals
+            // the top card of a touching run to a defender so partner cannot overtake.
             let mut moves = Vec::with_capacity(16);
-            state.legal_moves_equiv(ctx, &mut moves);
+            state.legal_moves_all(ctx, &mut moves);
             order_moves_optimistic(state, ctx, &mut moves, false);
 
             let mut any_aborted = false;
