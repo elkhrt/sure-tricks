@@ -124,18 +124,23 @@ impl DdState {
     pub fn legal_moves_equiv(&self, out: &mut Vec<Card>) {
         out.clear();
         let mut buf = [Card(0); 13];
-        let n = self.legal_moves_equiv_buf(&mut buf);
+        let mut run_tops = [0u8; 13];
+        let n = self.legal_moves_equiv_buf(&mut buf, &mut run_tops);
         out.extend_from_slice(&buf[..n]);
     }
 
     /// Stack-allocated equivalence-collapsed legal move generator (zero heap allocations).
     ///
     /// Emits the **lowest** rank of each touching run in `hand[s]` relative to all other
-    /// live cards (including cards already played in the current trick). Emitting the lowest
-    /// rank guarantees that whenever a card from a run wins a contested trick, `min_rank[s]`
-    /// automatically covers the entire touching run for partition TT soundness.
+    /// live cards (including cards already played in the current trick), and writes the
+    /// **highest** rank of each touching run into `run_tops`.
+    ///
+    /// When an all-moves node (failing OR node or succeeding AND node) relies on skipping
+    /// higher touching cards `(c.rank()..=run_top]`, if `child_min_rank[s] <= run_top`
+    /// then at least one skipped card was relevant to the proof, so `child_min_rank[s]`
+    /// must be lowered to `c.rank()` to preserve touching-run soundness in the partition TT.
     #[inline]
-    fn legal_moves_equiv_buf(&self, buf: &mut [Card; 13]) -> usize {
+    fn legal_moves_equiv_buf(&self, buf: &mut [Card; 13], run_tops: &mut [u8; 13]) -> usize {
         let p = self.current_player().index();
         let hand = &self.hands[p];
         let mut len = 0usize;
@@ -144,7 +149,7 @@ impl DdState {
             let ls = self.trick_cards[0].suit_idx();
             if hand[ls] != 0 {
                 let others = self.others_live_in_suit(p, ls);
-                push_equiv_suit_buf(ls, hand[ls], others, buf, &mut len);
+                push_equiv_suit_buf(ls, hand[ls], others, buf, run_tops, &mut len);
                 return len;
             }
         }
@@ -153,7 +158,7 @@ impl DdState {
             let mask = hand[s];
             if mask != 0 {
                 let others = self.others_live_in_suit(p, s);
-                push_equiv_suit_buf(s, mask, others, buf, &mut len);
+                push_equiv_suit_buf(s, mask, others, buf, run_tops, &mut len);
             }
         }
         len
@@ -186,13 +191,15 @@ fn push_all_cards(s: usize, mut mask: SuitMask, out: &mut Vec<Card>) {
     }
 }
 
-/// Emit the lowest rank of each touching run in `hand_s` relative to `others`.
+/// Emit the lowest rank of each touching run in `hand_s` relative to `others`,
+/// recording the highest rank of each run in `run_tops`.
 #[inline]
 fn push_equiv_suit_buf(
     s: usize,
     mut hand_s: SuitMask,
     others: SuitMask,
     buf: &mut [Card; 13],
+    run_tops: &mut [u8; 13],
     len: &mut usize,
 ) {
     let suit = Suit::from_usize(s);
@@ -204,12 +211,17 @@ fn push_equiv_suit_buf(
 
         if prev_r == 13 {
             buf[*len] = Card::new(suit, r);
+            run_tops[*len] = r;
             *len += 1;
         } else {
             let between = ((1u16 << r) - 1) & !((1u16 << (prev_r + 1)) - 1);
             if (others & between) != 0 {
                 buf[*len] = Card::new(suit, r);
+                run_tops[*len] = r;
                 *len += 1;
+            } else {
+                // `r` is touching `prev_r` (no card of any other player lies between them).
+                run_tops[*len - 1] = r;
             }
         }
         prev_r = r;
@@ -1454,7 +1466,8 @@ impl DdSolver {
         }
 
         let mut moves = [Card(0); 13];
-        let n_moves = state.legal_moves_equiv_buf(&mut moves);
+        let mut run_tops = [0u8; 13];
+        let n_moves = state.legal_moves_equiv_buf(&mut moves, &mut run_tops);
 
         let player = state.current_player();
         if n_moves == 0 {
@@ -1463,13 +1476,14 @@ impl DdSolver {
 
         let ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
         if n_moves > 1 {
-            self.order_moves(state, ply, tt_best, &mut moves[..n_moves]);
+            self.order_moves(state, ply, tt_best, &mut moves[..n_moves], &mut run_tops[..n_moves]);
         }
 
         if player.is_declarer_side() {
             // OR node: first winning move cuts off.
             let mut acc_min_rank = [13u8; 4];
-            for &c in &moves[..n_moves] {
+            for i in 0..n_moves {
+                let c = moves[i];
                 let Some(next) = state.apply_move(c) else {
                     continue;
                 };
@@ -1489,6 +1503,13 @@ impl DdSolver {
                     }
                     return (true, Some(c), child_min_rank);
                 }
+                // All-moves failure relies on skipping higher touching cards `(c.rank()..=run_tops[i]]`.
+                // If any skipped card in this run mattered (`child_min_rank[s] <= run_tops[i]`),
+                // we must pin down to `c.rank()` so those cards stay touching in any TT-matched position.
+                let cs = c.suit_idx();
+                if run_tops[i] > c.rank() && child_min_rank[cs] <= run_tops[i] {
+                    child_min_rank[cs] = child_min_rank[cs].min(c.rank());
+                }
                 for s in 0..4 {
                     acc_min_rank[s] = acc_min_rank[s].min(child_min_rank[s]);
                 }
@@ -1502,7 +1523,8 @@ impl DdSolver {
         } else {
             // AND node: first refuting move cuts off.
             let mut acc_min_rank = [13u8; 4];
-            for &c in &moves[..n_moves] {
+            for i in 0..n_moves {
+                let c = moves[i];
                 let Some(next) = state.apply_move(c) else {
                     continue;
                 };
@@ -1522,6 +1544,11 @@ impl DdSolver {
                     }
                     return (false, Some(c), child_min_rank);
                 }
+                // All-moves success relies on skipping higher touching cards `(c.rank()..=run_tops[i]]`.
+                let cs = c.suit_idx();
+                if run_tops[i] > c.rank() && child_min_rank[cs] <= run_tops[i] {
+                    child_min_rank[cs] = child_min_rank[cs].min(c.rank());
+                }
                 for s in 0..4 {
                     acc_min_rank[s] = acc_min_rank[s].min(child_min_rank[s]);
                 }
@@ -1538,10 +1565,11 @@ impl DdSolver {
     /// 1-ply root scan to recover a concrete optimal move when TT or QuickTricks cut off at root.
     fn find_root_move(&mut self, state: &DdState, target_total_ns: u8, want_ok: bool) -> Option<Card> {
         let mut moves = [Card(0); 13];
-        let n_moves = state.legal_moves_equiv_buf(&mut moves);
+        let mut run_tops = [0u8; 13];
+        let n_moves = state.legal_moves_equiv_buf(&mut moves, &mut run_tops);
         let ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
         if n_moves > 1 {
-            self.order_moves(state, ply, None, &mut moves[..n_moves]);
+            self.order_moves(state, ply, None, &mut moves[..n_moves], &mut run_tops[..n_moves]);
         }
         for &c in &moves[..n_moves] {
             let Some(next) = state.apply_move(c) else {
@@ -1577,6 +1605,7 @@ impl DdSolver {
         ply: usize,
         tt_best: Option<Card>,
         moves: &mut [Card],
+        run_tops: &mut [u8],
     ) {
         let n = moves.len();
         let player = state.current_player();
@@ -1888,14 +1917,17 @@ impl DdSolver {
         // Insertion sort descending by score (n <= 13).
         for i in 1..n {
             let key_card = moves[i];
+            let key_top = run_tops[i];
             let key_score = scores[i];
             let mut j = i;
             while j > 0 && scores[j - 1] < key_score {
                 moves[j] = moves[j - 1];
+                run_tops[j] = run_tops[j - 1];
                 scores[j] = scores[j - 1];
                 j -= 1;
             }
             moves[j] = key_card;
+            run_tops[j] = key_top;
             scores[j] = key_score;
         }
     }
@@ -1904,7 +1936,8 @@ impl DdSolver {
 #[inline]
 fn first_legal_move(state: &DdState) -> Option<Card> {
     let mut moves = [Card(0); 13];
-    let n = state.legal_moves_equiv_buf(&mut moves);
+    let mut run_tops = [0u8; 13];
+    let n = state.legal_moves_equiv_buf(&mut moves, &mut run_tops);
     if n > 0 {
         Some(moves[0])
     } else {
@@ -2142,6 +2175,51 @@ mod tests {
         });
         let main_res = main_solver.solve(&state, &ctx);
         assert_eq!(dd_tricks, main_res.sure_tricks);
+    }
+
+    #[test]
+    fn touching_run_min_rank_regression_4_card_unblock() {
+        // Exact 4-card endgame where South's ♠8/♠7 touching run at rem=3 (after S5-D7-SK-ST)
+        // must pin down to ♠7 (rank 5) so the partition TT does not falsely match S7-D7-SK-ST
+        // (where South can unblock ♠8 under ♠Q to keep ♠5 below North's ♠6).
+        // N: ♠KQ63, E: ♠JT ♦A9, S: ♠875 ♣9, W: ♦JT7 ♣T; South to lead, ♥ trump.
+        let parse_suit = |s: &str| -> SuitMask {
+            let mut m = 0u16;
+            for ch in s.chars() {
+                let r = match ch {
+                    '2' => 0, '3' => 1, '4' => 2, '5' => 3, '6' => 4, '7' => 5,
+                    '8' => 6, '9' => 7, 'T' => 8, 'J' => 9, 'Q' => 10, 'K' => 11, 'A' => 12,
+                    _ => panic!(),
+                };
+                m |= 1u16 << r;
+            }
+            m
+        };
+        let hands = [
+            [parse_suit("KQ63"), 0, 0, 0],
+            [parse_suit("JT"), 0, parse_suit("A9"), 0],
+            [parse_suit("875"), 0, 0, parse_suit("9")],
+            [0, 0, parse_suit("JT7"), parse_suit("T")],
+        ];
+        let dd_state = DdState::new(hands, Some(Suit::Hearts), Player::South);
+        let mut dd_solver = DdSolver::new(4);
+        let (dd_tricks, dd_mv) = dd_solver.solve(&dd_state);
+        assert_eq!(
+            dd_tricks, 4,
+            "South must take all 4 tricks (unblocking ♠8/♠7), got {} (mv={:?})",
+            dd_tricks, dd_mv
+        );
+
+        let prob = concrete_deal_problem(hands, Some(Suit::Hearts), Player::South);
+        let (ctx, state) = RootContext::build(&prob).unwrap();
+        let mut main_solver = Solver::new(SolveConfig {
+            tt_mb: 4,
+            max_nodes: None,
+            use_quick_tricks: true,
+            use_dd_upper_bound: false,
+        });
+        let main_res = main_solver.solve(&state, &ctx);
+        assert_eq!(main_res.sure_tricks, 4);
     }
 
     #[test]

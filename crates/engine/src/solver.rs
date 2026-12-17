@@ -358,7 +358,8 @@ impl Solver {
         }
 
         let mut moves = Vec::with_capacity(16);
-        state.legal_moves_equiv(ctx, &mut moves);
+        let mut run_bounds = [(0u8, 0u8); 52];
+        state.legal_moves_equiv_with_runs(ctx, &mut moves, &mut run_bounds);
 
         let player = state.current_player();
         if moves.is_empty() {
@@ -405,6 +406,11 @@ impl Solver {
                     }
                     return (true, Some(c), child_min_rank);
                 }
+                let (run_last, run_top) = run_bounds[c.0 as usize];
+                let cs = c.suit_idx();
+                if run_top > run_last && child_min_rank[cs] <= run_top {
+                    child_min_rank[cs] = child_min_rank[cs].min(run_last);
+                }
                 for s in 0..4 {
                     acc_min_rank[s] = acc_min_rank[s].min(child_min_rank[s]);
                 }
@@ -441,6 +447,11 @@ impl Solver {
                         }
                     }
                     return (false, Some(c), child_min_rank);
+                }
+                let (run_last, run_top) = run_bounds[c.0 as usize];
+                let cs = c.suit_idx();
+                if run_top > run_last && child_min_rank[cs] <= run_top {
+                    child_min_rank[cs] = child_min_rank[cs].min(run_last);
                 }
                 for s in 0..4 {
                     acc_min_rank[s] = acc_min_rank[s].min(child_min_rank[s]);

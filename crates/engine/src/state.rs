@@ -672,6 +672,27 @@ impl State {
     /// run might win the trick, in which case the second-lowest card is also emitted to preserve
     /// overtaking/ducking between partners.
     pub fn legal_moves_equiv(&self, ctx: &RootContext, out: &mut Vec<Card>) {
+        self.legal_moves_equiv_inner(ctx, out, None);
+    }
+
+    /// Like `legal_moves_equiv`, and also records `(run_last, run_top)` for each emitted
+    /// card `c` at `run_bounds[c.0 as usize]` so the solver can keep partition-TT `min_rank`
+    /// sound when higher or lower touching cards in a run were collapsed.
+    pub(crate) fn legal_moves_equiv_with_runs(
+        &self,
+        ctx: &RootContext,
+        out: &mut Vec<Card>,
+        run_bounds: &mut [(u8, u8); 52],
+    ) {
+        self.legal_moves_equiv_inner(ctx, out, Some(run_bounds));
+    }
+
+    fn legal_moves_equiv_inner(
+        &self,
+        ctx: &RootContext,
+        out: &mut Vec<Card>,
+        mut run_bounds: Option<&mut [(u8, u8); 52]>,
+    ) {
         out.clear();
         let player = self.current_player();
         let led = self.led_suit();
@@ -682,13 +703,29 @@ impl State {
                 if let Some(led_s) = led {
                     let ls = led_s.index();
                     if hand[ls] != 0 {
-                        self.push_equiv_bucket(ctx, ls, hand[ls], false, false, out);
+                        self.push_equiv_bucket(
+                            ctx,
+                            ls,
+                            hand[ls],
+                            false,
+                            false,
+                            out,
+                            run_bounds.as_deref_mut(),
+                        );
                         return;
                     }
                 }
                 for s in 0..4 {
                     if hand[s] != 0 {
-                        self.push_equiv_bucket(ctx, s, hand[s], false, false, out);
+                        self.push_equiv_bucket(
+                            ctx,
+                            s,
+                            hand[s],
+                            false,
+                            false,
+                            out,
+                            run_bounds.as_deref_mut(),
+                        );
                     }
                 }
             }
@@ -703,7 +740,15 @@ impl State {
                 if let Some(led_s) = led {
                     let ls = led_s.index();
                     if pinned[ls] != 0 {
-                        self.push_equiv_bucket(ctx, ls, pinned[ls], true, false, out);
+                        self.push_equiv_bucket(
+                            ctx,
+                            ls,
+                            pinned[ls],
+                            true,
+                            false,
+                            out,
+                            run_bounds.as_deref_mut(),
+                        );
                     }
                     if self.floating[ls] != 0 {
                         self.push_equiv_bucket(
@@ -713,6 +758,7 @@ impl State {
                             true,
                             partner_to_play,
                             out,
+                            run_bounds.as_deref_mut(),
                         );
                     }
                     if pinned[ls] != 0 || !self.defender_can_show_out(ctx, player, ls) {
@@ -721,7 +767,15 @@ impl State {
                     for s in 0..4 {
                         if s != ls {
                             if pinned[s] != 0 {
-                                self.push_equiv_bucket(ctx, s, pinned[s], true, false, out);
+                                self.push_equiv_bucket(
+                                    ctx,
+                                    s,
+                                    pinned[s],
+                                    true,
+                                    false,
+                                    out,
+                                    run_bounds.as_deref_mut(),
+                                );
                             }
                             if self.floating[s] != 0 {
                                 let can_compare =
@@ -733,6 +787,7 @@ impl State {
                                     true,
                                     can_compare,
                                     out,
+                                    run_bounds.as_deref_mut(),
                                 );
                             }
                         }
@@ -740,10 +795,26 @@ impl State {
                 } else {
                     for s in 0..4 {
                         if pinned[s] != 0 {
-                            self.push_equiv_bucket(ctx, s, pinned[s], true, false, out);
+                            self.push_equiv_bucket(
+                                ctx,
+                                s,
+                                pinned[s],
+                                true,
+                                false,
+                                out,
+                                run_bounds.as_deref_mut(),
+                            );
                         }
                         if self.floating[s] != 0 {
-                            self.push_equiv_bucket(ctx, s, self.floating[s], true, true, out);
+                            self.push_equiv_bucket(
+                                ctx,
+                                s,
+                                self.floating[s],
+                                true,
+                                true,
+                                out,
+                                run_bounds.as_deref_mut(),
+                            );
                         }
                     }
                 }
@@ -860,6 +931,7 @@ impl State {
         is_defender: bool,
         partner_can_compare: bool,
         out: &mut Vec<Card>,
+        mut run_bounds: Option<&mut [(u8, u8); 52]>,
     ) {
         let suit = Suit::from_usize(s);
         let mut live = self.live_cards_in_suit(s);
@@ -872,12 +944,17 @@ impl State {
                          run_top: u8,
                          run_second_lowest: u8,
                          run_last: u8,
-                         out: &mut Vec<Card>| {
+                         out: &mut Vec<Card>,
+                         mut rb_opt: Option<&mut [(u8, u8); 52]>| {
             if run_len == 0 {
                 return;
             }
             if !is_defender {
-                out.push(Card::new(suit, run_top));
+                let c = Card::new(suit, run_top);
+                out.push(c);
+                if let Some(rb) = rb_opt {
+                    rb[c.0 as usize] = (run_last, run_top);
+                }
                 return;
             }
             let low_card = Card::new(suit, run_last);
@@ -885,6 +962,9 @@ impl State {
                 return;
             }
             out.push(low_card);
+            if let Some(rb) = rb_opt.as_deref_mut() {
+                rb[low_card.0 as usize] = (run_last, run_top);
+            }
             if partner_can_compare && run_len >= 2 {
                 // Only emit the second-lowest card when this run might win the trick:
                 // - leading (`trick_len == 0`): any card might win
@@ -901,7 +981,11 @@ impl State {
                     }
                 };
                 if run_can_win {
-                    out.push(Card::new(suit, run_second_lowest));
+                    let c2 = Card::new(suit, run_second_lowest);
+                    out.push(c2);
+                    if let Some(rb) = rb_opt {
+                        rb[c2.0 as usize] = (run_last, run_top);
+                    }
                 }
             }
         };
@@ -921,12 +1005,22 @@ impl State {
             if (bucket & bit) != 0 {
                 if bit == cond_bit {
                     if run_len > 0 {
-                        flush_run(run_len, run_top, run_second_lowest, run_last, out);
+                        flush_run(
+                            run_len,
+                            run_top,
+                            run_second_lowest,
+                            run_last,
+                            out,
+                            run_bounds.as_deref_mut(),
+                        );
                         run_len = 0;
                     }
                     let cc = Card::new(suit, r);
                     if self.apply_move(ctx, cc).is_some() {
                         out.push(cc);
+                        if let Some(rb) = run_bounds.as_deref_mut() {
+                            rb[cc.0 as usize] = (r, r);
+                        }
                     }
                 } else if run_len == 0 {
                     run_len = 1;
@@ -939,11 +1033,25 @@ impl State {
                     run_len += 1;
                 }
             } else if run_len > 0 {
-                flush_run(run_len, run_top, run_second_lowest, run_last, out);
+                flush_run(
+                    run_len,
+                    run_top,
+                    run_second_lowest,
+                    run_last,
+                    out,
+                    run_bounds.as_deref_mut(),
+                );
                 run_len = 0;
             }
         }
-        flush_run(run_len, run_top, run_second_lowest, run_last, out);
+        flush_run(
+            run_len,
+            run_top,
+            run_second_lowest,
+            run_last,
+            out,
+            run_bounds,
+        );
     }
 }
 
