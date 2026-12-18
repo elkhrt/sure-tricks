@@ -107,6 +107,36 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
             safe_after[e] -= 1;
         }
         max_opp_after[e] = max_opp_after[e].saturating_sub(1);
+        let mut entry_tricks = 1u8;
+
+        // Pinned-LHO immediate tenace finesse (e.g. Partner holds `AQ`, `K` pinned in LHO):
+        // In a no-ruff suit (`safe_rounds[e] == 13`), if leader has >= 2 cards in `e` (`l_after[e] != 0`),
+        // `opp_hi = top_rank(opp[e])` is strictly pinned to LHO (`state.lead.next()`), and partner
+        // holds a second honor `p_2nd` strictly above all remaining opp cards `opp[e] & !(1 << opp_hi)`,
+        // then leading low from leader immediately wins BOTH `p_top` and `p_2nd` in partner's hand
+        // without ever losing the lead (LHO covers -> win `p_top`, cash `p_2nd`; LHO ducks -> win
+        // `p_2nd`, cash `p_top`). Setting `mr[e] = p_2nd` (< `opp_hi` < `p_top`) soundly pins all 3
+        // cards in PartitionTT!
+        if safe_rounds[e] == 13 && l_after[e] != 0 && p_after[e] != 0 && opp[e] != 0 {
+            let opp_hi = top_rank(opp[e]);
+            let lho_pinned = if state.lead.next() == Player::East {
+                state.pinned_e[e]
+            } else {
+                state.pinned_w[e]
+            };
+            if (lho_pinned & (1u16 << opp_hi)) != 0 {
+                let opp_rest = opp[e] & !(1u16 << opp_hi);
+                let p_2nd = top_rank(p_after[e]);
+                let l_2nd_low = low_rank(l_after[e]);
+                if p_2nd > l_2nd_low && (opp_rest == 0 || p_2nd > top_rank(opp_rest)) {
+                    mr[e] = p_2nd;
+                    l_after[e] &= !(1u16 << l_2nd_low);
+                    p_after[e] &= !(1u16 << p_2nd);
+                    max_opp_after[e] = max_opp_after[e].saturating_sub(1);
+                    entry_tricks = 2;
+                }
+            }
+        }
 
         let (post_tricks, post_mr) = cash_leader_only(
             &p_after,
@@ -116,7 +146,7 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
             &max_opp_after,
             ctx.trump,
         );
-        let mut total = pre_tricks + 1 + post_tricks;
+        let mut total = pre_tricks + entry_tricks + post_tricks;
         // In No-Trump (`ctx.trump.is_none()`), if leader has additional top winners in suits
         // `s != e` where partner is now void (`p_after[s] == 0`), leader can cash up to `idle`
         // of them before crossing to partner, with partner discarding cards not needed for
@@ -933,5 +963,27 @@ mod tests {
         );
         let (ctx2, st2) = RootContext::build(&prob2).unwrap();
         assert_eq!(quick_tricks_ns(&st2, &ctx2), 4);
+    }
+
+    #[test]
+    fn test_ns_nt_pinned_lho_tenace_finesse_soundness() {
+        // 1. South on lead with ♦32 ♠2, North has ♦AQ ♠3 (rem = 3).
+        //    ♦K is pinned in West (South's LHO): South leads ♦2 -> North wins BOTH ♦A and ♦Q!
+        let mut prob = make_problem("3.-.AQ.-", "2.-.32.-", "AKQ.-.K98.-", None, Player::South);
+        let dk = crate::types::Card::parse("DK").unwrap();
+        prob.pinned_west[dk.suit_idx()] |= dk.bit();
+        let (ctx, st) = RootContext::build(&prob).unwrap();
+        assert_eq!(quick_tricks_ns(&st, &ctx), 2);
+
+        // 2. Negative test: ♦K pinned in East (South's RHO) -> only 1 immediate trick (♦A)!
+        let mut prob_rho = make_problem("3.-.AQ.-", "2.-.32.-", "AKQ.-.K98.-", None, Player::South);
+        prob_rho.pinned_east[dk.suit_idx()] |= dk.bit();
+        let (ctx_r, st_r) = RootContext::build(&prob_rho).unwrap();
+        assert_eq!(quick_tricks_ns(&st_r, &ctx_r), 1);
+
+        // 3. Negative test: ♦K floating (unknown owner) -> only 1 immediate trick (♦A)!
+        let prob_fl = make_problem("3.-.AQ.-", "2.-.32.-", "AKQ.-.K98.-", None, Player::South);
+        let (ctx_f, st_f) = RootContext::build(&prob_fl).unwrap();
+        assert_eq!(quick_tricks_ns(&st_f, &ctx_f), 1);
     }
 }

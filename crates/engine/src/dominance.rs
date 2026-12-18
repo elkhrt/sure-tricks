@@ -938,11 +938,10 @@ fn universal_quick_tricks_ew(state: &State, ctx: &RootContext) -> (u8, [u8; 4]) 
 
     let mut total = 0u8;
     let mut mr = [13u8; 4];
+    let mut best_lt = 0u8;
+    // Compute `(min_rem_e[s], min_rem_w[s])` across all shapes in `state.valid_shapes`
+    // for 100%-universal lead-through quick tricks (works even when ALL EW cards are floating!).
     for s in 0..4 {
-        let pl = pinned_leader[s];
-        if pl == 0 {
-            continue;
-        }
         let safe = if ti == Some(s) || (!n_has_t && !s_has_t) {
             13u8
         } else {
@@ -958,29 +957,83 @@ fn universal_quick_tricks_ew(state: &State, ctx: &RootContext) -> (u8, [u8; 4]) 
         if safe == 0 {
             continue;
         }
-        let others =
-            state.ns_cards[0][s] | state.ns_cards[1][s] | pinned_partner[s] | state.floating[s];
-        let k = if others == 0 {
-            (pl.count_ones() as u8).min(safe)
-        } else {
-            let thr = top_rank(others);
-            ((pl >> (thr + 1)).count_ones() as u8).min(safe)
-        };
-        if k > 0 {
-            total = total.saturating_add(k);
-            // Mark the lowest rank among those `k` top cards (so PartitionTT verifies ownership).
-            let mut m = pl;
-            let mut rem_k = k;
-            let mut r = 13u8;
-            while rem_k > 0 && m != 0 {
-                r = top_rank(m);
-                m &= !(1u16 << r);
-                rem_k -= 1;
+        // 1. Pinned leader top cashers (summable across suits since leader stays on lead).
+        let pl = pinned_leader[s];
+        if pl != 0 {
+            let others =
+                state.ns_cards[0][s] | state.ns_cards[1][s] | pinned_partner[s] | state.floating[s];
+            let k = if others == 0 {
+                (pl.count_ones() as u8).min(safe)
+            } else {
+                let thr = top_rank(others);
+                ((pl >> (thr + 1)).count_ones() as u8).min(safe)
+            };
+            if k > 0 {
+                total = total.saturating_add(k);
+                let mut m = pl;
+                let mut rem_k = k;
+                let mut r = 13u8;
+                while rem_k > 0 && m != 0 {
+                    r = top_rank(m);
+                    m &= !(1u16 << r);
+                    rem_k -= 1;
+                }
+                mr[s] = r;
             }
-            mr[s] = r;
+        }
+        // 2. Universal single-suit lead-through quick tricks (independent of EW card split!):
+        //    - If leader has >= 1 card in `s` across all shapes and EW holds top_1 > NS,
+        //      EW is guaranteed >= 1 trick in `s`.
+        //    - If BOTH defenders have >= k cards in `s` across all shapes, `safe >= k`, and
+        //      EW combined holds top `k` cards strictly above NS, EW is guaranteed >= k tricks
+        //      in `s` by induction (zero blockage possible since `len >= k > k - 1`).
+        let opp_s = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
+        if opp_s != 0 && !state.valid_shapes.is_empty() {
+            let ns_s = state.ns_cards[0][s] | state.ns_cards[1][s];
+            let opp_top = if ns_s == 0 {
+                opp_s.count_ones() as u8
+            } else {
+                let thr = top_rank(ns_s);
+                (opp_s >> (thr + 1)).count_ones() as u8
+            };
+            if opp_top > 0 {
+                let lo_e = state.played_e[s] as usize;
+                let hi_e = (ctx.opp_counts[s] - state.played_w[s]) as usize;
+                let mut min_e = hi_e;
+                for k in lo_e..=hi_e {
+                    if !state.valid_shapes.and(ctx.mask_eq[s][k]).is_empty() {
+                        min_e = k;
+                        break;
+                    }
+                }
+                let mut max_e = lo_e;
+                for k in (lo_e..=hi_e).rev() {
+                    if !state.valid_shapes.and(ctx.mask_eq[s][k]).is_empty() {
+                        max_e = k;
+                        break;
+                    }
+                }
+                let min_rem_e = (min_e as u8).saturating_sub(state.played_e[s]);
+                let min_rem_w = (ctx.opp_counts[s].saturating_sub(max_e as u8))
+                    .saturating_sub(state.played_w[s]);
+                let min_rem_leader = if leader_is_e { min_rem_e } else { min_rem_w };
+                let mut lt_k = opp_top.min(safe).min(min_rem_e).min(min_rem_w);
+                if lt_k == 0 && min_rem_leader >= 1 {
+                    lt_k = 1;
+                }
+                if lt_k > best_lt {
+                    best_lt = lt_k;
+                }
+            }
         }
     }
-    (total, mr)
+    if best_lt >= total {
+        // Lead-through bound depends ONLY on `valid_shapes` and `ns_cards` (not EW card split!),
+        // so `[13; 4]` is 100% sound and maximally general in PartitionTT!
+        (best_lt, [13; 4])
+    } else {
+        (total, mr)
+    }
 }
 
 pub fn can_ever_make_fast(

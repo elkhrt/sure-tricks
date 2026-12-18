@@ -17645,16 +17645,28 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                     }
                 }
 
-                // 2. Extend top 2 distinct-lead `alt_combinations` via `extend_combination_fixed_lead`
-                //    so strong alternative opening leads (e.g. `♥K` vs `♣A`) are never starved!
+                // 2. Extend top 3 distinct-lead `alt_combinations` via `extend_combination_fixed_lead`
+                //    (prioritizing never-yet-extended leads first so strong lines like `♣T` / `♥K`
+                //    are never starved behind earlier Stage-3 seeds!).
                 if !self.alt_combinations.is_empty() && self.best_combination.layouts < self.total_layouts {
                     let best_first = self.best_combination.leads.first().copied();
                     let mut new_alts = Vec::with_capacity(self.alt_combinations.len());
                     let mut ext_cnt = 0usize;
-                    let old_alts = std::mem::take(&mut self.alt_combinations);
+                    let mut old_alts = std::mem::take(&mut self.alt_combinations);
+                    old_alts.sort_by(|a, b| {
+                        let a_unseen = a
+                            .leads
+                            .first()
+                            .is_some_and(|c| !self.last_ext_alt_best.contains_key(c));
+                        let b_unseen = b
+                            .leads
+                            .first()
+                            .is_some_and(|c| !self.last_ext_alt_best.contains_key(c));
+                        b_unseen.cmp(&a_unseen).then_with(|| b.layouts.cmp(&a.layouts))
+                    });
                     for alt in old_alts {
                         let alt_first = alt.leads.first().copied();
-                        let should_ext = ext_cnt < 2
+                        let should_ext = ext_cnt < 3
                             && alt_first.is_some()
                             && alt_first != best_first
                             && alt.layouts < self.total_layouts
