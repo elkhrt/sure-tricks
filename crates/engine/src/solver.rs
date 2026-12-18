@@ -215,10 +215,12 @@ impl Solver {
         ctx: &RootContext,
         target_total_ns: u8,
     ) -> (bool, Option<Card>) {
-        // Fast 1-witness concrete DD pre-check on deep symbolic roots (`rem >= 6`):
-        // - If a concrete witness fails DD, `can_make` is 100%-soundly `false` in ~1ms!
-        // - If the witness wins DD and returns a legal declarer move, seed `hint_tt` so we try
-        //   the witness's winning lead FIRST instead of wasting budget on losing suits (e.g. S->H->D->C)!
+        // Fast concrete DD witness pre-check + fair root-move slicing on deep symbolic roots:
+        // 1. If ANY sampled concrete witness fails DD, `can_make` is 100%-soundly `false` in ~1ms!
+        // 2. If `max_nodes` is set on a declarer lead with `rem >= 6`, prune any root move that
+        //    fails DD on a concrete witness (~1ms each) and allocate escalating fair node slices
+        //    across surviving moves so Move #1 (e.g. `♠9`) can NEVER starve a fast winning move
+        //    in a later suit (e.g. `♣7`)!
         let rem = state.remaining_tricks();
         if !self.follow_hints_only
             && self.config.use_quick_tricks
@@ -226,26 +228,155 @@ impl Solver {
             && state.floating != [0; 4]
             && state.tricks_ns < target_total_ns
             && state.tricks_ns + rem >= target_total_ns
-            && self.probe_strategy_hint(state).is_none()
         {
             let w_cap = self
                 .config
                 .max_nodes
                 .map(|m| (m / 8).clamp(2_000, 25_000))
                 .unwrap_or(25_000);
-            if let Some((ew, ww)) = state.extract_witness_layout(ctx) {
-                let dd = DdState::from_concrete(state, ctx, ew, ww);
-                self.dd_solver.reset_search_limits(Some(w_cap));
-                let (w_ok, w_mv, _) = self.dd_solver.can_make_full(&dd, target_total_ns);
-                if !self.dd_solver.aborted() {
-                    if !w_ok {
-                        return (false, None);
+            let mut witnesses: Vec<DdState> = Vec::new();
+            let mut root_w_mv: Option<Card> = None;
+            let sh_ids = select_diverse_shapes(state, ctx, 2);
+            for (wi, &sid) in sh_ids.iter().enumerate() {
+                if let Some((ew, ww)) = state.extract_witness_for_shape(ctx, sid) {
+                    let dd = DdState::from_concrete(state, ctx, ew, ww);
+                    self.dd_solver.reset_search_limits(Some(w_cap));
+                    let (w_ok, w_mv, _) = self.dd_solver.can_make_full(&dd, target_total_ns);
+                    if !self.dd_solver.aborted() {
+                        if !w_ok {
+                            return (false, None);
+                        }
+                        if wi == 0 {
+                            root_w_mv = w_mv;
+                        }
+                        witnesses.push(dd);
                     }
-                    if state.current_player().is_declarer_side() {
-                        if let Some(c) = w_mv {
-                            if state.apply_move(ctx, c).is_some() {
-                                self.record_strategy_hint(state, c);
+                }
+            }
+            if let (Some(dd0), Some(w_mv)) = (witnesses.first().copied(), root_w_mv) {
+                if state.current_player().is_declarer_side()
+                    && self.probe_strategy_hint(state).is_none()
+                    && state.apply_move(ctx, w_mv).is_some()
+                {
+                    self.record_strategy_hint(state, w_mv);
+                }
+                // Walk up to 12 plies (3 tricks) of witness 0's DD PV via cheap TT lookups.
+                let mut cur_st = *state;
+                let mut cur_dd = dd0;
+                let mut next_mv = Some(w_mv);
+                for ply in 0..12 {
+                    let mv = if ply == 0 {
+                        next_mv.take()
+                    } else if cur_st.current_player().is_declarer_side() {
+                        self.dd_solver.reset_search_limits(Some(500));
+                        let (p_ok, p_mv, _) =
+                            self.dd_solver.can_make_full(&cur_dd, target_total_ns);
+                        if self.dd_solver.aborted() || !p_ok {
+                            break;
+                        }
+                        p_mv
+                    } else {
+                        let mut def_buf = Vec::new();
+                        cur_st.legal_moves_equiv(ctx, &mut def_buf);
+                        def_buf.into_iter().find(|&c| cur_dd.apply_move(c).is_some())
+                    };
+                    let Some(c) = mv else {
+                        break;
+                    };
+                    let Some(nst) = cur_st.apply_move(ctx, c) else {
+                        break;
+                    };
+                    let Some(ndd) = cur_dd.apply_move(c) else {
+                        break;
+                    };
+                    if cur_st.current_player().is_declarer_side()
+                        && self.probe_strategy_hint(&cur_st).is_none()
+                    {
+                        self.record_strategy_hint(&cur_st, c);
+                    }
+                    cur_st = nst;
+                    cur_dd = ndd;
+                }
+            }
+
+            // Fair escalating root-move slicing when `max_nodes` is bounded on declarer's turn.
+            if state.current_player().is_declarer_side() {
+                if let Some(total_limit) = self.config.max_nodes {
+                    if total_limit >= 60_000 {
+                        let mut moves = Vec::new();
+                        state.legal_moves_equiv(ctx, &mut moves);
+                        if moves.len() > 1 {
+                            // Promote hint move to front.
+                            if let Some(h) = self.probe_strategy_hint(state) {
+                                if let Some(pos) = moves.iter().position(|&c| c == h) {
+                                    moves.swap(0, pos);
+                                }
                             }
+                            // 100%-sound concrete witness pruning of losing root moves.
+                            if !witnesses.is_empty() {
+                                let mv_cap = 8_000u64;
+                                moves.retain(|&c| {
+                                    for dd in &witnesses {
+                                        if let Some(child_dd) = dd.apply_move(c) {
+                                            self.dd_solver.reset_search_limits(Some(mv_cap));
+                                            let (m_ok, _, _) = self
+                                                .dd_solver
+                                                .can_make_full(&child_dd, target_total_ns);
+                                            if !self.dd_solver.aborted() && !m_ok {
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                    true
+                                });
+                            }
+                            if moves.is_empty() {
+                                self.aborted = false;
+                                return (false, None);
+                            }
+                            let mut active = moves;
+                            let mut slice = (total_limit / (active.len() as u64 * 2).max(2))
+                                .clamp(15_000, 120_000);
+                            while !active.is_empty() && self.nodes < total_limit {
+                                let mut next_active = Vec::new();
+                                for &c in &active {
+                                    let rem_b = total_limit.saturating_sub(self.nodes);
+                                    if rem_b == 0 {
+                                        next_active.push(c);
+                                        continue;
+                                    }
+                                    let Some(child) = state.apply_move(ctx, c) else {
+                                        continue;
+                                    };
+                                    let child_cap = slice.min(rem_b);
+                                    self.pending_hints.clear();
+                                    self.config.max_nodes = Some(self.nodes.saturating_add(child_cap));
+                                    self.aborted = false;
+                                    let (ok, _, _) =
+                                        self.can_make_inner(&child, ctx, target_total_ns);
+                                    self.config.max_nodes = Some(total_limit);
+                                    if !self.aborted && ok {
+                                        for &(idx, card) in &self.pending_hints {
+                                            self.hint_tt[idx] = Some(card);
+                                        }
+                                        self.pending_hints.clear();
+                                        self.record_strategy_hint(state, c);
+                                        return (true, Some(c));
+                                    }
+                                    self.pending_hints.clear();
+                                    if self.aborted {
+                                        next_active.push(c);
+                                    }
+                                }
+                                active = next_active;
+                                if active.is_empty() {
+                                    self.aborted = false;
+                                    return (false, None);
+                                }
+                                slice = slice.saturating_mul(2);
+                            }
+                            self.aborted = true;
+                            return (false, None);
                         }
                     }
                 }

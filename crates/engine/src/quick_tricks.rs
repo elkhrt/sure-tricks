@@ -116,7 +116,30 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
             &max_opp_after,
             ctx.trump,
         );
-        let total = pre_tricks + 1 + post_tricks;
+        let mut total = pre_tricks + 1 + post_tricks;
+        // In No-Trump (`ctx.trump.is_none()`), if leader has additional top winners in suits
+        // `s != e` where partner is now void (`p_after[s] == 0`), leader can cash up to `idle`
+        // of them before crossing to partner, with partner discarding cards not needed for
+        // `pre_tricks + 1 + post_tricks`. Since `p_after[s] == 0`, partner never leads suit `s`
+        // during `post_tricks`, and opponents cannot ruff in NT.
+        if ctx.trump.is_none() && total < rem {
+            let mut idle = rem.saturating_sub(total);
+            for s in 0..4 {
+                if s == e || idle == 0 {
+                    continue;
+                }
+                let k_s = leader_top[s].min(partner_hand[s].count_ones() as u8);
+                let extra_avail = leader_top[s].saturating_sub(k_s);
+                if extra_avail > 0 {
+                    let take = extra_avail.min(idle);
+                    if (partner_hand[s] | opp[s]) != 0 {
+                        mr[s] = mr[s].min(nth_top_rank(leader_hand[s], k_s + take));
+                    }
+                    total += take;
+                    idle -= take;
+                }
+            }
+        }
         if total > best {
             for s in 0..4 {
                 mr[s] = mr[s].min(post_mr[s]);
@@ -879,5 +902,33 @@ mod tests {
         unblocked.allowed_east_shapes = Some(vec![[2, 3, 0, 0]]);
         let (ctx_ub, st_ub) = RootContext::build(&unblocked).unwrap();
         assert_eq!(quick_tricks_ns(&st_ub, &ctx_ub), 5);
+    }
+
+    #[test]
+    fn test_ns_nt_void_partner_extra_cashers_soundness() {
+        // 1. 5-card NT endgame: North on lead with ♣AK (2 winners, South VOID in clubs),
+        //    ♥6 (entry to South's ♥A), and ♠32. South has ♥AKQ (3 tricks) and ♦32 (2 idle discards).
+        //    North cashes ♣AK (South discards ♦32), crosses ♥6->♥A, South cashes ♥KQ = 5 tricks!
+        let prob = make_problem(
+            "32.6.-.AK",
+            "-.AKQ.32.-",
+            "AKQ.98.AKQ.QJ",
+            None,
+            Player::North,
+        );
+        let (ctx, st) = RootContext::build(&prob).unwrap();
+        assert_eq!(quick_tricks_ns(&st, &ctx), 5);
+
+        // 2. 4-card NT endgame: North has ♣AK ♥6 ♠2, South has ♥AKQ2 (1 idle card ♥2).
+        //    North cashes ♣A (South discards ♥2), crosses ♥6->♥A, South cashes ♥KQ = 4 tricks!
+        let prob2 = make_problem(
+            "2.6.-.AK",
+            "-.AKQ2.-.-",
+            "AK.98.AK.QJ",
+            None,
+            Player::North,
+        );
+        let (ctx2, st2) = RootContext::build(&prob2).unwrap();
+        assert_eq!(quick_tricks_ns(&st2, &ctx2), 4);
     }
 }
