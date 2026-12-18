@@ -13735,7 +13735,7 @@ fn extend_combination_over_uncovered_with_dead(
             .map(|s| st_pe[s].count_ones() + st_pw[s].count_ones())
             .sum();
         let st_w = count_layouts(st, ctx);
-        if pin_cnt > 2 && st_w.saturating_mul(50) < base_w {
+        if st_w.saturating_mul(200) < base_w || (pin_cnt > 2 && st_w.saturating_mul(50) < base_w) {
             continue;
         }
         let mut disj_sh = st.valid_shapes;
@@ -13864,17 +13864,64 @@ fn extend_combination_over_uncovered_with_dead(
                 .filter(|&(w, _)| w > 0)
                 .collect();
             all_sh.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-            for (_, sidx) in all_sh {
-                if p5a_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            // Fast 1-shape fixed-strategy pre-filter (`can_make_following_hints`) followed by
+            // ONE sound batch verification (binary-splitting only on conflict), instead of
+            // timing out after 5 shapes with slow one-by-one full `can_make` calls!
+            let unp_filter_b = node_budget.min(50_000);
+            let unp_deadline = deadline.map(|d| {
+                let now = std::time::Instant::now();
+                if d > now {
+                    now + (d - now).mul_f64(0.35)
+                } else {
+                    now
+                }
+            });
+            let mut unp_winners: Vec<(u128, usize)> = Vec::new();
+            for &(w, sidx) in &all_sh {
+                if unp_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                     break;
                 }
-                let mut next_sh = unp_st.valid_shapes;
-                next_sh.set(sidx);
-                if let Some(trial) = build_state_with_explicit_pins(root, ctx, next_sh, &zero, &zero) {
-                    solver.reset_search_limits(Some(node_budget));
-                    let (ok, _) = solver.can_make(&trial, ctx, target);
-                    if !solver.aborted() && ok {
-                        unp_st = trial;
+                let mut one_sh = ShapeSet::EMPTY;
+                one_sh.set(sidx);
+                if let Some(one_st) =
+                    build_state_with_explicit_pins(root, ctx, one_sh, &zero, &zero)
+                {
+                    solver.reset_search_limits(Some(unp_filter_b));
+                    if solver.can_make_following_hints(&one_st, ctx, target) {
+                        unp_winners.push((w, sidx));
+                    }
+                }
+            }
+            if !unp_winners.is_empty() {
+                let mut stack: Vec<Vec<(u128, usize)>> = vec![unp_winners];
+                while let Some(batch) = stack.pop() {
+                    if unp_deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                        || batch.is_empty()
+                    {
+                        continue;
+                    }
+                    let mut next_sh = unp_st.valid_shapes;
+                    for &(_, sidx) in &batch {
+                        next_sh.set(sidx);
+                    }
+                    let ok_batch =
+                        build_state_with_explicit_pins(root, ctx, next_sh, &zero, &zero)
+                            .map(|trial| {
+                                solver.reset_search_limits(Some(node_budget));
+                                if solver.can_make_following_hints(&trial, ctx, target) {
+                                    unp_st = trial;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                    if !ok_batch && batch.len() > 1 {
+                        let mid = batch.len() / 2;
+                        let right = batch[mid..].to_vec();
+                        let left = batch[..mid].to_vec();
+                        stack.push(right);
+                        stack.push(left);
                     }
                 }
             }
@@ -16820,6 +16867,11 @@ pub struct AnytimeSymbolicSuitPlay<'a> {
     dd_solver_concrete: DdSolver,
     dead_tt: crate::tt::TranspositionTable,
     dd_heap: std::collections::BinaryHeap<TdSdQueueItem>,
+    /// Separate heap for all-losing-witness (`win_tier == 0`) regions, interleaved 1-in-4 pops
+    /// during `Partitioning` so exact DD-dead UB (`100% - dd_dead`) tightens alongside SD LB!
+    dead_heap: std::collections::BinaryHeap<TdSdQueueItem>,
+    /// Unpinned shapes proven 100% DD-dead (skipped automatically in Pass 5a/5b extensions!).
+    dead_shapes: ShapeSet,
     /// Large symbolic regions where `can_make` aborted and sampled witnesses all won DD:
     /// deferred to the next budget doubling instead of prematurely shattering them.
     deferred_win_candidates: Vec<TdSdQueueItem>,
@@ -16898,6 +16950,8 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
             dd_solver_concrete,
             dead_tt,
             dd_heap: std::collections::BinaryHeap::new(),
+            dead_heap: std::collections::BinaryHeap::new(),
+            dead_shapes: ShapeSet::EMPTY,
             deferred_win_candidates: Vec::new(),
             defer_counts: HashMap::new(),
             dd_seq: 0,
@@ -17112,7 +17166,12 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                     if pops_this_step > 0 && std::time::Instant::now() >= step_deadline {
                         break;
                     }
-                    let Some(item) = self.dd_heap.pop() else {
+                    let item = if !self.dd_heap.is_empty() {
+                        self.dd_heap.pop()
+                    } else {
+                        self.dead_heap.pop()
+                    };
+                    let Some(item) = item else {
                         break;
                     };
                     pops_this_step += 1;
@@ -17215,6 +17274,11 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                             w_def_hint,
                         );
                         if !ab && !can_ever {
+                            if explicit_pins_relative_to_root(&st, &self.root, self.ctx)
+                                == ([0; 4], [0; 4])
+                            {
+                                self.dead_shapes = self.dead_shapes.or(st.valid_shapes);
+                            }
                             self.dd_unknown_layouts = self.dd_unknown_layouts.saturating_sub(w);
                             self.dd_dead_layouts += w;
                             continue;
@@ -17264,22 +17328,32 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                             } else {
                                 (0u8, 0u8)
                             };
-                            self.dd_heap.push(TdSdQueueItem {
+                            let l_item = TdSdQueueItem {
                                 win_tier: l_tier,
                                 weight: wl,
                                 seq: self.dd_seq,
                                 state: left,
                                 clause: item.clause.with_pred(pred, true, self.ctx),
-                            });
+                            };
                             self.dd_seq += 1;
-                            self.dd_heap.push(TdSdQueueItem {
+                            if l_tier == 0 {
+                                self.dead_heap.push(l_item);
+                            } else {
+                                self.dd_heap.push(l_item);
+                            }
+                            let r_item = TdSdQueueItem {
                                 win_tier: r_tier,
                                 weight: wr,
                                 seq: self.dd_seq,
                                 state: right,
                                 clause: item.clause.with_pred(pred, false, self.ctx),
-                            });
+                            };
                             self.dd_seq += 1;
+                            if r_tier == 0 {
+                                self.dead_heap.push(r_item);
+                            } else {
+                                self.dd_heap.push(r_item);
+                            }
                             continue;
                         }
                     }
@@ -17288,7 +17362,10 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
 
                 // If `dd_heap` emptied (or no splits happened) while deferred symbolic candidates
                 // remain, double DD budgets and re-queue them so they certify whole!
-                if self.dd_heap.is_empty() && !self.deferred_win_candidates.is_empty() {
+                if self.dd_heap.is_empty()
+                    && self.dead_heap.is_empty()
+                    && !self.deferred_win_candidates.is_empty()
+                {
                     let cap = if self.dd_win_layouts == 0 { 1_000_000 } else { u64::MAX };
                     self.cur_dd_win_budget = self.cur_dd_win_budget.saturating_mul(2).min(cap);
                     self.cur_dd_dead_budget = self.cur_dd_dead_budget.saturating_mul(2).min(cap);
@@ -17301,6 +17378,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
 
                 // If the entire tree finished with 0 DD-makeable layouts, we are 100% DONE!
                 if self.dd_heap.is_empty()
+                    && self.dead_heap.is_empty()
                     && self.deferred_win_candidates.is_empty()
                     && self.regions.is_empty()
                     && self.pending_leaves.is_empty()
@@ -17406,8 +17484,9 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
             }
 
             AnytimeSuitPlayPhase::ParetoDp => {
-                let dd_complete =
-                    self.dd_heap.is_empty() && self.deferred_win_candidates.is_empty();
+                let dd_complete = self.dd_heap.is_empty()
+                    && self.dead_heap.is_empty()
+                    && self.deferred_win_candidates.is_empty();
                 let dp_cfg = SymbolicSuitPlayConfig {
                     root_sure_tricks_budget: self.cfg.root_sure_tricks_budget,
                     max_splits: 0,
@@ -17547,7 +17626,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                 {
                     let prev_l = self.best_combination.layouts;
                     let mut grew = false;
-                    if let Some(ext) = extend_combination_over_uncovered(
+                    if let Some(ext) = extend_combination_over_uncovered_with_dead(
                         &self.root,
                         self.ctx,
                         self.target,
@@ -17556,6 +17635,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                         best_time,
                         ext_budget,
                         self.cfg.tt_mb,
+                        self.dead_shapes,
                     ) {
                         if ext.layouts > prev_l {
                             self.best_combination = ext;
@@ -17602,7 +17682,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                 alt_time,
                                 ext_budget,
                                 self.cfg.tt_mb,
-                                ShapeSet::EMPTY,
+                                self.dead_shapes,
                             ) {
                                 self.last_ext_alt_best.insert(c0, (ext.layouts, ext_budget));
                                 if ext.layouts > self.best_combination.layouts {
@@ -17688,8 +17768,9 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
 
                 // Termination check: stop ONLY when mathematically exact (or optional caps reached).
                 let cards_left = self.ctx.cards_per_hand.saturating_sub(self.root.tricks_played);
-                let dd_complete =
-                    self.dd_heap.is_empty() && self.deferred_win_candidates.is_empty();
+                let dd_complete = self.dd_heap.is_empty()
+                    && self.dead_heap.is_empty()
+                    && self.deferred_win_candidates.is_empty();
                 if self.best_combination.layouts >= self.total_layouts {
                     self.phase = AnytimeSuitPlayPhase::Done;
                     return true;
