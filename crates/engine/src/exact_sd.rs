@@ -9652,15 +9652,19 @@ pub fn can_make_union(
     let mut nodes = 0u64;
     let mut memo: HashMap<UnionMemoKey, bool> = HashMap::new();
     let mut pending_hints: Vec<(State, Card)> = Vec::new();
+    let mut decl_killers: [[Option<Card>; 2]; 52] = [[None; 2]; 52];
+    let root_tricks = initial.first().map_or(0, |s| s.tricks_played);
     let res = can_make_union_inner(
         &initial,
         ctx,
         target,
+        root_tricks,
         solver,
         node_budget,
         &mut nodes,
         &mut memo,
         &mut pending_hints,
+        &mut decl_killers,
     );
     if res == Some(true) {
         for (st, c) in pending_hints {
@@ -9675,11 +9679,13 @@ fn can_make_union_inner(
     states: &[State],
     ctx: &RootContext,
     target: u8,
+    root_tricks: u8,
     solver: &mut Solver,
     node_budget: u64,
     nodes: &mut u64,
     memo: &mut HashMap<UnionMemoKey, bool>,
     pending_hints: &mut Vec<(State, Card)>,
+    decl_killers: &mut [[Option<Card>; 2]; 52],
 ) -> Option<bool> {
     if states.is_empty() {
         return Some(true);
@@ -9736,6 +9742,23 @@ fn can_make_union_inner(
         return Some(ok);
     }
 
+    // Mid-tree native handoff: once played cards reduce `diff_cards` to <= 1 card (or a
+    // native 1-pin conditional union), hand off immediately to `Solver::can_make` so it
+    // gets full PartitionTT, DdSolver upper-bound pruning, and killer move ordering!
+    let diff_bits: u32 = diff_cards.iter().map(|m| m.count_ones()).sum();
+    if s0.trick_len == 0 && diff_bits <= 2 {
+        if let Some(cond_st) = try_build_native_cond_union(states, ctx) {
+            let rem_b = node_budget.saturating_sub(*nodes).max(1);
+            solver.reset_search_limits(Some(rem_b));
+            let (ok, _) = solver.can_make(&cond_st, ctx, target);
+            *nodes = nodes.saturating_add(solver.nodes());
+            if solver.aborted() {
+                return None;
+            }
+            return Some(ok);
+        }
+    }
+
     let need_rem = target - s0.tricks_ns;
 
     // Fast O(1) sound quick-tricks pruning at trick starts!
@@ -9751,6 +9774,24 @@ fn can_make_union_inner(
             for st in states {
                 let (qt, _) = crate::quick_tricks::quick_tricks_ew_with_ranks(st, ctx);
                 if rem.saturating_sub(qt) < need_rem {
+                    return Some(false);
+                }
+            }
+        }
+        // Fast concrete DD-witness upper-bound pruning on deep multi-state unions: if a single
+        // concrete layout in `states[0]` or `states.last()` is already DD-dead, the union fails!
+        if rem >= 4 && states.len() >= 2 && node_budget.saturating_sub(*nodes) >= 16_000 {
+            let w_cap = 12_000u64.min(node_budget.saturating_sub(*nodes) / 2);
+            let (dead0, n0) = solver.dd_witness_fails(&states[0], ctx, target, w_cap);
+            *nodes = nodes.saturating_add(n0);
+            if dead0 {
+                return Some(false);
+            }
+            if states.len() >= 2 && node_budget.saturating_sub(*nodes) >= 12_000 {
+                let last = &states[states.len() - 1];
+                let (dead1, n1) = solver.dd_witness_fails(last, ctx, target, w_cap);
+                *nodes = nodes.saturating_add(n1);
+                if dead1 {
                     return Some(false);
                 }
             }
@@ -9786,14 +9827,25 @@ fn can_make_union_inner(
         s0.legal_moves_equiv(ctx, &mut moves);
         let hint = solver.probe_strategy_hint(&s0);
         solver.order_moves(&s0, ctx, ply, hint, &mut moves);
+        // Promote local per-ply declarer killers (discovered in sibling defender branches).
+        let mut dst = 0usize;
+        for &k_opt in &decl_killers[ply] {
+            if let Some(k) = k_opt {
+                if let Some(pos) = moves[dst..].iter().position(|&c| c == k) {
+                    let idx = dst + pos;
+                    moves[dst..=idx].rotate_right(1);
+                    dst += 1;
+                }
+            }
+        }
 
-        // Two-pass fair-budget search: on Pass 1, cap each move to a fair share of the
-        // remaining budget so a single slow losing move (e.g. drawing trumps prematurely)
-        // cannot starve an easy winning move later in the list!
+        // Two-pass fair-budget search ONLY at the top 2 tricks (`tricks_played <= root_tricks + 1`)
+        // to avoid exponential O(2^depth) re-search blowup deeper in the tree!
         let rem_total = node_budget.saturating_sub(*nodes);
-        let use_two_pass = moves.len() >= 2 && rem_total >= 4_000;
+        let use_two_pass =
+            s0.tricks_played <= root_tricks.saturating_add(1) && moves.len() >= 2 && rem_total >= 4_000;
         let pass1_slice = if use_two_pass {
-            (rem_total / (moves.len() as u64)).clamp(1_000, 25_000)
+            (rem_total / (moves.len() as u64)).clamp(2_000, 100_000)
         } else {
             rem_total
         };
@@ -9829,13 +9881,19 @@ fn can_make_union_inner(
                 &next_states,
                 ctx,
                 target,
+                root_tricks,
                 solver,
                 child_budget,
                 nodes,
                 memo,
                 pending_hints,
+                decl_killers,
             ) {
                 Some(true) => {
+                    if decl_killers[ply][0] != Some(c) {
+                        decl_killers[ply][1] = decl_killers[ply][0];
+                        decl_killers[ply][0] = Some(c);
+                    }
                     if pending_hints.len() < 4096 {
                         pending_hints.push((s0, c));
                     }
@@ -9847,11 +9905,12 @@ fn can_make_union_inner(
             }
         }
 
-        // Pass 2: if no move won on Pass 1 and budget remains, retry aborted moves with full budget.
+        // Pass 2: if no move won on Pass 1 and budget remains, retry aborted moves with fair slices.
         let mut saw_abort = !aborted_moves.is_empty();
         if !found && use_two_pass && !aborted_moves.is_empty() && *nodes < node_budget {
             saw_abort = false;
-            for &c in &aborted_moves {
+            let n_ab = aborted_moves.len();
+            for (idx_ab, &c) in aborted_moves.iter().enumerate() {
                 if *nodes >= node_budget {
                     saw_abort = true;
                     break;
@@ -9870,17 +9929,28 @@ fn can_make_union_inner(
                     continue;
                 }
                 compress_union_states(&mut next_states);
+                let rem_ab = (n_ab - idx_ab) as u64;
+                let rem_left = node_budget.saturating_sub(*nodes);
+                let p2_budget = (*nodes)
+                    .saturating_add((rem_left / rem_ab).max(50_000))
+                    .min(node_budget);
                 match can_make_union_inner(
                     &next_states,
                     ctx,
                     target,
+                    root_tricks,
                     solver,
-                    node_budget,
+                    p2_budget,
                     nodes,
                     memo,
                     pending_hints,
+                    decl_killers,
                 ) {
                     Some(true) => {
+                        if decl_killers[ply][0] != Some(c) {
+                            decl_killers[ply][1] = decl_killers[ply][0];
+                            decl_killers[ply][0] = Some(c);
+                        }
                         if pending_hints.len() < 4096 {
                             pending_hints.push((s0, c));
                         }
@@ -9971,11 +10041,13 @@ fn can_make_union_inner(
                 &next_states,
                 ctx,
                 target,
+                root_tricks,
                 solver,
                 node_budget,
                 nodes,
                 memo,
                 pending_hints,
+                decl_killers,
             ) {
                 Some(true) => {}
                 Some(false) => {
@@ -11049,7 +11121,12 @@ pub struct TopDownSdResult {
 
 #[derive(Clone)]
 struct TdSdQueueItem {
-    has_win_hint: bool,
+    /// Priority tier:
+    /// - `2`: child directly containing a DD-winning witness (drills straight down to massive
+    ///   100%-winning symbolic cores in 3-8 splits instead of pure breadth-first!)
+    /// - `1`: mixed/untested region with a win hint (or root)
+    /// - `0`: region where all sampled witnesses lost (defer until winning cores are found)
+    win_tier: u8,
     weight: u128,
     seq: u32,
     state: State,
@@ -11059,15 +11136,15 @@ struct TdSdQueueItem {
 impl Eq for TdSdQueueItem {}
 impl PartialEq for TdSdQueueItem {
     fn eq(&self, other: &Self) -> bool {
-        self.has_win_hint == other.has_win_hint
+        self.win_tier == other.win_tier
             && self.weight == other.weight
             && self.seq == other.seq
     }
 }
 impl Ord for TdSdQueueItem {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.has_win_hint
-            .cmp(&other.has_win_hint)
+        self.win_tier
+            .cmp(&other.win_tier)
             .then_with(|| self.weight.cmp(&other.weight))
             .then_with(|| other.seq.cmp(&self.seq))
     }
@@ -11147,7 +11224,7 @@ pub fn solve_top_down_sd_coalesce(
     let mut heap = std::collections::BinaryHeap::new();
     let mut seq = 0u32;
     heap.push(TdSdQueueItem {
-        has_win_hint: true,
+        win_tier: 1,
         weight: total_layouts,
         seq,
         state: *root,
@@ -11241,7 +11318,7 @@ pub fn solve_top_down_sd_coalesce(
                 let l_cl = item.clause.with_pred(pred, true, ctx);
                 let r_cl = item.clause.with_pred(pred, false, ctx);
                 heap.push(TdSdQueueItem {
-                    has_win_hint: true,
+                    win_tier: 1,
                     weight: wl,
                     seq,
                     state: left,
@@ -11249,7 +11326,7 @@ pub fn solve_top_down_sd_coalesce(
                 });
                 seq += 1;
                 heap.push(TdSdQueueItem {
-                    has_win_hint: true,
+                    win_tier: 1,
                     weight: wr,
                     seq,
                     state: right,
@@ -12130,6 +12207,7 @@ fn sym_suitplay_leaf_front(
     let mut certified_groups: Vec<(WorldBitSet, u128, State)> = Vec::new();
     let mut aborted_w: u128 = 0;
 
+    let num_ranked_groups = ranked.len();
     // Certify the top 8 heaviest explicit-pin groups (starting with unpinned if present);
     // all remaining leaves across the entire `active` set are then tested for unpinned
     // absorption into the heaviest certified base state below (zero leaves dropped!).
@@ -12150,7 +12228,7 @@ fn sym_suitplay_leaf_front(
         // Try the whole same-pin group first with a modest probe cap so a failing `all_st`
         // doesn't burn the entire root move's budget before individual regions are checked!
         let all_cap = if grp.len() > 1 {
-            (sp.leaf_budget / 4).min(60_000)
+            (sp.leaf_budget / 2).min(200_000)
         } else {
             sp.leaf_budget
         };
@@ -12191,14 +12269,18 @@ fn sym_suitplay_leaf_front(
                 b_new.cmp(&a_new).then_with(|| b.2.cmp(&a.2))
             });
         }
+        // Only skip a group via `best_covered` when there is a SINGLE pin group (`num_ranked_groups == 1`):
+        // with multiple pin groups, a group whose regions are inside `best_covered` can still combine
+        // with ANOTHER pin group outside `best_covered` to strictly beat `best_covered`!
+        let allow_bc_prune = num_ranked_groups == 1;
         let mut dead_ids: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut cluster_idx = 0usize;
         while !uncovered.is_empty() && cluster_idx < 2 && !sp.budget_hit() {
-            // If `best_covered` is set and every remaining uncovered region is ALREADY inside
-            // `best_covered`, no further cluster can escape subsumption by `best_covered`!
-            if let Some(ref bc) = sp.best_covered {
-                if uncovered.iter().all(|&(id, _, _)| bc.contains(id)) {
-                    break;
+            if allow_bc_prune {
+                if let Some(ref bc) = sp.best_covered {
+                    if uncovered.iter().all(|&(id, _, _)| bc.contains(id)) {
+                        break;
+                    }
                 }
             }
             // Find the heaviest winning seed in `uncovered` (warming `hint_tt` on it!).
@@ -12207,10 +12289,12 @@ fn sym_suitplay_leaf_front(
             let mut checked_idx = 0usize;
             while checked_idx < uncovered.len() && !sp.budget_hit() {
                 let cand = uncovered[checked_idx];
-                if let Some(ref bc) = sp.best_covered {
-                    if bc.contains(cand.0) {
-                        // All remaining candidates are inside `best_covered` -> subsumed!
-                        break;
+                if allow_bc_prune {
+                    if let Some(ref bc) = sp.best_covered {
+                        if bc.contains(cand.0) {
+                            // All remaining candidates are inside `best_covered` -> subsumed!
+                            break;
+                        }
                     }
                 }
                 let bs = seed_cap.min(sp.node_budget.saturating_sub(sp.nodes)).max(1);
@@ -12361,45 +12445,51 @@ fn sym_suitplay_leaf_front(
         }
         pareto_insert_bs(&mut front, base_mask.clone(), base_w);
 
-        // Extend `base_st` with any compatible shape-disjoint single-pin group via native
-        // `try_build_native_cond_union`, or fall back to `can_make_union` for same-shape /
-        // multi-pin combined chances (e.g. `♦J in W OR ♣K in W` on the same shape!).
-        let mut union_fallbacks = 0usize;
+        // Accumulate compatible certified pin-groups into `acc_states` via native
+        // `try_build_native_cond_union` or `can_make_union` (for same-shape / multi-pin
+        // combined chances like `W=♣Q,E=♣J` + `W=♣J,E=♣Q` + `W=♣QJ`), respecting `sp.leaf_budget`
+        // and `sp.budget_hit()` without artificial 2-group or 150k caps.
+        let mut acc_states: Vec<State> = vec![base_st];
+        let mut acc_mask = base_mask.clone();
+        let mut acc_w = base_w;
         for (other_mask, other_w, other_st) in certified_groups.iter().skip(1) {
             if sp.budget_hit() {
                 break;
             }
-            if !base_mask.and(other_mask).is_empty() {
+            if !acc_mask.and(other_mask).is_empty() {
                 continue;
             }
-            if let Some(cond_st) = try_build_native_cond_union(&[base_st, *other_st], sp.ctx) {
-                let b = sp
-                    .leaf_budget
-                    .min(sp.node_budget.saturating_sub(sp.nodes))
-                    .max(1);
+            let mut trial_states = acc_states.clone();
+            trial_states.push(*other_st);
+            let b = sp
+                .leaf_budget
+                .min(sp.node_budget.saturating_sub(sp.nodes))
+                .max(1);
+            let merged_ok = if let Some(cond_st) = try_build_native_cond_union(&trial_states, sp.ctx) {
                 sp.solver.reset_search_limits(Some(b));
                 let (ok, _) = sp.solver.can_make(&cond_st, sp.ctx, sp.target);
                 sp.nodes = sp.nodes.saturating_add(sp.solver.nodes());
-                if !sp.solver.aborted() && ok {
-                    let combined_mask = base_mask.or(other_mask);
-                    pareto_insert_bs(&mut front, combined_mask, base_w + other_w);
-                } else if sp.solver.aborted() {
-                    aborted_w = aborted_w.saturating_add(*other_w);
+                if sp.solver.aborted() {
+                    None
+                } else {
+                    Some(ok)
                 }
-            } else if union_fallbacks < 3 {
-                union_fallbacks += 1;
-                let union_b = (sp.leaf_budget / 2)
-                    .min(150_000)
-                    .min(sp.node_budget.saturating_sub(sp.nodes))
-                    .max(1);
-                let res = can_make_union(&[base_st, *other_st], sp.ctx, sp.target, sp.solver, union_b);
+            } else {
+                let res = can_make_union(&trial_states, sp.ctx, sp.target, sp.solver, b);
                 sp.nodes = sp.nodes.saturating_add(sp.solver.nodes());
-                if res == Some(true) {
-                    let combined_mask = base_mask.or(other_mask);
-                    pareto_insert_bs(&mut front, combined_mask, base_w + other_w);
-                } else if res.is_none() {
+                res
+            };
+            match merged_ok {
+                Some(true) => {
+                    acc_states = trial_states;
+                    acc_mask = acc_mask.or(other_mask);
+                    acc_w = acc_w.saturating_add(*other_w);
+                    pareto_insert_bs(&mut front, acc_mask.clone(), acc_w);
+                }
+                None => {
                     aborted_w = aborted_w.saturating_add(*other_w);
                 }
+                Some(false) => {}
             }
         }
     }
@@ -12877,9 +12967,11 @@ fn run_symbolic_suitplay_dp_with_seed(
             let mut best_root_w: u128 = 0;
             let mut any_aborted = false;
             let total_dp_budget = sp.node_budget;
+            let total_deadline = sp.deadline;
             let num_moves = moves.len().max(1) as u64;
             for (m_idx, &c) in moves.iter().enumerate() {
-                if sp.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                let now = std::time::Instant::now();
+                if total_deadline.is_some_and(|d| now >= d) {
                     any_aborted = true;
                     aborted_moves.push(c);
                     break;
@@ -12888,6 +12980,11 @@ fn run_symbolic_suitplay_dp_with_seed(
                 let rem_budget = total_dp_budget.saturating_sub(sp.nodes);
                 let slice = (rem_budget / remaining_moves).max(150_000);
                 sp.node_budget = sp.nodes.saturating_add(slice);
+                sp.deadline = total_deadline.map(|d| {
+                    let rem_dur = d.saturating_duration_since(now);
+                    let move_dur = rem_dur / (remaining_moves as u32);
+                    (now + move_dur.max(std::time::Duration::from_millis(50))).min(d)
+                });
                 let mut next_active = Vec::with_capacity(active.len());
                 let mut next_mask = WorldBitSet::empty(k);
                 for &(id, st) in &active {
@@ -12909,10 +13006,14 @@ fn run_symbolic_suitplay_dp_with_seed(
                     if w == 0 || m.is_empty() {
                         continue;
                     }
-                    if root_front.iter().any(|(old_m, _, _, _)| m.is_subset_of(old_m)) {
+                    if root_front.iter().any(|(old_m, _, old_c, _)| {
+                        m.is_subset_of(old_m) && (m != *old_m || *old_c == Some(c))
+                    }) {
                         continue;
                     }
-                    root_front.retain(|(old_m, _, _, _)| !old_m.is_subset_of(&m));
+                    root_front.retain(|(old_m, _, old_c, _)| {
+                        !(old_m.is_subset_of(&m) && (*old_m != m || *old_c == Some(c)))
+                    });
                     let is_full = m == full_mask;
                     if w > best_root_w {
                         best_root_w = w;
@@ -12930,6 +13031,7 @@ fn run_symbolic_suitplay_dp_with_seed(
                 }
             }
             sp.node_budget = total_dp_budget;
+            sp.deadline = total_deadline;
             let mut stripped: Vec<(WorldBitSet, u128, Option<Card>)> = root_front
                 .into_iter()
                 .map(|(m, w, c, _)| (m, w, c))
@@ -15106,8 +15208,9 @@ where
     F: FnMut(&SymbolicSuitPlayResult, bool, &str),
 {
     use crate::dominance::{
-        can_ever_make_fast, coalesce_flat_clauses, enumerate_concrete_layouts_exact,
-        sample_diverse_witnesses, split_dd_region_guided, FlatClause,
+        can_ever_make_fast, can_ever_make_fast_with_tt, coalesce_flat_clauses,
+        enumerate_concrete_layouts_exact, sample_diverse_witnesses, split_dd_region_guided,
+        FlatClause,
     };
 
     let total_layouts = count_layouts(root, ctx);
@@ -15251,13 +15354,14 @@ where
         use_dd_upper_bound: true,
     });
     let mut dd_solver = DdSolver::new(cfg.tt_mb.clamp(4, 16));
+    let mut dead_tt = crate::tt::TranspositionTable::new_mb(cfg.tt_mb.clamp(4, 16));
     let dd_deadline = cfg.dd_time_budget.map(|d| std::time::Instant::now() + d);
     let dd_expired = || dd_deadline.is_some_and(|d| std::time::Instant::now() >= d);
 
     let mut heap = std::collections::BinaryHeap::new();
     let mut seq = 0u32;
     heap.push(TdSdQueueItem {
-        has_win_hint: true,
+        win_tier: 1,
         weight: total_layouts,
         seq,
         state: *root,
@@ -15327,11 +15431,12 @@ where
 
         let mut w_win: Option<[SuitMask; 4]> = None;
         let mut w_dead: Option<[SuitMask; 4]> = None;
+        let mut w_def_hint: Option<Card> = None;
         let witnesses = sample_diverse_witnesses(&st, ctx, 4);
         for (ew, ww) in witnesses {
             let dd = DdState::from_concrete(&st, ctx, ew, ww);
             dd_solver.reset_search_limits(Some(100_000));
-            let (w_ok, _, _) = dd_solver.can_make_full(&dd, target);
+            let (w_ok, w_mv, _) = dd_solver.can_make_full(&dd, target);
             if !dd_solver.aborted() {
                 if w_ok {
                     if w_win.is_none() {
@@ -15339,6 +15444,9 @@ where
                     }
                 } else if w_dead.is_none() {
                     w_dead = Some(ew);
+                    if !st.current_player().is_declarer_side() {
+                        w_def_hint = w_mv;
+                    }
                 }
                 if w_win.is_some() && w_dead.is_some() {
                     break;
@@ -15375,8 +15483,15 @@ where
                     }
                 }
             } else {
-                let (can_ever, ab) =
-                    can_ever_make_fast(&st, ctx, target, cfg.dd_dead_node_budget, &mut dd_solver);
+                let (can_ever, ab) = can_ever_make_fast_with_tt(
+                    &st,
+                    ctx,
+                    target,
+                    cfg.dd_dead_node_budget,
+                    &mut dd_solver,
+                    &mut dead_tt,
+                    w_def_hint,
+                );
                 if !ab && !can_ever {
                     if explicit_pins_relative_to_root(&st, root, ctx) == ([0; 4], [0; 4]) {
                         dead_shapes = dead_shapes.or(st.valid_shapes);
@@ -15397,8 +15512,25 @@ where
             let wr = count_layouts(&right, ctx);
             if wl > 0 && wr > 0 && wl + wr == w {
                 dd_splits_used += 1;
+                let (l_tier, r_tier) = if let Some(w_e) = w_win {
+                    let orig_l = [
+                        w_e[0].count_ones() as u8 + st.played_e[0],
+                        w_e[1].count_ones() as u8 + st.played_e[1],
+                        w_e[2].count_ones() as u8 + st.played_e[2],
+                        w_e[3].count_ones() as u8 + st.played_e[3],
+                    ];
+                    if pred.eval(&orig_l, &w_e) {
+                        (2u8, 1u8)
+                    } else {
+                        (1u8, 2u8)
+                    }
+                } else if child_win_hint {
+                    (1u8, 1u8)
+                } else {
+                    (0u8, 0u8)
+                };
                 heap.push(TdSdQueueItem {
-                    has_win_hint: child_win_hint,
+                    win_tier: l_tier,
                     weight: wl,
                     seq,
                     state: left,
@@ -15406,7 +15538,7 @@ where
                 });
                 seq += 1;
                 heap.push(TdSdQueueItem {
-                    has_win_hint: child_win_hint,
+                    win_tier: r_tier,
                     weight: wr,
                     seq,
                     state: right,
@@ -15541,16 +15673,20 @@ where
     let tiny_full_dp = cards_left <= 10
         && (total_layouts <= 1_000 || (total_layouts <= 5_000 && regions.len() <= 12));
     let rounds: Vec<(u8, u64, u64, &'static str)> = if !anytime || cards_left <= 7 {
-        vec![(
-            if cards_left <= 8 {
-                u8::MAX
-            } else {
-                cfg.max_dp_tricks
-            },
-            cfg.dp_node_budget,
-            cfg.dp_leaf_node_budget,
-            "Finalizing…",
-        )]
+        if cards_left <= 7 {
+            vec![(u8::MAX, cfg.dp_node_budget, cfg.dp_leaf_node_budget, "Finalizing…")]
+        } else if (cards_left == 8 || cfg.max_dp_tricks >= 1) && !regions.is_empty() {
+            // Always run a fast `max_dp_tricks = 0` leaf-certification pass over ALL regions first
+            // so deep DP on 8–13c deals never collapses to a partial abort when Stage 1 proved wins.
+            let target_depth = if cards_left == 8 { u8::MAX } else { cfg.max_dp_tricks };
+            let r0_dp = (cfg.dp_node_budget / 3).max(2_000_000).min(cfg.dp_node_budget);
+            vec![
+                (0, r0_dp, cfg.dp_leaf_node_budget, "Deepening search…"),
+                (target_depth, cfg.dp_node_budget, cfg.dp_leaf_node_budget, "Finalizing…"),
+            ]
+        } else {
+            vec![(cfg.max_dp_tricks, cfg.dp_node_budget, cfg.dp_leaf_node_budget, "Finalizing…")]
+        }
     } else if cards_left == 8 {
         if regions.len() >= 2 {
             vec![
@@ -15621,9 +15757,21 @@ where
         {
             continue;
         }
+        let r_time_budget = if !anytime && rounds.len() == 2 {
+            cfg.dp_time_budget.map(|d| {
+                if r_idx == 0 {
+                    d.mul_f64(0.35).max(std::time::Duration::from_secs(2))
+                } else {
+                    d.mul_f64(0.65).max(std::time::Duration::from_secs(2))
+                }
+            })
+        } else {
+            cfg.dp_time_budget
+        };
         let r_cfg = SymbolicSuitPlayConfig {
             dp_node_budget: r_dp_budget,
             dp_leaf_node_budget: r_leaf_budget,
+            dp_time_budget: r_time_budget,
             max_dp_tricks: r_max_dp_tricks,
             ..cfg.clone()
         };
@@ -15720,6 +15868,20 @@ where
             all_combos.push(c);
         }
         all_combos.sort_by(|a, b| b.layouts.cmp(&a.layouts));
+
+        // Sound Stage-1 fallback: if DP timed out with 0 combos while Stage 1 already proved
+        // at least one single-dummy winning region, seed `best_combination` with `regions[0]`
+        // so Stages 4–6 can still extend and equalize it rather than returning 0%.
+        if all_combos.is_empty() && best_combination.layouts == 0 && !regions.is_empty() {
+            let r0 = &regions[0];
+            all_combos.push(SingleDummyCombination {
+                layouts: r0.layouts,
+                prob_pct: (r0.layouts as f64) * 100.0 / (total_layouts as f64),
+                leads: Vec::new(),
+                states: vec![r0.state],
+                clauses: r0.clauses.clone(),
+            });
+        }
 
         let raw_improved = round_top_raw > best_raw_dp_layouts;
         if raw_improved {
@@ -15848,8 +16010,8 @@ where
                 }
                 all_combos.push(c.clone());
             }
-        all_combos.sort_by(|a, b| b.layouts.cmp(&a.layouts));
-        alt_combinations = select_pareto_alts(&best_combination, all_combos.clone());
+            all_combos.sort_by(|a, b| b.layouts.cmp(&a.layouts));
+            alt_combinations = select_pareto_alts(&best_combination, all_combos.clone());
     }
     // Stage 6: Cross-Line Peer-Leaf Equalization (100% sound via `can_make_union`).
     // Ensures all displayed lines (`best_combination` + top alternatives) are evaluated on
@@ -16275,28 +16437,31 @@ pub enum AnytimeSuitPlayPhase {
     Done,
 }
 
-/// Configuration for `AnytimeSymbolicSuitPlay` (smoothly escalates across rounds until
-/// `dd_unknown_layouts == 0` and all single-dummy opportunities are exhausted).
+/// Configuration for `AnytimeSymbolicSuitPlay` (smoothly escalates all budgets across rounds
+/// until mathematically exact — `dd_unknown == 0` AND (`LB == DD ceiling` OR full-depth exact
+/// Pareto DP completes without abort) — unless optional ceiling caps are explicitly set).
 #[derive(Clone, Debug)]
 pub struct AnytimeSuitPlayConfig {
     /// Root 100% Sure-Tricks pre-check budget (`None` = unlimited exact guarantee; default: `None`).
     pub root_sure_tricks_budget: Option<u64>,
     /// Number of DD partition splits per round (default: 250).
     pub splits_per_round: u32,
-    /// Initial per-check DD win node budget (default: 150_000).
+    /// Initial per-check DD win node budget (default: 150_000; escalates 2× when needed).
     pub initial_dd_win_budget: u64,
-    /// Initial per-check DD dead node budget (default: 80_000).
+    /// Initial per-check DD dead node budget (default: 80_000; escalates 2× when needed).
     pub initial_dd_dead_budget: u64,
-    /// Initial Stage 3/4/5 leaf `Solver::can_make` node budget (default: 120_000).
+    /// Initial Stage 3/4/5 leaf `Solver::can_make` node budget (default: 150_000).
     pub initial_leaf_budget: u64,
-    /// Maximum leaf node budget ceiling during budget escalation (default: 1_000_000).
-    pub max_leaf_budget: u64,
+    /// Optional ceiling for leaf node budget during escalation (`None` = escalate until exact).
+    pub max_leaf_budget: Option<u64>,
     /// Initial Stage 3 Pareto DP node budget per round (default: 40_000_000).
     pub initial_dp_node_budget: u64,
-    /// Initial DP trick depth before leaf handoff (default: 1).
+    /// Optional ceiling for DP node budget during escalation (`None` = escalate until exact).
+    pub max_dp_node_budget: Option<u64>,
+    /// Initial DP trick depth before leaf handoff (default: 0 = fast full-region leaf pass first).
     pub initial_dp_tricks: u8,
-    /// Maximum DP trick depth ceiling when escalating after `dd_unknown == 0` (default: 2).
-    pub max_dp_tricks_cap: u8,
+    /// Optional ceiling for DP trick depth (`None` = escalate all the way to `u8::MAX` exact DP).
+    pub max_dp_tricks_cap: Option<u8>,
     /// Maximum Pareto front size (default: 24).
     pub max_front_size: usize,
     /// Transposition table size in MB (default: 32).
@@ -16310,11 +16475,12 @@ impl Default for AnytimeSuitPlayConfig {
             splits_per_round: 250,
             initial_dd_win_budget: 150_000,
             initial_dd_dead_budget: 80_000,
-            initial_leaf_budget: 120_000,
-            max_leaf_budget: 1_000_000,
+            initial_leaf_budget: 150_000,
+            max_leaf_budget: None,
             initial_dp_node_budget: 40_000_000,
-            initial_dp_tricks: 1,
-            max_dp_tricks_cap: 2,
+            max_dp_node_budget: None,
+            initial_dp_tricks: 0,
+            max_dp_tricks_cap: None,
             max_front_size: 24,
             tt_mb: 32,
         }
@@ -16360,7 +16526,12 @@ pub struct AnytimeSymbolicSuitPlay<'a> {
     // Persistent Stage 1 DD partition state (never restarted across rounds!)
     dd_solver_main: Solver,
     dd_solver_concrete: DdSolver,
+    dead_tt: crate::tt::TranspositionTable,
     dd_heap: std::collections::BinaryHeap<TdSdQueueItem>,
+    /// Large symbolic regions where `can_make` aborted and sampled witnesses all won DD:
+    /// deferred to the next budget doubling instead of prematurely shattering them.
+    deferred_win_candidates: Vec<TdSdQueueItem>,
+    defer_counts: HashMap<u32, u8>,
     dd_seq: u32,
     dd_splits_used: u32,
     dd_win_layouts: u128,
@@ -16377,7 +16548,11 @@ pub struct AnytimeSymbolicSuitPlay<'a> {
     cur_leaf_budget: u64,
     cur_dp_node_budget: u64,
     cur_dp_tricks: u8,
+    last_dp_aborted: bool,
     round_start_best_layouts: u128,
+    last_ext_best_layouts: u128,
+    last_ext_leaf_budget: u64,
+    last_ext_alt_best: HashMap<Card, (u128, u64)>,
 
     // Monotonic best results
     best_combination: SingleDummyCombination,
@@ -16403,9 +16578,10 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
             tt_mb: cfg.tt_mb,
             max_nodes: Some(cfg.initial_dd_win_budget),
             use_quick_tricks: true,
-            use_dd_upper_bound: false,
+            use_dd_upper_bound: true,
         });
         let dd_solver_concrete = DdSolver::new(cfg.tt_mb.clamp(4, 16));
+        let dead_tt = crate::tt::TranspositionTable::new_mb(cfg.tt_mb.clamp(4, 16));
         let phase = if total_layouts == 0 {
             AnytimeSuitPlayPhase::Done
         } else {
@@ -16420,6 +16596,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
             cur_leaf_budget: cfg.initial_leaf_budget,
             cur_dp_node_budget: cfg.initial_dp_node_budget,
             cur_dp_tricks: cfg.initial_dp_tricks,
+            last_dp_aborted: false,
             cfg,
             total_layouts,
             phase,
@@ -16427,7 +16604,10 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
             root_proven_not_100_pct: false,
             dd_solver_main,
             dd_solver_concrete,
+            dead_tt,
             dd_heap: std::collections::BinaryHeap::new(),
+            deferred_win_candidates: Vec::new(),
+            defer_counts: HashMap::new(),
             dd_seq: 0,
             dd_splits_used: 0,
             dd_win_layouts: 0,
@@ -16436,6 +16616,9 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
             pending_leaves: Vec::new(),
             regions: Vec::new(),
             round_start_best_layouts: 0,
+            last_ext_best_layouts: 0,
+            last_ext_leaf_budget: 0,
+            last_ext_alt_best: HashMap::new(),
             best_combination: empty_combo,
             alt_combinations: Vec::new(),
         }
@@ -16459,18 +16642,22 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                 (n as f64 / self.total_layouts as f64) * 100.0
             }
         };
+        let eff_dd_win = self.dd_win_layouts.max(self.best_combination.layouts);
+        let eff_dd_unk = self
+            .total_layouts
+            .saturating_sub(eff_dd_win.saturating_add(self.dd_dead_layouts));
         AnytimeSuitPlaySnapshot {
             phase: self.phase,
             done: self.is_done(),
             rounds_completed: self.rounds_completed,
             total_layouts: self.total_layouts,
             dd_splits_used: self.dd_splits_used,
-            dd_win_layouts: self.dd_win_layouts,
+            dd_win_layouts: eff_dd_win,
             dd_dead_layouts: self.dd_dead_layouts,
-            dd_unknown_layouts: self.dd_unknown_layouts,
-            dd_win_pct: pct(self.dd_win_layouts),
+            dd_unknown_layouts: eff_dd_unk,
+            dd_win_pct: pct(eff_dd_win),
             dd_dead_pct: pct(self.dd_dead_layouts),
-            dd_unknown_pct: pct(self.dd_unknown_layouts),
+            dd_unknown_pct: pct(eff_dd_unk),
             regions_count: self.regions.len(),
             best_combination: self.best_combination.clone(),
             alt_combinations: self.alt_combinations.clone(),
@@ -16500,7 +16687,10 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
 
     /// Executes ONE clean anytime phase quantum. Returns `false` if already `Done`.
     pub fn step(&mut self) -> bool {
-        use crate::dominance::{can_ever_make_fast, coalesce_flat_clauses, split_dd_region, FlatClause};
+        use crate::dominance::{
+            can_ever_make_fast_with_tt, coalesce_flat_clauses, sample_diverse_witnesses,
+            split_dd_region_guided, FlatClause,
+        };
 
         if self.is_done() {
             return false;
@@ -16511,68 +16701,92 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
 
             AnytimeSuitPlayPhase::RootCheck => {
                 // Stage 0a: Guaranteed 100% Sure-Tricks root pre-check.
-                let mut sure_solver = Solver::new(SolveConfig {
-                    tt_mb: self.cfg.tt_mb,
-                    max_nodes: self.cfg.root_sure_tricks_budget,
-                    use_quick_tricks: true,
-                    use_dd_upper_bound: true,
-                });
-                let (ok, mv_opt) = sure_solver.can_make(&self.root, self.ctx, self.target);
-                if !sure_solver.aborted() {
-                    if ok {
-                        let mut leads = extract_line_leads(
-                            &self.root,
-                            self.ctx,
-                            self.target,
-                            &mut sure_solver,
-                            self.cfg.root_sure_tricks_budget.unwrap_or(2_000_000),
-                        );
-                        if leads.is_empty() {
-                            if let Some(mv) = mv_opt {
-                                leads.push(mv);
-                            }
+                // Stage 0a: Fast witness pre-check (up to 8 diverse concrete layouts) before
+                // spending a large symbolic `can_make` budget at the root. If ANY concrete
+                // witness is DD-dead, the root is immediately proven < 100% in milliseconds!
+                let mut init_win_witness = false;
+                let mut init_loss_witness = false;
+                for (ew, ww) in sample_diverse_witnesses(&self.root, self.ctx, 8) {
+                    let dd = DdState::from_concrete(&self.root, self.ctx, ew, ww);
+                    self.dd_solver_concrete.reset_search_limits(Some(100_000));
+                    let (w_ok, _, _) = self.dd_solver_concrete.can_make_full(&dd, self.target);
+                    if !self.dd_solver_concrete.aborted() {
+                        if w_ok {
+                            init_win_witness = true;
+                        } else {
+                            init_loss_witness = true;
                         }
-                        let clause = FlatClause::unconstrained(self.ctx);
-                        let block = CoalescedSdBlock {
-                            state: self.root,
-                            clauses: vec![clause.clone()],
-                            layouts: self.total_layouts,
-                        };
-                        self.regions = vec![block];
-                        self.dd_win_layouts = self.total_layouts;
-                        self.dd_unknown_layouts = 0;
-                        self.best_combination = SingleDummyCombination {
-                            layouts: self.total_layouts,
-                            prob_pct: 100.0,
-                            leads,
-                            states: vec![self.root],
-                            clauses: vec![clause],
-                        };
-                        self.phase = AnytimeSuitPlayPhase::Done;
-                        return true;
-                    } else {
-                        self.root_proven_not_100_pct = true;
+                        if init_win_witness && init_loss_witness {
+                            break;
+                        }
+                    }
+                }
+                if init_loss_witness {
+                    self.root_proven_not_100_pct = true;
+                } else {
+                    // All sampled concrete witnesses won (or aborted): try proving 100% sure-tricks
+                    // with a bounded Init budget (300k max for Init so 12-trick deals stay snappy).
+                    let init_budget = self
+                        .cfg
+                        .root_sure_tricks_budget
+                        .map(|b| b.min(300_000))
+                        .or(Some(300_000));
+                    let mut sure_solver = Solver::new(SolveConfig {
+                        tt_mb: self.cfg.tt_mb,
+                        max_nodes: init_budget,
+                        use_quick_tricks: true,
+                        use_dd_upper_bound: true,
+                    });
+                    let (ok, mv_opt) = sure_solver.can_make(&self.root, self.ctx, self.target);
+                    if !sure_solver.aborted() {
+                        if ok {
+                            let mut leads = extract_line_leads(
+                                &self.root,
+                                self.ctx,
+                                self.target,
+                                &mut sure_solver,
+                                self.cfg.root_sure_tricks_budget.unwrap_or(2_000_000),
+                            );
+                            if leads.is_empty() {
+                                if let Some(mv) = mv_opt {
+                                    leads.push(mv);
+                                }
+                            }
+                            let clause = FlatClause::unconstrained(self.ctx);
+                            let block = CoalescedSdBlock {
+                                state: self.root,
+                                clauses: vec![clause.clone()],
+                                layouts: self.total_layouts,
+                            };
+                            self.regions = vec![block];
+                            self.dd_win_layouts = self.total_layouts;
+                            self.dd_unknown_layouts = 0;
+                            self.best_combination = SingleDummyCombination {
+                                layouts: self.total_layouts,
+                                prob_pct: 100.0,
+                                leads,
+                                states: vec![self.root],
+                                clauses: vec![clause],
+                            };
+                            self.phase = AnytimeSuitPlayPhase::Done;
+                            return true;
+                        } else {
+                            self.root_proven_not_100_pct = true;
+                        }
                     }
                 }
 
-                // Stage 0b: Root 0% DD-dead early exit.
-                let mut witness_dead = false;
-                if let Some((ew, ww)) = self.root.extract_witness_layout(self.ctx) {
-                    let dd = DdState::from_concrete(&self.root, self.ctx, ew, ww);
-                    self.dd_solver_concrete.reset_search_limits(Some(150_000));
-                    let (w_ok, _, _) = self.dd_solver_concrete.can_make_full(&dd, self.target);
-                    if !self.dd_solver_concrete.aborted() && !w_ok {
-                        witness_dead = true;
-                    }
-                }
-                if witness_dead {
+                // Stage 0b: Root 0% DD-dead early exit (only if no concrete witness won).
+                if !init_win_witness && init_loss_witness {
                     let dead_b = self.cur_dd_dead_budget.max(250_000);
-                    let (can_ever, ab) = can_ever_make_fast(
+                    let (can_ever, ab) = can_ever_make_fast_with_tt(
                         &self.root,
                         self.ctx,
                         self.target,
                         dead_b,
                         &mut self.dd_solver_concrete,
+                        &mut self.dead_tt,
+                        None,
                     );
                     if !ab && !can_ever {
                         self.dd_dead_layouts = self.total_layouts;
@@ -16584,7 +16798,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
 
                 // Initialize persistent Stage 1 DD heap with `root`.
                 self.dd_heap.push(TdSdQueueItem {
-                    has_win_hint: true,
+                    win_tier: 1,
                     weight: self.total_layouts,
                     seq: self.dd_seq,
                     state: self.root,
@@ -16598,12 +16812,18 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
 
             AnytimeSuitPlayPhase::Partitioning => {
                 let mut splits_this_step = 0u32;
+                let mut pops_this_step = 0u32;
                 let max_step_splits = self.cfg.splits_per_round.max(1);
+                let step_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
 
                 while splits_this_step < max_step_splits {
+                    if pops_this_step > 0 && std::time::Instant::now() >= step_deadline {
+                        break;
+                    }
                     let Some(item) = self.dd_heap.pop() else {
                         break;
                     };
+                    pops_this_step += 1;
                     let st = item.state;
                     let w = item.weight;
 
@@ -16625,13 +16845,55 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                         continue;
                     }
 
-                    // Test `Solver::can_make` FIRST (skip redundant root check if Stage 0 proved false).
-                    if !(item.seq == 0 && self.root_proven_not_100_pct) {
-                        let n_sh = st.valid_shapes.0.iter().map(|x| x.count_ones()).sum::<u32>();
+                    // Sample diverse concrete witnesses FIRST (fast: ~2-5ms for 6 witnesses!).
+                    // This gives us:
+                    //  - Immediate proof that `can_make` is FALSE if any witness fails DD (saves
+                    //    wasting `cur_dd_win_budget` symbolic nodes on mixed regions!).
+                    //  - Witness-guided split `(win_witness, loss_witness)` for `split_dd_region_guided`.
+                    //  - Fast DD-dead trigger when all witnesses fail DD.
+                    let mut win_witness: Option<[SuitMask; 4]> = None;
+                    let mut loss_witness: Option<[SuitMask; 4]> = None;
+                    let mut w_decl_hint: Option<Card> = None;
+                    let mut w_def_hint: Option<Card> = None;
+                    for (ew, ww) in sample_diverse_witnesses(&st, self.ctx, 6) {
+                        let dd = DdState::from_concrete(&st, self.ctx, ew, ww);
+                        self.dd_solver_concrete.reset_search_limits(Some(100_000));
+                        let (w_ok, w_mv, _) = self.dd_solver_concrete.can_make_full(&dd, self.target);
+                        if !self.dd_solver_concrete.aborted() {
+                            if w_ok {
+                                if win_witness.is_none() {
+                                    win_witness = Some(ew);
+                                    if st.current_player().is_declarer_side() {
+                                        w_decl_hint = w_mv;
+                                    }
+                                }
+                            } else if loss_witness.is_none() {
+                                loss_witness = Some(ew);
+                                if !st.current_player().is_declarer_side() {
+                                    w_def_hint = w_mv;
+                                }
+                            }
+                            if win_witness.is_some() && loss_witness.is_some() {
+                                break;
+                            }
+                        }
+                    }
+
+                    // Test `Solver::can_make` ONLY when no losing concrete witness was found!
+                    // (If a losing witness exists, `can_make` is guaranteed false — skip it!)
+                    let mut can_make_aborted = false;
+                    let n_sh = st.valid_shapes.0.iter().map(|x| x.count_ones()).sum::<u32>();
+                    let n_float: u32 = st.floating.iter().map(|m| m.count_ones()).sum();
+                    if loss_witness.is_none() && !(item.seq == 0 && self.root_proven_not_100_pct) {
+                        if let Some(hc) = w_decl_hint {
+                            if st.apply_move(self.ctx, hc).is_some() {
+                                self.dd_solver_main.record_strategy_hint(&st, hc);
+                            }
+                        }
                         let eff_budget = if n_sh > 32 {
-                            (self.cur_dd_win_budget / 5).max(20_000)
+                            (self.cur_dd_win_budget / 4).max(40_000)
                         } else if n_sh > 8 {
-                            (self.cur_dd_win_budget / 2).max(50_000)
+                            (self.cur_dd_win_budget / 2).max(80_000)
                         } else {
                             self.cur_dd_win_budget
                         };
@@ -16647,25 +16909,18 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                             });
                             continue;
                         }
+                        can_make_aborted = self.dd_solver_main.aborted();
                     }
 
-                    // Fast concrete witness + DD-dead pruning.
-                    let mut witness_dead = false;
-                    if let Some((ew, ww)) = st.extract_witness_layout(self.ctx) {
-                        let dd = DdState::from_concrete(&st, self.ctx, ew, ww);
-                        self.dd_solver_concrete.reset_search_limits(Some(100_000));
-                        let (w_ok, _, _) = self.dd_solver_concrete.can_make_full(&dd, self.target);
-                        if !self.dd_solver_concrete.aborted() && !w_ok {
-                            witness_dead = true;
-                        }
-                    }
-                    if witness_dead {
-                        let (can_ever, ab) = can_ever_make_fast(
+                    if win_witness.is_none() && loss_witness.is_some() {
+                        let (can_ever, ab) = can_ever_make_fast_with_tt(
                             &st,
                             self.ctx,
                             self.target,
                             self.cur_dd_dead_budget,
                             &mut self.dd_solver_concrete,
+                            &mut self.dead_tt,
+                            w_def_hint,
                         );
                         if !ab && !can_ever {
                             self.dd_unknown_layouts = self.dd_unknown_layouts.saturating_sub(w);
@@ -16674,15 +16929,51 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                         }
                     }
 
-                    // Split cleanly on named predicate.
-                    if let Some((pred, left, right)) = split_dd_region(&st, self.ctx) {
+                    // Anti-oversplitting guard: only defer compact regions (`n_sh <= 8 || n_float <= 16`)
+                    // where `can_make` aborted and all 6 sampled witnesses won DD (at most 1 deferral).
+                    if can_make_aborted
+                        && win_witness.is_some()
+                        && loss_witness.is_none()
+                        && (n_sh <= 8 || n_float <= 16)
+                    {
+                        let prev_defers = self.defer_counts.get(&item.seq).copied().unwrap_or(0);
+                        if prev_defers < 1 {
+                            self.defer_counts.insert(item.seq, prev_defers + 1);
+                            self.deferred_win_candidates.push(item);
+                            continue;
+                        }
+                    }
+
+                    // Split cleanly on a witness-guided predicate.
+                    let guided = match (&win_witness, &loss_witness) {
+                        (Some(w_e), Some(d_e)) => Some((w_e, d_e)),
+                        _ => None,
+                    };
+                    if let Some((pred, left, right)) =
+                        split_dd_region_guided(&st, self.ctx, guided)
+                    {
                         let wl = count_layouts(&left, self.ctx);
                         let wr = count_layouts(&right, self.ctx);
                         if wl > 0 && wr > 0 && wl + wr == w {
                             self.dd_splits_used += 1;
                             splits_this_step += 1;
+                            let (l_tier, r_tier) = if let Some(w_e) = win_witness {
+                                let orig_l = [
+                                    w_e[0].count_ones() as u8 + st.played_e[0],
+                                    w_e[1].count_ones() as u8 + st.played_e[1],
+                                    w_e[2].count_ones() as u8 + st.played_e[2],
+                                    w_e[3].count_ones() as u8 + st.played_e[3],
+                                ];
+                                if pred.eval(&orig_l, &w_e) {
+                                    (2u8, 1u8)
+                                } else {
+                                    (1u8, 2u8)
+                                }
+                            } else {
+                                (0u8, 0u8)
+                            };
                             self.dd_heap.push(TdSdQueueItem {
-                                has_win_hint: true,
+                                win_tier: l_tier,
                                 weight: wl,
                                 seq: self.dd_seq,
                                 state: left,
@@ -16690,7 +16981,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                             });
                             self.dd_seq += 1;
                             self.dd_heap.push(TdSdQueueItem {
-                                has_win_hint: true,
+                                win_tier: r_tier,
                                 weight: wr,
                                 seq: self.dd_seq,
                                 state: right,
@@ -16703,8 +16994,25 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                     // Unsplittable non-concrete region (should not happen): keep weight accounted.
                 }
 
+                // If `dd_heap` emptied (or no splits happened) while deferred symbolic candidates
+                // remain, double DD budgets and re-queue them so they certify whole!
+                if self.dd_heap.is_empty() && !self.deferred_win_candidates.is_empty() {
+                    let cap = if self.dd_win_layouts == 0 { 1_000_000 } else { u64::MAX };
+                    self.cur_dd_win_budget = self.cur_dd_win_budget.saturating_mul(2).min(cap);
+                    self.cur_dd_dead_budget = self.cur_dd_dead_budget.saturating_mul(2).min(cap);
+                    let mut re = Vec::new();
+                    std::mem::swap(&mut re, &mut self.deferred_win_candidates);
+                    for it in re {
+                        self.dd_heap.push(it);
+                    }
+                }
+
                 // If the entire tree finished with 0 DD-makeable layouts, we are 100% DONE!
-                if self.dd_heap.is_empty() && self.regions.is_empty() && self.pending_leaves.is_empty() {
+                if self.dd_heap.is_empty()
+                    && self.deferred_win_candidates.is_empty()
+                    && self.regions.is_empty()
+                    && self.pending_leaves.is_empty()
+                {
                     self.phase = AnytimeSuitPlayPhase::Done;
                     return true;
                 }
@@ -16828,16 +17136,23 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                     self.total_layouts,
                     &dp_cfg,
                 );
+                self.last_dp_aborted = dp_aborted;
                 if dp_aborted {
                     // Automatically scale up DP node budget so the next round finishes cleanly!
-                    self.cur_dp_node_budget =
-                        self.cur_dp_node_budget.saturating_mul(2).min(800_000_000);
+                    let next_dp = self.cur_dp_node_budget.saturating_mul(2);
+                    self.cur_dp_node_budget = match self.cfg.max_dp_node_budget {
+                        Some(cap) => next_dp.min(cap),
+                        None => next_dp,
+                    };
                 }
                 if let Some(top) = combos.first() {
-                    if top.layouts > self.best_combination.layouts {
-                        self.best_combination = top.clone();
-                    }
                     let mut merged_alts = self.alt_combinations.clone();
+                    if top.layouts > self.best_combination.layouts {
+                        let old_best = std::mem::replace(&mut self.best_combination, top.clone());
+                        if old_best.layouts > 0 {
+                            merged_alts.push(old_best);
+                        }
+                    }
                     for c in combos.into_iter().skip(1) {
                         if !merged_alts
                             .iter()
@@ -16903,7 +17218,10 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                     );
                     if let Some(better) = upgraded {
                         if better.layouts > self.best_combination.layouts {
-                            self.best_combination = better;
+                            let old_best = std::mem::replace(&mut self.best_combination, better);
+                            if old_best.layouts > 0 {
+                                self.alt_combinations.push(old_best);
+                            }
                         }
                     }
                 }
@@ -16916,17 +17234,25 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
             }
 
             AnytimeSuitPlayPhase::UncoveredExtension => {
+                let ext_budget = self.cur_leaf_budget.max(300_000);
+                let base_ext_secs = (4 + self.rounds_completed as u64 * 2).min(15);
+                let best_time = Some(std::time::Duration::from_secs(base_ext_secs));
+                let alt_time = Some(std::time::Duration::from_secs((base_ext_secs * 3 / 4).max(2)));
+
+                // 1. Extend `best_combination` ONLY when it grew or `cur_leaf_budget` escalated
+                //    (avoids wasting 10-15s re-extending an unchanged line every round!).
                 if self.best_combination.layouts > 0
                     && self.best_combination.layouts < self.total_layouts
+                    && (self.best_combination.layouts > self.last_ext_best_layouts
+                        || ext_budget > self.last_ext_leaf_budget)
                 {
-                    let ext_budget = self.cur_leaf_budget.max(300_000);
                     if let Some(ext) = extend_combination_over_uncovered(
                         &self.root,
                         self.ctx,
                         self.target,
                         self.total_layouts,
                         &self.best_combination,
-                        None,
+                        best_time,
                         ext_budget,
                         self.cfg.tt_mb,
                     ) {
@@ -16934,45 +17260,217 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                             self.best_combination = ext;
                         }
                     }
+                    self.last_ext_best_layouts = self.best_combination.layouts;
+                    self.last_ext_leaf_budget = ext_budget;
+                }
+
+                // 2. Extend top 2 distinct-lead `alt_combinations` via `extend_combination_fixed_lead`
+                //    so strong alternative opening leads (e.g. `♥K` vs `♣A`) are never starved!
+                if !self.alt_combinations.is_empty() && self.best_combination.layouts < self.total_layouts {
+                    let best_first = self.best_combination.leads.first().copied();
+                    let mut new_alts = Vec::with_capacity(self.alt_combinations.len());
+                    let mut ext_cnt = 0usize;
+                    let old_alts = std::mem::take(&mut self.alt_combinations);
+                    for alt in old_alts {
+                        let alt_first = alt.leads.first().copied();
+                        let should_ext = ext_cnt < 2
+                            && alt_first.is_some()
+                            && alt_first != best_first
+                            && alt.layouts < self.total_layouts
+                            && {
+                                let c0 = alt_first.unwrap();
+                                match self.last_ext_alt_best.get(&c0) {
+                                    Some(&(prev_l, prev_b)) => {
+                                        alt.layouts > prev_l || ext_budget > prev_b
+                                    }
+                                    None => true,
+                                }
+                            };
+                        if should_ext {
+                            let c0 = alt_first.unwrap();
+                            ext_cnt += 1;
+                            if let Some(ext) = extend_combination_fixed_lead(
+                                &self.root,
+                                self.ctx,
+                                self.target,
+                                self.total_layouts,
+                                &alt,
+                                alt_time,
+                                ext_budget,
+                                self.cfg.tt_mb,
+                                ShapeSet::EMPTY,
+                            ) {
+                                self.last_ext_alt_best.insert(c0, (ext.layouts, ext_budget));
+                                if ext.layouts > self.best_combination.layouts {
+                                    let old_best = std::mem::replace(&mut self.best_combination, ext);
+                                    self.last_ext_best_layouts = self.best_combination.layouts;
+                                    new_alts.push(old_best);
+                                } else {
+                                    new_alts.push(ext);
+                                }
+                                continue;
+                            }
+                            self.last_ext_alt_best.insert(c0, (alt.layouts, ext_budget));
+                        }
+                        new_alts.push(alt);
+                    }
+                    new_alts.sort_unstable_by(|a, b| b.layouts.cmp(&a.layouts));
+                    // Deduplicate `alt_combinations` by opening lead (excluding `best_combination`'s
+                    // opening lead if we already have distinct competing leads) so users see the top
+                    // distinct opening plays rather than duplicates of the same opening lead.
+                    let best_lead = self.best_combination.leads.first().copied();
+                    let mut deduped: Vec<SingleDummyCombination> = Vec::new();
+                    let mut seen_leads: Vec<Card> = Vec::new();
+                    if let Some(bl) = best_lead {
+                        seen_leads.push(bl);
+                    }
+                    for alt in new_alts {
+                        if let Some(c0) = alt.leads.first().copied() {
+                            if !seen_leads.contains(&c0) {
+                                seen_leads.push(c0);
+                                deduped.push(alt);
+                            }
+                        }
+                    }
+                    deduped.truncate(4);
+                    self.alt_combinations = deduped;
+                }
+
+                // 3. Stage 6 peer-leaf equalization (bounded 2s cap) so best & alts are compared fairly.
+                let dd_ceiling = self.total_layouts.saturating_sub(self.dd_dead_layouts);
+                if self.best_combination.layouts > 0
+                    && !self.alt_combinations.is_empty()
+                    && self.best_combination.layouts < dd_ceiling
+                {
+                    let mut displayed = Vec::with_capacity(1 + self.alt_combinations.len());
+                    displayed.push(self.best_combination.clone());
+                    displayed.extend(self.alt_combinations.iter().cloned());
+                    let stage1_states: Vec<State> =
+                        self.regions.iter().map(|r| r.state.clone()).collect();
+                    let improved = equalize_displayed_lines_on_peer_leaves(
+                        &self.root,
+                        self.ctx,
+                        self.target,
+                        self.total_layouts,
+                        &mut displayed,
+                        &stage1_states,
+                        ext_budget,
+                        Some(std::time::Duration::from_secs(2)),
+                        self.cfg.tt_mb,
+                    );
+                    if improved {
+                        displayed.sort_by(|a, b| b.layouts.cmp(&a.layouts));
+                        self.best_combination = displayed.remove(0);
+                        let best_lead = self.best_combination.leads.first().copied();
+                        let mut deduped = Vec::new();
+                        let mut seen = Vec::new();
+                        if let Some(bl) = best_lead {
+                            seen.push(bl);
+                        }
+                        for alt in displayed {
+                            if let Some(c0) = alt.leads.first().copied() {
+                                if !seen.contains(&c0) {
+                                    seen.push(c0);
+                                    deduped.push(alt);
+                                }
+                            }
+                        }
+                        deduped.truncate(4);
+                        self.alt_combinations = deduped;
+                    }
                 }
 
                 self.rounds_completed += 1;
 
-                // Termination check: is there anything left to do?
+                // Termination check: stop ONLY when mathematically exact (or optional caps reached).
+                let cards_left = self.ctx.cards_per_hand.saturating_sub(self.root.tricks_played);
+                let dd_complete =
+                    self.dd_heap.is_empty() && self.deferred_win_candidates.is_empty();
                 if self.best_combination.layouts >= self.total_layouts {
                     self.phase = AnytimeSuitPlayPhase::Done;
                     return true;
                 }
-                if self.dd_heap.is_empty() && self.best_combination.layouts >= self.dd_win_layouts {
-                    // Exact: LB == DD ceiling!
+                if dd_complete && self.best_combination.layouts >= self.dd_win_layouts {
+                    // Exact: LB == exact DD ceiling!
+                    self.phase = AnytimeSuitPlayPhase::Done;
+                    return true;
+                }
+                if dd_complete && self.cur_dp_tricks >= cards_left && !self.last_dp_aborted {
+                    // Exact: full-depth Pareto DP over all remaining tricks finished with 0 aborts!
                     self.phase = AnytimeSuitPlayPhase::Done;
                     return true;
                 }
 
-                if !self.dd_heap.is_empty() {
-                    // More DD unknown regions remain in the persistent heap — keep partitioning!
+                if !dd_complete {
+                    // More DD unknown regions (or deferred symbolic regions) remain — escalate
+                    // DD budgets gently and keep partitioning!
+                    if !self.deferred_win_candidates.is_empty() {
+                        self.cur_dd_win_budget = self.cur_dd_win_budget.saturating_mul(2);
+                        self.cur_dd_dead_budget = self.cur_dd_dead_budget.saturating_mul(2);
+                        let mut re = Vec::new();
+                        std::mem::swap(&mut re, &mut self.deferred_win_candidates);
+                        for it in re {
+                            self.dd_heap.push(it);
+                        }
+                    }
                     self.round_start_best_layouts = self.best_combination.layouts;
                     self.phase = AnytimeSuitPlayPhase::Partitioning;
                     return true;
                 }
 
-                // All DD unknowns are 0 (`dd_heap` is empty). Escalate budgets & DP depth until
-                // ceilings are reached or no more progress can be made!
-                let can_escalate_budget = self.cur_leaf_budget < self.cfg.max_leaf_budget;
-                let can_escalate_depth = self.cur_dp_tricks < self.cfg.max_dp_tricks_cap;
-                if can_escalate_budget || can_escalate_depth {
-                    if can_escalate_budget {
+                // All DD unknowns are 0 (`dd_complete == true`). Escalate leaf budget, DP node
+                // budget, and DP trick depth monotonically until exact (or optional user caps hit).
+                let leaf_cap = self.cfg.max_leaf_budget.unwrap_or(u64::MAX);
+                let dp_node_cap = self.cfg.max_dp_node_budget.unwrap_or(u64::MAX);
+                let depth_cap = self.cfg.max_dp_tricks_cap.unwrap_or(u8::MAX);
+                let can_escalate_leaf = self.cur_leaf_budget < leaf_cap;
+                let can_escalate_dp_nodes = self.cur_dp_node_budget < dp_node_cap;
+                let can_escalate_depth =
+                    self.cur_dp_tricks < depth_cap && self.cur_dp_tricks < cards_left;
+
+                if self.last_dp_aborted && (can_escalate_leaf || can_escalate_dp_nodes) {
+                    // Previous DP round aborted at current depth: double budgets before deepening.
+                    if can_escalate_leaf {
                         self.cur_leaf_budget =
-                            self.cur_leaf_budget.saturating_mul(2).min(self.cfg.max_leaf_budget);
+                            self.cur_leaf_budget.saturating_mul(2).min(leaf_cap);
+                    }
+                    if can_escalate_dp_nodes {
                         self.cur_dp_node_budget =
-                            self.cur_dp_node_budget.saturating_mul(2).min(400_000_000);
+                            self.cur_dp_node_budget.saturating_mul(2).min(dp_node_cap);
+                    }
+                    self.round_start_best_layouts = self.best_combination.layouts;
+                    self.phase = AnytimeSuitPlayPhase::ParetoDp;
+                } else if can_escalate_depth {
+                    // Cleanly deepen DP by 1 trick (jumping to u8::MAX once >= cards_left).
+                    let next_depth = self.cur_dp_tricks.saturating_add(1);
+                    self.cur_dp_tricks = if next_depth >= cards_left {
+                        u8::MAX
                     } else {
-                        self.cur_dp_tricks = self.cur_dp_tricks.saturating_add(1);
+                        next_depth.min(depth_cap)
+                    };
+                    if can_escalate_leaf {
+                        self.cur_leaf_budget =
+                            self.cur_leaf_budget.saturating_mul(2).min(leaf_cap);
+                    }
+                    if can_escalate_dp_nodes {
+                        self.cur_dp_node_budget =
+                            self.cur_dp_node_budget.saturating_mul(2).min(dp_node_cap);
+                    }
+                    self.round_start_best_layouts = self.best_combination.layouts;
+                    self.phase = AnytimeSuitPlayPhase::ParetoDp;
+                } else if can_escalate_leaf || can_escalate_dp_nodes {
+                    if can_escalate_leaf {
+                        self.cur_leaf_budget =
+                            self.cur_leaf_budget.saturating_mul(2).min(leaf_cap);
+                    }
+                    if can_escalate_dp_nodes {
+                        self.cur_dp_node_budget =
+                            self.cur_dp_node_budget.saturating_mul(2).min(dp_node_cap);
                     }
                     self.round_start_best_layouts = self.best_combination.layouts;
                     self.phase = AnytimeSuitPlayPhase::ParetoDp;
                 } else {
-                    // Nothing left to do!
+                    // User-configured optional caps all reached!
                     self.phase = AnytimeSuitPlayPhase::Done;
                 }
                 true
@@ -18609,10 +19107,11 @@ mod tests {
                 initial_dd_win_budget: 50_000,
                 initial_dd_dead_budget: 50_000,
                 initial_leaf_budget: 50_000,
-                max_leaf_budget: 100_000,
+                max_leaf_budget: None,
                 initial_dp_node_budget: 500_000,
-                initial_dp_tricks: 1,
-                max_dp_tricks_cap: 2,
+                max_dp_node_budget: None,
+                initial_dp_tricks: 0,
+                max_dp_tricks_cap: None,
                 max_front_size: 24,
                 tt_mb: 2,
             };

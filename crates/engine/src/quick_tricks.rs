@@ -27,15 +27,22 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
     }
 
     let safe_rounds = compute_ns_safe_rounds(state, ctx, &opp);
+    let max_opp_len = compute_max_opp_len(state, ctx);
 
     let leader_idx = state.lead.ns_index();
     let partner_idx = 1 - leader_idx;
     let leader_hand = state.ns_cards[leader_idx];
     let partner_hand = state.ns_cards[partner_idx];
 
-    // Option 1: Leader cashes top winners without transferring lead to partner.
-    let (mut best, mut best_mr) =
-        cash_leader_only(&leader_hand, &partner_hand, &opp, &safe_rounds, ctx.trump);
+    // Option 1: Leader cashes top winners (and length winners when opp voided) without transferring lead.
+    let (mut best, mut best_mr) = cash_leader_only(
+        &leader_hand,
+        &partner_hand,
+        &opp,
+        &safe_rounds,
+        &max_opp_len,
+        ctx.trump,
+    );
     if best >= rem {
         return (rem, best_mr);
     }
@@ -68,6 +75,7 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
         let mut l_after = leader_hand;
         let mut p_after = partner_hand;
         let mut safe_after = safe_rounds;
+        let mut max_opp_after = max_opp_len;
         let mut pre_tricks = 0u8;
         let mut mr = [13u8; 4];
 
@@ -85,6 +93,7 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
                 if safe_after[s] < 13 {
                     safe_after[s] -= k_s;
                 }
+                max_opp_after[s] = max_opp_after[s].saturating_sub(k_s);
                 pre_tricks += k_s;
             }
         }
@@ -97,9 +106,16 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
         if safe_after[e] < 13 {
             safe_after[e] -= 1;
         }
+        max_opp_after[e] = max_opp_after[e].saturating_sub(1);
 
-        let (post_tricks, post_mr) =
-            cash_leader_only(&p_after, &l_after, &opp, &safe_after, ctx.trump);
+        let (post_tricks, post_mr) = cash_leader_only(
+            &p_after,
+            &l_after,
+            &opp,
+            &safe_after,
+            &max_opp_after,
+            ctx.trump,
+        );
         let total = pre_tricks + 1 + post_tricks;
         if total > best {
             for s in 0..4 {
@@ -281,6 +297,19 @@ fn nth_top_rank(mut m: SuitMask, mut k: u8) -> u8 {
     r
 }
 
+/// For each suit `s`, computes the maximum remaining length either defender can hold
+/// across all shapes in `state.valid_shapes`.
+fn compute_max_opp_len(state: &State, ctx: &RootContext) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    for s in 0..4 {
+        let (min_e, max_e) = east_orig_range(state, ctx, s);
+        let max_rem_e = max_e.saturating_sub(state.played_e[s]);
+        let max_rem_w = (ctx.opp_counts[s].saturating_sub(min_e)).saturating_sub(state.played_w[s]);
+        out[s] = max_rem_e.max(max_rem_w);
+    }
+    out
+}
+
 /// Sound lower bound on tricks `leader_hand` can cash directly while staying on lead,
 /// together with a 100% sound `min_rank: [u8; 4]` witness.
 fn cash_leader_only(
@@ -288,15 +317,28 @@ fn cash_leader_only(
     partner_hand: &[SuitMask; 4],
     opp: &[SuitMask; 4],
     safe_rounds: &[u8; 4],
+    max_opp_len: &[u8; 4],
     trump: Option<Suit>,
 ) -> (u8, [u8; 4]) {
     let mut c = [0u8; 4];
     let mut mr = [13u8; 4];
     for s in 0..4 {
         let others = partner_hand[s] | opp[s];
-        c[s] = count_top_winners(leader_hand[s], others).min(safe_rounds[s]);
-        if c[s] > 0 && others != 0 {
-            mr[s] = nth_top_rank(leader_hand[s], c[s]);
+        let top_k = count_top_winners(leader_hand[s], others).min(safe_rounds[s]);
+        if top_k > 0 && others != 0 {
+            mr[s] = nth_top_rank(leader_hand[s], top_k);
+        }
+        // Length winners: if `safe_rounds[s] == 13` (NT or opponents have no trumps) and
+        // `top_k >= max_opp_len[s]` and partner has `<= top_k` cards in `s`, then after cashing
+        // `top_k` top winners BOTH opponents and partner are void in `s`, so every remaining
+        // card in `leader_hand[s]` is also a guaranteed winner!
+        if safe_rounds[s] == 13
+            && top_k >= max_opp_len[s]
+            && (partner_hand[s].count_ones() as u8) <= top_k
+        {
+            c[s] = leader_hand[s].count_ones() as u8;
+        } else {
+            c[s] = top_k;
         }
     }
     let tricks = match trump {
@@ -792,5 +834,50 @@ mod tests {
         assert_eq!(mid.trick_len, 1);
         assert_eq!(quick_tricks_ns(&mid, &ctx), 0);
         assert_eq!(quick_tricks_ew(&mid, &ctx), 0);
+    }
+
+    #[test]
+    fn test_ns_nt_length_winners_and_blockage_soundness() {
+        // 1. Blocked suit: South on lead with ♠AK, North has ♠Q5432 (no side entries).
+        //    Opponents have ♠JT9876 (max_opp_len = 3 on 3-3 split).
+        //    South can only take 2 spades (♠A, ♠K); must NOT overcount ♠Q5432!
+        let mut blocked = make_problem(
+            "Q5432.-.-.-",
+            "AK.32.2.-",
+            "JT9876.AK.AK.-",
+            None,
+            Player::South,
+        );
+        blocked.allowed_east_shapes = Some(vec![[3, 1, 1, 0]]);
+        let (ctx_b, st_b) = RootContext::build(&blocked).unwrap();
+        assert_eq!(quick_tricks_ns(&st_b, &ctx_b), 2);
+
+        // 2. Partner length blockage: South on lead with ♠AK432, North has ♠876 (3 cards > top_k=2).
+        //    Even though max_opp_len = 2 (opponents 2-2 in spades), North's ♠8 overtakes South's ♠4
+        //    on trick 3, stranding South's ♠32! Must NOT count 5 tricks!
+        let mut p_block = make_problem(
+            "876.32.-.-",
+            "AK432.-.-.-",
+            "QT95.AKQJ98.-.-",
+            None,
+            Player::South,
+        );
+        p_block.allowed_east_shapes = Some(vec![[2, 3, 0, 0]]);
+        let (ctx_pb, st_pb) = RootContext::build(&p_block).unwrap();
+        assert_eq!(quick_tricks_ns(&st_pb, &ctx_pb), 2);
+
+        // 3. Unblocked length winners: South on lead with ♠AK432, North has ♠76 (2 cards <= top_k=2).
+        //    Opponents 2-2 in spades (max_opp_len = 2 <= top_k=2). After ♠A, ♠K, everyone else
+        //    is void in spades, so all 5 spades are guaranteed winners!
+        let mut unblocked = make_problem(
+            "76.432.-.-",
+            "AK432.-.-.-",
+            "QT95.AKQJ98.-.-",
+            None,
+            Player::South,
+        );
+        unblocked.allowed_east_shapes = Some(vec![[2, 3, 0, 0]]);
+        let (ctx_ub, st_ub) = RootContext::build(&unblocked).unwrap();
+        assert_eq!(quick_tricks_ns(&st_ub, &ctx_ub), 5);
     }
 }

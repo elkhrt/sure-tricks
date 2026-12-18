@@ -169,6 +169,37 @@ impl Solver {
         self.killers = [[[None; 2]; 4]; 52];
     }
 
+    /// Fast sound DD-witness upper-bound check on a symbolic state: extracts one concrete layout
+    /// consistent with `state` and checks if declarer cannot even make `target_total_ns` tricks
+    /// double-dummy within `node_budget` DD nodes. Returns `(definitely_dead, nodes_used)`.
+    pub(crate) fn dd_witness_fails(
+        &mut self,
+        state: &State,
+        ctx: &RootContext,
+        target_total_ns: u8,
+        node_budget: u64,
+    ) -> (bool, u64) {
+        if node_budget < 256 {
+            return (false, 0);
+        }
+        let shape_indices = select_diverse_shapes(state, ctx, 1);
+        let Some(&shape_idx) = shape_indices.first() else {
+            return (false, 0);
+        };
+        let Some((e_hand, w_hand)) = state.extract_witness_for_shape(ctx, shape_idx) else {
+            return (false, 0);
+        };
+        let dd_state = DdState::from_concrete(state, ctx, e_hand, w_hand);
+        self.dd_solver.reset_search_limits(Some(node_budget));
+        let (ok, _, _) = self.dd_solver.can_make_full(&dd_state, target_total_ns);
+        let used = self.dd_solver.nodes();
+        if !self.dd_solver.aborted() && !ok {
+            (true, used)
+        } else {
+            (false, used)
+        }
+    }
+
     pub fn nodes(&self) -> u64 {
         self.nodes
     }
@@ -184,6 +215,42 @@ impl Solver {
         ctx: &RootContext,
         target_total_ns: u8,
     ) -> (bool, Option<Card>) {
+        // Fast 1-witness concrete DD pre-check on deep symbolic roots (`rem >= 6`):
+        // - If a concrete witness fails DD, `can_make` is 100%-soundly `false` in ~1ms!
+        // - If the witness wins DD and returns a legal declarer move, seed `hint_tt` so we try
+        //   the witness's winning lead FIRST instead of wasting budget on losing suits (e.g. S->H->D->C)!
+        let rem = state.remaining_tricks();
+        if !self.follow_hints_only
+            && self.config.use_quick_tricks
+            && rem >= 6
+            && state.floating != [0; 4]
+            && state.tricks_ns < target_total_ns
+            && state.tricks_ns + rem >= target_total_ns
+            && self.probe_strategy_hint(state).is_none()
+        {
+            let w_cap = self
+                .config
+                .max_nodes
+                .map(|m| (m / 8).clamp(2_000, 25_000))
+                .unwrap_or(25_000);
+            if let Some((ew, ww)) = state.extract_witness_layout(ctx) {
+                let dd = DdState::from_concrete(state, ctx, ew, ww);
+                self.dd_solver.reset_search_limits(Some(w_cap));
+                let (w_ok, w_mv, _) = self.dd_solver.can_make_full(&dd, target_total_ns);
+                if !self.dd_solver.aborted() {
+                    if !w_ok {
+                        return (false, None);
+                    }
+                    if state.current_player().is_declarer_side() {
+                        if let Some(c) = w_mv {
+                            if state.apply_move(ctx, c).is_some() {
+                                self.record_strategy_hint(state, c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.pending_hints.clear();
         let (ok, mv, _) = self.can_make_inner(state, ctx, target_total_ns);
         if !self.aborted && ok {
