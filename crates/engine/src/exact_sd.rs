@@ -9665,6 +9665,7 @@ pub fn can_make_union(
         &mut memo,
         &mut pending_hints,
         &mut decl_killers,
+        false,
     );
     if res == Some(true) {
         for (st, c) in pending_hints {
@@ -9672,6 +9673,59 @@ pub fn can_make_union(
         }
     }
     res
+}
+
+/// Fast 100%-sound fixed-strategy union verifier: restricts declarer to the proven winning move
+/// in `solver.hint_tt` whenever legal (branching factor = 1), falling back to full declarer
+/// search only when no hint exists. Never writes negative bounds to `solver.tt`.
+fn can_make_union_following_hints(
+    states: &[State],
+    ctx: &RootContext,
+    target: u8,
+    solver: &mut Solver,
+    node_budget: u64,
+) -> bool {
+    let mut initial: Vec<State> = states
+        .iter()
+        .copied()
+        .filter(|s| !s.valid_shapes.is_empty())
+        .collect();
+    if initial.is_empty() {
+        return true;
+    }
+    compress_union_states(&mut initial);
+    if initial.len() == 1 {
+        solver.reset_search_limits(Some(node_budget));
+        return solver.can_make_following_hints(&initial[0], ctx, target);
+    }
+    if let Some(cond_st) = try_build_native_cond_union(&initial, ctx) {
+        solver.reset_search_limits(Some(node_budget));
+        return solver.can_make_following_hints(&cond_st, ctx, target);
+    }
+    let mut nodes = 0u64;
+    let mut memo: HashMap<UnionMemoKey, bool> = HashMap::new();
+    let mut pending_hints: Vec<(State, Card)> = Vec::new();
+    let mut decl_killers: [[Option<Card>; 2]; 52] = [[None; 2]; 52];
+    let root_tricks = initial.first().map_or(0, |s| s.tricks_played);
+    let res = can_make_union_inner(
+        &initial,
+        ctx,
+        target,
+        root_tricks,
+        solver,
+        node_budget,
+        &mut nodes,
+        &mut memo,
+        &mut pending_hints,
+        &mut decl_killers,
+        true,
+    );
+    if res == Some(true) {
+        for (st, c) in pending_hints {
+            solver.record_strategy_hint(&st, c);
+        }
+    }
+    res == Some(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9686,6 +9740,7 @@ fn can_make_union_inner(
     memo: &mut HashMap<UnionMemoKey, bool>,
     pending_hints: &mut Vec<(State, Card)>,
     decl_killers: &mut [[Option<Card>; 2]; 52],
+    follow_hints_only: bool,
 ) -> Option<bool> {
     if states.is_empty() {
         return Some(true);
@@ -9707,7 +9762,11 @@ fn can_make_union_inner(
     if states.len() == 1 {
         let rem_b = node_budget.saturating_sub(*nodes).max(1);
         solver.reset_search_limits(Some(rem_b));
-        let (ok, _) = solver.can_make(&states[0], ctx, target);
+        let ok = if follow_hints_only {
+            solver.can_make_following_hints(&states[0], ctx, target)
+        } else {
+            solver.can_make(&states[0], ctx, target).0
+        };
         *nodes = nodes.saturating_add(solver.nodes());
         if solver.aborted() {
             return None;
@@ -9734,7 +9793,11 @@ fn can_make_union_inner(
         }
         let rem_b = node_budget.saturating_sub(*nodes).max(1);
         solver.reset_search_limits(Some(rem_b));
-        let (ok, _) = solver.can_make(&merged, ctx, target);
+        let ok = if follow_hints_only {
+            solver.can_make_following_hints(&merged, ctx, target)
+        } else {
+            solver.can_make(&merged, ctx, target).0
+        };
         *nodes = nodes.saturating_add(solver.nodes());
         if solver.aborted() {
             return None;
@@ -9750,7 +9813,11 @@ fn can_make_union_inner(
         if let Some(cond_st) = try_build_native_cond_union(states, ctx) {
             let rem_b = node_budget.saturating_sub(*nodes).max(1);
             solver.reset_search_limits(Some(rem_b));
-            let (ok, _) = solver.can_make(&cond_st, ctx, target);
+            let ok = if follow_hints_only {
+                solver.can_make_following_hints(&cond_st, ctx, target)
+            } else {
+                solver.can_make(&cond_st, ctx, target).0
+            };
             *nodes = nodes.saturating_add(solver.nodes());
             if solver.aborted() {
                 return None;
@@ -9826,6 +9893,14 @@ fn can_make_union_inner(
         let mut moves = Vec::with_capacity(16);
         s0.legal_moves_equiv(ctx, &mut moves);
         let hint = solver.probe_strategy_hint(&s0);
+        if follow_hints_only {
+            if let Some(h) = hint {
+                if moves.contains(&h) {
+                    moves.clear();
+                    moves.push(h);
+                }
+            }
+        }
         solver.order_moves(&s0, ctx, ply, hint, &mut moves);
         // Promote local per-ply declarer killers (discovered in sibling defender branches).
         let mut dst = 0usize;
@@ -9888,6 +9963,7 @@ fn can_make_union_inner(
                 memo,
                 pending_hints,
                 decl_killers,
+                follow_hints_only,
             ) {
                 Some(true) => {
                     if decl_killers[ply][0] != Some(c) {
@@ -9945,6 +10021,7 @@ fn can_make_union_inner(
                     memo,
                     pending_hints,
                     decl_killers,
+                    follow_hints_only,
                 ) {
                     Some(true) => {
                         if decl_killers[ply][0] != Some(c) {
@@ -10048,6 +10125,7 @@ fn can_make_union_inner(
                 memo,
                 pending_hints,
                 decl_killers,
+                follow_hints_only,
             ) {
                 Some(true) => {}
                 Some(false) => {
@@ -13643,44 +13721,30 @@ fn extend_combination_over_uncovered_with_dead(
     let mut base_st = comp_states[0];
     let (mut base_pe, mut base_pw) = explicit_pins_relative_to_root(&base_st, root, ctx);
 
-    // Extract any existing single-extra-pin groups from `comp_states[1..]`.
-    let mut pinned_groups: Vec<(Card, bool, ShapeSet)> = Vec::new();
+    // Extract any existing disjoint-shape pin groups from `comp_states[1..]`.
+    // Drop tiny multi-pin crumbs (`pin_cnt > 2` and `< 2%` of `base_st`, e.g. a 108-layout 8-pin
+    // Stage-1 leaf) so they don't add 8 extra diff-bits to every Pass 5a/5b `can_make_union` call!
+    // (100% sound & monotonic: `extend_combination_over_uncovered` only replaces `combo` when
+    // `new_total > combo.layouts`.)
+    let base_w = count_layouts(&base_st, ctx);
+    let mut pinned_groups: Vec<([SuitMask; 4], [SuitMask; 4], ShapeSet)> = Vec::new();
+    let mut seen_sh = base_st.valid_shapes;
     for st in comp_states.iter().skip(1) {
         let (st_pe, st_pw) = explicit_pins_relative_to_root(st, root, ctx);
-        let mut found_pin: Option<(Card, bool)> = None;
-        let mut multi = false;
-        for s in 0..4 {
-            if (base_pe[s] & !st_pe[s]) != 0 || (base_pw[s] & !st_pw[s]) != 0 {
-                multi = true;
-                break;
-            }
-            let ae = st_pe[s] & !base_pe[s];
-            let aw = st_pw[s] & !base_pw[s];
-            if ae.count_ones() + aw.count_ones() == 1 {
-                if found_pin.is_some() {
-                    multi = true;
-                    break;
-                }
-                if ae != 0 {
-                    found_pin = Some((Card::new(Suit::from_usize(s), ae.trailing_zeros() as u8), true));
-                } else {
-                    found_pin = Some((Card::new(Suit::from_usize(s), aw.trailing_zeros() as u8), false));
-                }
-            } else if ae != 0 || aw != 0 {
-                multi = true;
-                break;
-            }
+        let pin_cnt: u32 = (0..4)
+            .map(|s| st_pe[s].count_ones() + st_pw[s].count_ones())
+            .sum();
+        let st_w = count_layouts(st, ctx);
+        if pin_cnt > 2 && st_w.saturating_mul(50) < base_w {
+            continue;
         }
-        if !multi {
-            if let Some((c, is_e)) = found_pin {
-                let mut disj_sh = st.valid_shapes;
-                for s_idx in base_st.valid_shapes.iter_ones() {
-                    disj_sh.clear(s_idx);
-                }
-                if !disj_sh.is_empty() {
-                    pinned_groups.push((c, is_e, disj_sh));
-                }
-            }
+        let mut disj_sh = st.valid_shapes;
+        for s_idx in seen_sh.iter_ones() {
+            disj_sh.clear(s_idx);
+        }
+        if !disj_sh.is_empty() {
+            seen_sh = seen_sh.or(disj_sh);
+            pinned_groups.push((st_pe, st_pw, disj_sh));
         }
     }
 
@@ -13827,23 +13891,43 @@ fn extend_combination_over_uncovered_with_dead(
         }
     }
 
+    let single_extra_pin = |b_pe: &[u16; 4],
+                            b_pw: &[u16; 4],
+                            pe: &[u16; 4],
+                            pw: &[u16; 4]|
+     -> Option<(Card, bool)> {
+        let mut found: Option<(Card, bool)> = None;
+        for s in 0..4 {
+            if (b_pe[s] & !pe[s]) != 0 || (b_pw[s] & !pw[s]) != 0 {
+                return None;
+            }
+            let ae = pe[s] & !b_pe[s];
+            let aw = pw[s] & !b_pw[s];
+            let cnt = ae.count_ones() + aw.count_ones();
+            if cnt == 1 {
+                if found.is_some() {
+                    return None;
+                }
+                found = if ae != 0 {
+                    Some((Card::new(Suit::from_usize(s), ae.trailing_zeros() as u8), true))
+                } else {
+                    Some((Card::new(Suit::from_usize(s), aw.trailing_zeros() as u8), false))
+                };
+            } else if cnt > 1 {
+                return None;
+            }
+        }
+        found
+    };
+
     let build_all_states_with_pins = |b_st: &State,
-                                      b_pe: &[u16; 4],
-                                      b_pw: &[u16; 4],
-                                      p_grps: &[(Card, bool, ShapeSet)]|
+                                      p_grps: &[([u16; 4], [u16; 4], ShapeSet)]|
      -> Option<Vec<State>> {
         let mut out = Vec::with_capacity(1 + p_grps.len());
         out.push(*b_st);
-        for &(c, is_e, sh) in p_grps {
+        for &(pe, pw, sh) in p_grps {
             if sh.is_empty() {
                 continue;
-            }
-            let mut pe = *b_pe;
-            let mut pw = *b_pw;
-            if is_e {
-                pe[c.suit_idx()] |= c.bit();
-            } else {
-                pw[c.suit_idx()] |= c.bit();
             }
             let st = build_state_with_explicit_pins(root, ctx, sh, &pe, &pw)?;
             out.push(st);
@@ -13854,11 +13938,11 @@ fn extend_combination_over_uncovered_with_dead(
     let verify_combo_with_pins = |b_st: &State,
                                   b_pe: &[u16; 4],
                                   b_pw: &[u16; 4],
-                                  p_grps: &[(Card, bool, ShapeSet)],
+                                  p_grps: &[([u16; 4], [u16; 4], ShapeSet)],
                                   solver: &mut Solver,
                                   budget: u64|
      -> bool {
-        let active_p: Vec<(Card, bool, ShapeSet)> =
+        let active_p: Vec<([u16; 4], [u16; 4], ShapeSet)> =
             p_grps.iter().copied().filter(|x| !x.2.is_empty()).collect();
         if active_p.is_empty() {
             solver.reset_search_limits(Some(budget));
@@ -13866,29 +13950,29 @@ fn extend_combination_over_uncovered_with_dead(
             return !solver.aborted() && ok;
         }
         if active_p.len() == 1 {
-            let (c, is_e, sh) = active_p[0];
-            let mut pe = *b_pe;
-            let mut pw = *b_pw;
-            if is_e {
-                pe[c.suit_idx()] |= c.bit();
-            } else {
-                pw[c.suit_idx()] |= c.bit();
-            }
-            if let Some(exp_cond) = build_state_with_explicit_pins(root, ctx, sh, &pe, &pw) {
-                let cond_sh = exp_cond.valid_shapes;
-                if let Some(mut base_u) =
-                    build_state_with_explicit_pins(root, ctx, b_st.valid_shapes.or(cond_sh), b_pe, b_pw)
-                {
-                    base_u.valid_shapes = b_st.valid_shapes;
-                    if let Some(cond_u) = State::with_cond_union(&base_u, cond_sh, c, is_e, ctx) {
-                        solver.reset_search_limits(Some(budget));
-                        let (ok, _) = solver.can_make(&cond_u, ctx, target);
-                        return !solver.aborted() && ok;
+            let (pe, pw, sh) = active_p[0];
+            if let Some((c, is_e)) = single_extra_pin(b_pe, b_pw, &pe, &pw) {
+                if let Some(exp_cond) = build_state_with_explicit_pins(root, ctx, sh, &pe, &pw) {
+                    let cond_sh = exp_cond.valid_shapes;
+                    if let Some(mut base_u) = build_state_with_explicit_pins(
+                        root,
+                        ctx,
+                        b_st.valid_shapes.or(cond_sh),
+                        b_pe,
+                        b_pw,
+                    ) {
+                        base_u.valid_shapes = b_st.valid_shapes;
+                        if let Some(cond_u) = State::with_cond_union(&base_u, cond_sh, c, is_e, ctx)
+                        {
+                            solver.reset_search_limits(Some(budget));
+                            let (ok, _) = solver.can_make(&cond_u, ctx, target);
+                            return !solver.aborted() && ok;
+                        }
                     }
                 }
             }
         }
-        let Some(all_st) = build_all_states_with_pins(b_st, b_pe, b_pw, &active_p) else {
+        let Some(all_st) = build_all_states_with_pins(b_st, &active_p) else {
             return false;
         };
         can_make_union(&all_st, ctx, target, solver, budget) == Some(true)
@@ -13897,32 +13981,48 @@ fn extend_combination_over_uncovered_with_dead(
     let run_pass5a_5b = |mut b_st: State,
                          b_pe: [u16; 4],
                          b_pw: [u16; 4],
-                         mut p_grps: Vec<(Card, bool, ShapeSet)>,
+                         mut p_grps: Vec<([u16; 4], [u16; 4], ShapeSet)>,
                          run_5a: bool,
                          solver: &mut Solver|
-     -> Option<(u128, State, [u16; 4], [u16; 4], Vec<(Card, bool, ShapeSet)>, Vec<State>)> {
+     -> Option<(
+        u128,
+        State,
+        [u16; 4],
+        [u16; 4],
+        Vec<([u16; 4], [u16; 4], ShapeSet)>,
+        Vec<State>,
+    )> {
         let verify_fast = |tb: &State,
-                           tp: &[(Card, bool, ShapeSet)],
+                           tp: &[([u16; 4], [u16; 4], ShapeSet)],
                            solver: &mut Solver,
                            bgt: u64|
          -> bool {
-            let active_p: Vec<(Card, bool, ShapeSet)> =
+            let active_p: Vec<([u16; 4], [u16; 4], ShapeSet)> =
                 tp.iter().copied().filter(|x| !x.2.is_empty()).collect();
             if active_p.is_empty() {
                 solver.reset_search_limits(Some(bgt));
                 return solver.can_make_following_hints(tb, ctx, target);
             }
             if active_p.len() == 1 {
-                let (c, is_e, sh) = active_p[0];
-                if let Some(mut base_u) =
-                    build_state_with_explicit_pins(root, ctx, tb.valid_shapes.or(sh), &b_pe, &b_pw)
-                {
-                    base_u.valid_shapes = tb.valid_shapes;
-                    if let Some(cond_u) = State::with_cond_union(&base_u, sh, c, is_e, ctx) {
-                        solver.reset_search_limits(Some(bgt));
-                        return solver.can_make_following_hints(&cond_u, ctx, target);
+                let (pe, pw, sh) = active_p[0];
+                if let Some((c, is_e)) = single_extra_pin(&b_pe, &b_pw, &pe, &pw) {
+                    if let Some(mut base_u) = build_state_with_explicit_pins(
+                        root,
+                        ctx,
+                        tb.valid_shapes.or(sh),
+                        &b_pe,
+                        &b_pw,
+                    ) {
+                        base_u.valid_shapes = tb.valid_shapes;
+                        if let Some(cond_u) = State::with_cond_union(&base_u, sh, c, is_e, ctx) {
+                            solver.reset_search_limits(Some(bgt));
+                            return solver.can_make_following_hints(&cond_u, ctx, target);
+                        }
                     }
                 }
+            }
+            if let Some(all_st) = build_all_states_with_pins(tb, &active_p) {
+                return can_make_union_following_hints(&all_st, ctx, target, solver, bgt);
             }
             false
         };
@@ -13946,7 +14046,7 @@ fn extend_combination_over_uncovered_with_dead(
             // Tests each uncovered shape ALONE (1 shape, declarer branching factor = 1!) in ~200-2000
             // nodes, immediately discarding shapes that lose under the current line, then verifies
             // all surviving shapes together in ONE sound `b_st | winners` batch call!
-            let filter_budget = node_budget.min(40_000);
+            let filter_budget = node_budget.min(50_000);
 
             let mut winners: Vec<(u128, usize)> = Vec::new();
             let mut rest_shapes: Vec<(u128, usize)> = Vec::new();
@@ -14056,7 +14156,45 @@ fn extend_combination_over_uncovered_with_dead(
             })
             .filter(|&(w, _)| w > 0)
             .collect();
-        rem_shapes.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        // Prioritize uncovered shapes that are East/West mirrors of `base_st` (e.g. `♥ 4-2` when
+        // `base_st` has `♥ 2-4`!) or share a trump-suit length with `base_st` (e.g. `♠ 2-2` on 4♠!)
+        // so Pass 5b scans live winning shapes FIRST instead of wasting its scan limit on heavier
+        // DD-dead trump splits (e.g. `♠ 3-1` / `♠ 1-3`).
+        let mut base_trump_lens: u16 = 0;
+        let mut mirror_shapes = ShapeSet::EMPTY;
+        for b_idx in b_st.valid_shapes.iter_ones() {
+            let bsh = ctx.shapes[b_idx];
+            if let Some(t) = ctx.trump {
+                base_trump_lens |= 1u16 << bsh[t.index()];
+            }
+            let mir = [
+                ctx.opp_counts[0].saturating_sub(bsh[0]),
+                ctx.opp_counts[1].saturating_sub(bsh[1]),
+                ctx.opp_counts[2].saturating_sub(bsh[2]),
+                ctx.opp_counts[3].saturating_sub(bsh[3]),
+            ];
+            if let Ok(m_idx) = ctx.shapes.binary_search(&mir) {
+                mirror_shapes.set(m_idx);
+            }
+        }
+        let shape_tier = |sidx: usize| -> u8 {
+            if mirror_shapes.contains(sidx) {
+                2
+            } else if let Some(t) = ctx.trump {
+                if (base_trump_lens & (1u16 << ctx.shapes[sidx][t.index()])) != 0 {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        };
+        rem_shapes.sort_unstable_by(|a, b| {
+            shape_tier(b.1)
+                .cmp(&shape_tier(a.1))
+                .then_with(|| b.0.cmp(&a.0))
+        });
 
         // Candidate floating honors: top 2 floating cards per suit with rank >= 8 (T, J, Q, K, A),
         // PLUS the lowest floating card in the trump suit (or any short-floating suit with <= 4
@@ -14091,59 +14229,95 @@ fn extend_combination_over_uncovered_with_dead(
         }
         cand_cards.sort_unstable_by(|a, b| b.rank().cmp(&a.rank()));
 
-        // ---- Pass 5b: Fast batch-filtered 1-pin extension (`S_1`, `S_2`, `S_3`) ----
-        // Step 1: For each candidate `(card, is_east)` (existing `p_grps` pins first, then top
-        // floating honors), run a fast 1-shape `can_make_following_hints` pre-filter over ALL
-        // uncovered shapes (1 shape, branching factor = 1 -> ~1ms/shape!), then batch-verify
-        // all passing shapes in ONE sound `verify_fast` / `verify_combo_with_pins` call
-        // (binary-splitting only on conflict). This discovers +15-25% pin blocks (e.g. `♦K in W`
-        // or `♣Q in W`) in a single pass instead of timing out after 2 individual shapes!
-        let mut pin_candidates: Vec<(Card, bool)> = Vec::new();
-        for &(c, is_e, _) in &p_grps {
-            if !pin_candidates.contains(&(c, is_e)) {
-                pin_candidates.push((c, is_e));
+        // ---- Pass 5b: Fast batch-filtered independent / mirror / 2-card pin extension ----
+        // Build candidate `(pe, pw)` masks relative to `root`:
+        //  1. Existing `p_grps` pins
+        //  2. Mirror/flipped base pins `(b_pw, b_pe)` and unpinned `([0; 4], [0; 4])` when `base`
+        //     is pinned (unlocks symmetrical holdings like `♥Jx` in East OR West on 4♠!)
+        //  3. 1-card floating honor pins on top of `(b_pe, b_pw)`
+        //  4. 2-card same-suit floating honor pairs (e.g. `♣Q & ♣J in West` double finesse on 6NT!)
+        let max_p_grps = 5usize;
+        let mut pin_candidates: Vec<([u16; 4], [u16; 4])> = Vec::new();
+        let mut push_cand = |pe: [u16; 4], pw: [u16; 4]| {
+            if (pe, pw) != (b_pe, b_pw) && !pin_candidates.contains(&(pe, pw)) {
+                pin_candidates.push((pe, pw));
             }
+        };
+        for &(pe, pw, _) in &p_grps {
+            push_cand(pe, pw);
+        }
+        if b_pe != [0; 4] || b_pw != [0; 4] {
+            push_cand(b_pw, b_pe); // mirror/opposite side!
+            push_cand([0; 4], [0; 4]); // unpinned shapes!
         }
         for &c in &cand_cards {
             for is_e in [true, false] {
-                if !pin_candidates.contains(&(c, is_e)) {
-                    pin_candidates.push((c, is_e));
+                let mut pe = b_pe;
+                let mut pw = b_pw;
+                if is_e {
+                    if (pw[c.suit_idx()] & c.bit()) != 0 {
+                        continue;
+                    }
+                    pe[c.suit_idx()] |= c.bit();
+                } else {
+                    if (pe[c.suit_idx()] & c.bit()) != 0 {
+                        continue;
+                    }
+                    pw[c.suit_idx()] |= c.bit();
                 }
+                push_cand(pe, pw);
+            }
+        }
+        // Top-2 same-suit floating honor pairs (`>= T`) on top of `(b_pe, b_pw)` (both E or both W).
+        for s in 0..4 {
+            let mut fl = root.floating[s] & !b_pe[s] & !b_pw[s];
+            let mut top2 = [0u16; 2];
+            let mut n2 = 0usize;
+            while n2 < 2 && fl != 0 {
+                let r = top_rank(fl);
+                if r < 8 {
+                    break;
+                }
+                top2[n2] = 1u16 << r;
+                n2 += 1;
+                fl &= !(1u16 << r);
+            }
+            if n2 == 2 {
+                let pair_mask = top2[0] | top2[1];
+                let mut pe = b_pe;
+                pe[s] |= pair_mask;
+                push_cand(pe, b_pw);
+                let mut pw = b_pw;
+                pw[s] |= pair_mask;
+                push_cand(b_pe, pw);
             }
         }
 
-        let filter_b5b = node_budget.min(35_000);
-        let union_budget = (node_budget / 2).max(120_000);
+        let filter_b5b = node_budget.min(60_000);
+        let union_budget = (node_budget * 2 / 3).max(200_000);
 
         if !rem_shapes.is_empty() && !expired() {
-            // Rank `(card, is_east)` candidates by how much uncovered weight passes the fast
-            // 1-shape fixed-strategy filter, then batch-commit the best pins (up to 3 total).
-            let mut scored_pins: Vec<(u128, Card, bool, Vec<(u128, usize)>)> = Vec::new();
-            let scan_limit = rem_shapes.len().min(64);
+            // Rank `(pe, pw)` candidates by how much uncovered weight passes the fast 1-shape
+            // fixed-strategy filter, then batch-commit the best groups (up to `max_p_grps`).
+            let mut scored_pins: Vec<(u128, [u16; 4], [u16; 4], Vec<(u128, usize)>)> = Vec::new();
+            let scan_limit = rem_shapes.len().min(40);
             let p5b_scan_deadline = deadline.map(|d| {
                 let now = std::time::Instant::now();
                 if d > now {
-                    now + (d - now).mul_f64(0.45)
+                    now + (d - now).mul_f64(0.30)
                 } else {
                     now
                 }
             });
-            for &(card, is_east) in &pin_candidates {
+            for &(pe, pw) in &pin_candidates {
                 if p5b_scan_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                     break;
                 }
                 let existing_pos = p_grps
                     .iter()
-                    .position(|&(c, e, _)| c == card && e == is_east);
-                if existing_pos.is_none() && p_grps.len() >= 3 {
+                    .position(|&(e, w, _)| e == pe && w == pw);
+                if existing_pos.is_none() && p_grps.len() >= max_p_grps {
                     continue;
-                }
-                let mut pe = b_pe;
-                let mut pw = b_pw;
-                if is_east {
-                    pe[card.suit_idx()] |= card.bit();
-                } else {
-                    pw[card.suit_idx()] |= card.bit();
                 }
                 let mut pin_winners: Vec<(u128, usize)> = Vec::new();
                 let mut pin_weight = 0u128;
@@ -14171,12 +14345,12 @@ fn extend_combination_over_uncovered_with_dead(
                     }
                 }
                 if pin_weight > 0 {
-                    scored_pins.push((pin_weight, card, is_east, pin_winners));
+                    scored_pins.push((pin_weight, pe, pw, pin_winners));
                 }
             }
             scored_pins.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
-            for (_, card, is_east, mut winners) in scored_pins {
+            for (_, pe, pw, mut winners) in scored_pins {
                 if expired() {
                     break;
                 }
@@ -14186,8 +14360,8 @@ fn extend_combination_over_uncovered_with_dead(
                 }
                 let existing_pos = p_grps
                     .iter()
-                    .position(|&(c, e, _)| c == card && e == is_east);
-                if existing_pos.is_none() && p_grps.len() >= 3 {
+                    .position(|&(e, w, _)| e == pe && w == pw);
+                if existing_pos.is_none() && p_grps.len() >= max_p_grps {
                     continue;
                 }
                 let mut stack: Vec<Vec<(u128, usize)>> = vec![winners];
@@ -14198,14 +14372,14 @@ fn extend_combination_over_uncovered_with_dead(
                     let mut trial_p = p_grps.clone();
                     let pos = if let Some(p) = trial_p
                         .iter()
-                        .position(|&(c, e, _)| c == card && e == is_east)
+                        .position(|&(e, w, _)| e == pe && w == pw)
                     {
                         p
                     } else {
-                        if trial_p.len() >= 3 {
+                        if trial_p.len() >= max_p_grps {
                             continue;
                         }
-                        trial_p.push((card, is_east, ShapeSet::EMPTY));
+                        trial_p.push((pe, pw, ShapeSet::EMPTY));
                         trial_p.len() - 1
                     };
                     for &(_, sidx) in &batch {
@@ -14218,12 +14392,8 @@ fn extend_combination_over_uncovered_with_dead(
                     } else {
                         union_budget
                     };
-                    let ok_batch = if trial_p.len() == 1 {
-                        verify_fast(&b_st, &trial_p, solver, b)
-                            || verify_combo_with_pins(&b_st, &b_pe, &b_pw, &trial_p, solver, b)
-                    } else {
-                        verify_combo_with_pins(&b_st, &b_pe, &b_pw, &trial_p, solver, b)
-                    };
+                    let ok_batch = verify_fast(&b_st, &trial_p, solver, b)
+                        || verify_combo_with_pins(&b_st, &b_pe, &b_pw, &trial_p, solver, b);
                     if ok_batch {
                         p_grps = trial_p;
                         for &(_, sidx) in &batch {
@@ -14240,10 +14410,9 @@ fn extend_combination_over_uncovered_with_dead(
             }
         }
 
-        // Step 2: Residual full-minimax sweep on top remaining uncovered shapes (handles cases
-        // where a strategy tweak beyond `hint_tt` is needed to incorporate a pinned shape).
+        // Step 2: Residual full-minimax sweep on top remaining uncovered shapes.
         if !p_grps.is_empty() && !expired() {
-            let (c0, e0, _) = p_grps[0];
+            let (pe0, pw0, _) = p_grps[0];
             for &(_, sidx) in rem_shapes.iter().take(24) {
                 if expired() {
                     break;
@@ -14251,19 +14420,13 @@ fn extend_combination_over_uncovered_with_dead(
                 if covered.contains(sidx) {
                     continue;
                 }
-                let mut trial_p = p_grps.clone();
-                trial_p[0].2.set(sidx);
-                let mut raw = *root;
-                raw.valid_shapes = ShapeSet::EMPTY;
-                raw.valid_shapes.set(sidx);
-                let ok_pin = if e0 {
-                    pin_card_to_east(&raw, ctx, c0)
-                } else {
-                    pin_card_to_west(&raw, ctx, c0)
-                };
-                if ok_pin.is_none() {
+                let mut one_sh = ShapeSet::EMPTY;
+                one_sh.set(sidx);
+                if build_state_with_explicit_pins(root, ctx, one_sh, &pe0, &pw0).is_none() {
                     continue;
                 }
+                let mut trial_p = p_grps.clone();
+                trial_p[0].2.set(sidx);
                 if verify_combo_with_pins(&b_st, &b_pe, &b_pw, &trial_p, solver, node_budget) {
                     p_grps = trial_p;
                     covered.set(sidx);
@@ -14278,56 +14441,41 @@ fn extend_combination_over_uncovered_with_dead(
             if covered.contains(sidx) {
                 continue;
             }
-            let mut matched_side = false;
-            for &card in &cand_cards {
-                if expired() || matched_side {
+            for &(pe, pw) in &pin_candidates {
+                if expired() {
                     break;
                 }
-                for is_east in [true, false] {
-                    if expired() {
-                        break;
-                    }
-                    let existing_pos = p_grps
-                        .iter()
-                        .position(|&(c, e, _)| c == card && e == is_east);
-                    if existing_pos.is_none() && p_grps.len() >= 3 {
-                        continue;
-                    }
-                    let mut raw = *root;
-                    raw.valid_shapes = ShapeSet::EMPTY;
-                    raw.valid_shapes.set(sidx);
-                    let ok_pin = if is_east {
-                        pin_card_to_east(&raw, ctx, card)
-                    } else {
-                        pin_card_to_west(&raw, ctx, card)
-                    };
-                    if ok_pin.is_none() {
-                        continue;
-                    }
-                    let mut trial_p = p_grps.clone();
-                    if let Some(pos) = existing_pos {
-                        trial_p[pos].2.set(sidx);
-                    } else {
-                        let mut sh = ShapeSet::EMPTY;
-                        sh.set(sidx);
-                        trial_p.push((card, is_east, sh));
-                    }
-                    let b = if trial_p.len() <= 1 {
-                        node_budget
-                    } else {
-                        union_budget
-                    };
-                    if verify_combo_with_pins(&b_st, &b_pe, &b_pw, &trial_p, solver, b) {
-                        p_grps = trial_p;
-                        covered.set(sidx);
-                        matched_side = true;
-                        break;
-                    }
+                let existing_pos = p_grps
+                    .iter()
+                    .position(|&(e, w, _)| e == pe && w == pw);
+                if existing_pos.is_none() && p_grps.len() >= max_p_grps {
+                    continue;
+                }
+                let mut one_sh = ShapeSet::EMPTY;
+                one_sh.set(sidx);
+                if build_state_with_explicit_pins(root, ctx, one_sh, &pe, &pw).is_none() {
+                    continue;
+                }
+                let mut trial_p = p_grps.clone();
+                if let Some(pos) = existing_pos {
+                    trial_p[pos].2.set(sidx);
+                } else {
+                    trial_p.push((pe, pw, one_sh));
+                }
+                let b = if trial_p.len() <= 1 {
+                    node_budget
+                } else {
+                    union_budget
+                };
+                if verify_combo_with_pins(&b_st, &b_pe, &b_pw, &trial_p, solver, b) {
+                    p_grps = trial_p;
+                    covered.set(sidx);
+                    break;
                 }
             }
         }
 
-        let final_states = build_all_states_with_pins(&b_st, &b_pe, &b_pw, &p_grps)?;
+        let final_states = build_all_states_with_pins(&b_st, &p_grps)?;
         let new_total: u128 = final_states.iter().map(|st| count_layouts(st, ctx)).sum();
         Some((new_total, b_st, b_pe, b_pw, p_grps, final_states))
     };
@@ -14361,14 +14509,7 @@ fn extend_combination_over_uncovered_with_dead(
             card_west: base_pw,
         });
     }
-    for &(cc, cc_e, cond_sh) in &pinned_groups {
-        let mut pe = base_pe;
-        let mut pw = base_pw;
-        if cc_e {
-            pe[cc.suit_idx()] |= cc.bit();
-        } else {
-            pw[cc.suit_idx()] |= cc.bit();
-        }
+    for &(pe, pw, cond_sh) in &pinned_groups {
         for sidx in cond_sh.iter_ones() {
             let sh = ctx.shapes[sidx];
             clauses.push(FlatClause {

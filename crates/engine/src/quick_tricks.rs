@@ -122,7 +122,10 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
         // of them before crossing to partner, with partner discarding cards not needed for
         // `pre_tricks + 1 + post_tricks`. Since `p_after[s] == 0`, partner never leads suit `s`
         // during `post_tricks`, and opponents cannot ruff in NT.
-        if ctx.trump.is_none() && total < rem {
+        let no_ruffs = ctx
+            .trump
+            .map_or(true, |t| opp[t.index()] == 0 && p_after[t.index()] == 0);
+        if no_ruffs && total < rem {
             let mut idle = rem.saturating_sub(total);
             for s in 0..4 {
                 if s == e || idle == 0 {
