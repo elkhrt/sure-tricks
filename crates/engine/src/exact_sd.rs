@@ -17070,13 +17070,10 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                 if init_loss_witness {
                     self.root_proven_not_100_pct = true;
                 } else {
-                    // All sampled concrete witnesses won (or aborted): try proving 100% sure-tricks
-                    // with a bounded Init budget (300k max for Init so 12-trick deals stay snappy).
-                    let init_budget = self
-                        .cfg
-                        .root_sure_tricks_budget
-                        .map(|b| b.min(300_000))
-                        .or(Some(300_000));
+                    // All 8 sampled concrete witnesses won (or aborted): try proving 100%
+                    // sure-tricks with the full `root_sure_tricks_budget` (non-100% deals like
+                    // 6NT and 4♠ already exited above via `init_loss_witness` in <0.1s!).
+                    let init_budget = self.cfg.root_sure_tricks_budget.or(Some(2_000_000));
                     let mut sure_solver = Solver::new(SolveConfig {
                         tt_mb: self.cfg.tt_mb,
                         max_nodes: init_budget,
@@ -17774,6 +17771,50 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                 if self.best_combination.layouts >= self.total_layouts {
                     self.phase = AnytimeSuitPlayPhase::Done;
                     return true;
+                }
+                // If DD partitioning proved 100% of layouts are DD-makeable (`dd_dead == 0`) and
+                // root wasn't proven < 100%, retry root `Solver::can_make` at an escalated budget
+                // so hard 100% sure-tricks deals (e.g. #20 perryjoh) certify 100% cleanly!
+                if dd_complete
+                    && self.dd_win_layouts >= self.total_layouts
+                    && !self.root_proven_not_100_pct
+                {
+                    let retry_b = self.cur_leaf_budget.max(4_000_000);
+                    let mut root_s = Solver::new(SolveConfig {
+                        tt_mb: self.cfg.tt_mb,
+                        max_nodes: Some(retry_b),
+                        use_quick_tricks: true,
+                        use_dd_upper_bound: false,
+                    });
+                    let (ok, mv_opt) = root_s.can_make(&self.root, self.ctx, self.target);
+                    if !root_s.aborted() {
+                        if ok {
+                            let mut leads = extract_line_leads(
+                                &self.root,
+                                self.ctx,
+                                self.target,
+                                &mut root_s,
+                                retry_b,
+                            );
+                            if leads.is_empty() {
+                                if let Some(mv) = mv_opt {
+                                    leads.push(mv);
+                                }
+                            }
+                            let clause = FlatClause::unconstrained(self.ctx);
+                            self.best_combination = SingleDummyCombination {
+                                layouts: self.total_layouts,
+                                prob_pct: 100.0,
+                                leads,
+                                states: vec![self.root],
+                                clauses: vec![clause],
+                            };
+                            self.phase = AnytimeSuitPlayPhase::Done;
+                            return true;
+                        } else {
+                            self.root_proven_not_100_pct = true;
+                        }
+                    }
                 }
                 if dd_complete && self.best_combination.layouts >= self.dd_win_layouts {
                     // Exact: LB == exact DD ceiling!
