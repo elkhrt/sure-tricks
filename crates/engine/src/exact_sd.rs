@@ -13749,7 +13749,7 @@ fn extend_combination_over_uncovered_with_dead(
     }
 
     let deadline = time_budget.map(|d| std::time::Instant::now() + d);
-    let p5a_deadline = time_budget.map(|d| std::time::Instant::now() + d.mul_f64(0.55));
+    let p5a_deadline = time_budget.map(|d| std::time::Instant::now() + d.mul_f64(0.40));
     let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
 
     let mut solver = Solver::new(SolveConfig {
@@ -14163,8 +14163,9 @@ fn extend_combination_over_uncovered_with_dead(
                 rest_shapes = unc_shapes;
             }
 
-            // Phase 2: Full minimax on remaining shapes where a slight strategy tweak may work.
-            for (_, sidx) in rest_shapes {
+            // Phase 2: Full minimax on top 16 remaining shapes where a slight strategy tweak may work
+            // (capped at 16 so Pass 5a never burns 5s on 190 dead shapes and starves Pass 5b!).
+            for (_, sidx) in rest_shapes.into_iter().take(16) {
                 if p5a_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                     break;
                 }
@@ -14393,6 +14394,15 @@ fn extend_combination_over_uncovered_with_dead(
                 }
                 if pin_weight > 0 {
                     scored_pins.push((pin_weight, pe, pw, pin_winners));
+                    // If the mirror/opposite-side pin `(b_pw, b_pe)` already found a huge
+                    // symmetric block (`>= 50%` of `base_w`, e.g. `♥J in West` matching `♥J in East`
+                    // on 4♠!), commit it immediately instead of wasting scan time on 20 weak pins!
+                    if (pe, pw) == (b_pw, b_pe)
+                        && (b_pe != [0; 4] || b_pw != [0; 4])
+                        && pin_weight.saturating_mul(2) >= base_w
+                    {
+                        break;
+                    }
                 }
             }
             scored_pins.sort_unstable_by(|a, b| b.0.cmp(&a.0));
@@ -17645,28 +17655,16 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                     }
                 }
 
-                // 2. Extend top 3 distinct-lead `alt_combinations` via `extend_combination_fixed_lead`
-                //    (prioritizing never-yet-extended leads first so strong lines like `♣T` / `♥K`
-                //    are never starved behind earlier Stage-3 seeds!).
+                // 2. Extend top 2 distinct-lead `alt_combinations` via `extend_combination_fixed_lead`
+                //    so strong alternative opening leads (e.g. `♥K` vs `♣A`) are never starved!
                 if !self.alt_combinations.is_empty() && self.best_combination.layouts < self.total_layouts {
                     let best_first = self.best_combination.leads.first().copied();
                     let mut new_alts = Vec::with_capacity(self.alt_combinations.len());
                     let mut ext_cnt = 0usize;
-                    let mut old_alts = std::mem::take(&mut self.alt_combinations);
-                    old_alts.sort_by(|a, b| {
-                        let a_unseen = a
-                            .leads
-                            .first()
-                            .is_some_and(|c| !self.last_ext_alt_best.contains_key(c));
-                        let b_unseen = b
-                            .leads
-                            .first()
-                            .is_some_and(|c| !self.last_ext_alt_best.contains_key(c));
-                        b_unseen.cmp(&a_unseen).then_with(|| b.layouts.cmp(&a.layouts))
-                    });
+                    let old_alts = std::mem::take(&mut self.alt_combinations);
                     for alt in old_alts {
                         let alt_first = alt.leads.first().copied();
-                        let should_ext = ext_cnt < 3
+                        let should_ext = ext_cnt < 2
                             && alt_first.is_some()
                             && alt_first != best_first
                             && alt.layouts < self.total_layouts

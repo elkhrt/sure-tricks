@@ -253,23 +253,19 @@ impl Solver {
                     }
                 }
             }
-            if let Some(dd0) = witnesses.first().copied() {
-                if let Some(w_mv) = root_w_mv {
-                    if state.current_player().is_declarer_side()
-                        && self.probe_strategy_hint(state).is_none()
-                        && state.apply_move(ctx, w_mv).is_some()
-                    {
-                        self.record_strategy_hint(state, w_mv);
-                    }
+            if let (Some(dd0), Some(w_mv)) = (witnesses.first().copied(), root_w_mv) {
+                if state.current_player().is_declarer_side()
+                    && self.probe_strategy_hint(state).is_none()
+                    && state.apply_move(ctx, w_mv).is_some()
+                {
+                    self.record_strategy_hint(state, w_mv);
                 }
                 // Walk up to 12 plies (3 tricks) of witness 0's DD PV via cheap TT lookups.
-                // Works even when `state` is a defender turn (e.g. `extend_combination_fixed_lead`
-                // after opening lead) where `root_w_mv` is `None`!
                 let mut cur_st = *state;
                 let mut cur_dd = dd0;
-                let mut next_mv = root_w_mv;
+                let mut next_mv = Some(w_mv);
                 for ply in 0..12 {
-                    let mv = if ply == 0 && next_mv.is_some() {
+                    let mv = if ply == 0 {
                         next_mv.take()
                     } else if cur_st.current_player().is_declarer_side() {
                         self.dd_solver.reset_search_limits(Some(500));
