@@ -10426,18 +10426,41 @@ fn can_make_union_inner(
     *nodes += 1;
 
     // Single-state base case: hand off directly to `Solver::can_make` (warm TT + DdSolver).
+    // When `follow_hints_only` is true, try `can_make_following_hints` first (~0.5ms), and if
+    // the newly-separated branch isn't in `hint_tt` yet, fall back to full `Solver::can_make`!
+    // 100% sound (only 1 state remains consistent with observed play, so zero strategy fusion)
+    // and automatically populates `hint_tt` for the new branch (e.g. ♦Q finesse after ♥4-2!).
     if states.len() == 1 {
         let rem_b = node_budget.saturating_sub(*nodes).max(1);
         solver.reset_search_limits(Some(rem_b));
         let ok = if follow_hints_only {
-            solver.can_make_following_hints(&states[0], ctx, target)
+            let h_ok = solver.can_make_following_hints(&states[0], ctx, target);
+            *nodes = nodes.saturating_add(solver.nodes());
+            if h_ok {
+                true
+            } else if solver.aborted() {
+                return None;
+            } else {
+                let rem_b2 = node_budget.saturating_sub(*nodes);
+                if rem_b2 == 0 {
+                    return None;
+                }
+                solver.reset_search_limits(Some(rem_b2));
+                let full_ok = solver.can_make(&states[0], ctx, target).0;
+                *nodes = nodes.saturating_add(solver.nodes());
+                if solver.aborted() {
+                    return None;
+                }
+                full_ok
+            }
         } else {
-            solver.can_make(&states[0], ctx, target).0
+            let full_ok = solver.can_make(&states[0], ctx, target).0;
+            *nodes = nodes.saturating_add(solver.nodes());
+            if solver.aborted() {
+                return None;
+            }
+            full_ok
         };
-        *nodes = nodes.saturating_add(solver.nodes());
-        if solver.aborted() {
-            return None;
-        }
         return Some(ok);
     }
 

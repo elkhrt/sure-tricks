@@ -172,6 +172,36 @@ impl Solver {
     /// Fast sound DD-witness upper-bound check on a symbolic state: extracts one concrete layout
     /// consistent with `state` and checks if declarer cannot even make `target_total_ns` tricks
     /// double-dummy within `node_budget` DD nodes. Returns `(definitely_dead, nodes_used)`.
+    /// Extracts a concrete `(east, west)` witness from `state.cond_shapes` (with `cond_card`
+    /// pinned to `cond_east`), if `state` is a native conditional union (`!cond_shapes.is_empty()`).
+    fn extract_cond_witness(
+        state: &State,
+        ctx: &RootContext,
+    ) -> Option<([u16; 4], [u16; 4])> {
+        if state.cond_shapes.is_empty() {
+            return None;
+        }
+        let (card, cond_east) = state.cond_card?;
+        let sidx = state.cond_shapes.iter_ones().next()?;
+        let mut cs = *state;
+        cs.valid_shapes = crate::types::ShapeSet::EMPTY;
+        cs.valid_shapes.set(sidx);
+        cs.cond_shapes = crate::types::ShapeSet::EMPTY;
+        cs.cond_card = None;
+        let s = card.suit_idx();
+        let bit = card.bit();
+        if (cs.floating[s] & bit) != 0 {
+            cs.floating[s] &= !bit;
+            if cond_east {
+                cs.pinned_e[s] |= bit;
+            } else {
+                cs.pinned_w[s] |= bit;
+            }
+            cs.propagate_forced_pins(ctx);
+        }
+        cs.extract_witness_for_shape(ctx, sidx)
+    }
+
     pub(crate) fn dd_witness_fails(
         &mut self,
         state: &State,
@@ -182,22 +212,34 @@ impl Solver {
         if node_budget < 256 {
             return (false, 0);
         }
-        let shape_indices = select_diverse_shapes(state, ctx, 1);
-        let Some(&shape_idx) = shape_indices.first() else {
-            return (false, 0);
-        };
-        let Some((e_hand, w_hand)) = state.extract_witness_for_shape(ctx, shape_idx) else {
-            return (false, 0);
-        };
-        let dd_state = DdState::from_concrete(state, ctx, e_hand, w_hand);
-        self.dd_solver.reset_search_limits(Some(node_budget));
-        let (ok, _, _) = self.dd_solver.can_make_full(&dd_state, target_total_ns);
-        let used = self.dd_solver.nodes();
-        if !self.dd_solver.aborted() && !ok {
-            (true, used)
-        } else {
-            (false, used)
+        let mut used_total = 0u64;
+        if let Some(&shape_idx) = select_diverse_shapes(state, ctx, 1).first() {
+            if let Some((e_hand, w_hand)) = state.extract_witness_for_shape(ctx, shape_idx) {
+                let dd_state = DdState::from_concrete(state, ctx, e_hand, w_hand);
+                self.dd_solver.reset_search_limits(Some(node_budget));
+                let (ok, _, _) = self.dd_solver.can_make_full(&dd_state, target_total_ns);
+                used_total = used_total.saturating_add(self.dd_solver.nodes());
+                if !self.dd_solver.aborted() && !ok {
+                    return (true, used_total);
+                }
+            }
         }
+        // If `state` is a native conditional union (`cond_shapes != EMPTY`), also test a concrete
+        // witness from `cond_shapes`! Any move that fails on the conditional branch is pruned
+        // in ~0.3ms instead of burning millions of nodes on `valid_shapes`!
+        let rem_b = node_budget.saturating_sub(used_total);
+        if rem_b >= 256 {
+            if let Some((e_hand, w_hand)) = Self::extract_cond_witness(state, ctx) {
+                let dd_state = DdState::from_concrete(state, ctx, e_hand, w_hand);
+                self.dd_solver.reset_search_limits(Some(rem_b));
+                let (ok, _, _) = self.dd_solver.can_make_full(&dd_state, target_total_ns);
+                used_total = used_total.saturating_add(self.dd_solver.nodes());
+                if !self.dd_solver.aborted() && !ok {
+                    return (true, used_total);
+                }
+            }
+        }
+        (false, used_total)
     }
 
     pub fn nodes(&self) -> u64 {
@@ -251,6 +293,19 @@ impl Solver {
                         }
                         witnesses.push(dd);
                     }
+                }
+            }
+            // Also include a concrete witness from `cond_shapes` when solving a native
+            // conditional union, so root moves that fail the conditional branch are pruned!
+            if let Some((ew, ww)) = Self::extract_cond_witness(state, ctx) {
+                let dd = DdState::from_concrete(state, ctx, ew, ww);
+                self.dd_solver.reset_search_limits(Some(w_cap));
+                let (w_ok, _, _) = self.dd_solver.can_make_full(&dd, target_total_ns);
+                if !self.dd_solver.aborted() {
+                    if !w_ok {
+                        return (false, None);
+                    }
+                    witnesses.push(dd);
                 }
             }
             if let (Some(dd0), Some(w_mv)) = (witnesses.first().copied(), root_w_mv) {

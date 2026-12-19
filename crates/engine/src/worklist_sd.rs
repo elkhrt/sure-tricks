@@ -520,27 +520,32 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
     }
 
     fn pick_contending_challenger(&self, best_idx: Option<usize>, best_lb: u128) -> Option<usize> {
-        // Compute aggregate steps per distinct opening lead so multiple incompatible sub-lines
-        // sharing one opening lead (e.g. 5 `♣A` sub-lines) cannot starve another opening lead
-        // (e.g. `♥K`).
-        let lead_steps = |lead: Option<Card>| -> u64 {
+        // UCB-style economic priority per active contending opening lead (excluding `best_idx` so
+        // a newly-spawned sub-line sharing the incumbent's lead isn't penalized by the incumbent's
+        // steps, while multiple weak sub-lines of a losing lead still share their lead's budget!).
+        let lead_steps = |lead: Option<Card>| -> u128 {
             self.lines
                 .iter()
-                .filter(|l| l.has_work() && l.combo.leads.first().copied() == lead)
-                .map(|l| l.steps_taken)
+                .enumerate()
+                .filter(|&(i, l)| {
+                    Some(i) != best_idx && l.has_work() && l.combo.leads.first().copied() == lead
+                })
+                .map(|(_, l)| l.steps_taken as u128)
                 .sum()
         };
         self.lines
             .iter()
             .enumerate()
             .filter(|&(i, l)| Some(i) != best_idx && l.ub() > best_lb && l.has_work())
-            .min_by(|(_, a), (_, b)| {
-                let la = lead_steps(a.combo.leads.first().copied());
-                let lb = lead_steps(b.combo.leads.first().copied());
-                la.cmp(&lb)
-                    .then_with(|| a.steps_taken.cmp(&b.steps_taken))
-                    .then_with(|| b.ub().cmp(&a.ub()))
-                    .then_with(|| a.id.cmp(&b.id))
+            .max_by(|(_, a), (_, b)| {
+                let sa = a.lb().saturating_mul(10).saturating_add(a.ub())
+                    / (lead_steps(a.combo.leads.first().copied()) + 4);
+                let sb = b.lb().saturating_mul(10).saturating_add(b.ub())
+                    / (lead_steps(b.combo.leads.first().copied()) + 4);
+                sa.cmp(&sb)
+                    .then_with(|| b.steps_taken.cmp(&a.steps_taken))
+                    .then_with(|| a.ub().cmp(&b.ub()))
+                    .then_with(|| b.id.cmp(&a.id))
             })
             .map(|(i, _)| i)
     }
@@ -1233,10 +1238,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
 
         // Phase A: fast 1-shape hint filter across all uncovered shapes (~0.5ms/shape).
         let mut winners: Vec<State> = Vec::new();
-        for &(_, _, sh_st, probe) in &cands {
+        let mut non_winners: Vec<(u32, u128, State, State)> = Vec::new();
+        let mut win_weight = 0u128;
+        let mut total_cand_weight = 0u128;
+        for &(n_fl, uncov, sh_st, probe) in &cands {
+            total_cand_weight = total_cand_weight.saturating_add(uncov);
             self.solver.reset_search_limits(Some(60_000));
             if self.solver.can_make_following_hints(&probe, self.ctx, self.target) {
                 winners.push(sh_st);
+                win_weight = win_weight.saturating_add(uncov);
+            } else {
+                non_winners.push((n_fl, uncov, sh_st, probe));
             }
         }
 
@@ -1251,18 +1263,19 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             })
             .collect();
 
-        // If `hint_tt` had no winning continuation for `(pe, pw)` yet, warm it JOINTLY with
-        // `combo` via `can_make_union` across highest-weight uncovered shapes within a total
-        // node budget (no flat `.take(3)` cap so `♣3-3` shapes past `♣4-2` are reached!).
+        // If `hint_tt` missed most of the uncovered weight for `(pe, pw)` (e.g. Phase A only
+        // caught a tiny freak void shape), warm `hint_tt` JOINTLY with `combo` via
+        // `can_make_union` on the highest-weight non-winners!
         let mut incompat_seed: Option<State> = None;
-        let mut warmed_joint = !winners.is_empty();
+        let mut warmed_joint = win_weight.saturating_mul(4) >= total_cand_weight;
         let mut any_aborted = false;
-        if winners.is_empty() {
-            cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if !warmed_joint && !non_winners.is_empty() {
+            non_winners.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let per_probe_b = budget.max(300_000);
             let mut spent = 0u64;
             let total_warm_b = per_probe_b.saturating_mul(3);
-            for &(_, _, sh_st, probe) in &cands {
+            let mut found_new_warm = false;
+            for &(_, _, sh_st, probe) in &non_winners {
                 if spent >= total_warm_b {
                     any_aborted = true;
                     break;
@@ -1280,6 +1293,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 ) {
                     Some(true) => {
                         warmed_joint = true;
+                        found_new_warm = true;
                         break;
                     }
                     Some(false) => {
@@ -1296,8 +1310,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     }
                 }
             }
-            if warmed_joint {
-                for &(_, _, sh_st, probe) in &cands {
+            if found_new_warm {
+                for &(_, _, sh_st, probe) in &non_winners {
                     self.solver.reset_search_limits(Some(60_000));
                     if self.solver.can_make_following_hints(&probe, self.ctx, self.target) {
                         winners.push(sh_st);
@@ -1354,14 +1368,22 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             if ok {
                 base_eff.extend_from_slice(&chunk_eff);
                 for st in chunk {
-                    insert_merged_state_into_combo(
-                        &self.root,
-                        self.ctx,
-                        self.total_layouts,
-                        &mut self.lines[idx].combo,
-                        st,
-                    );
-                    newly_merged.push(st);
+                    // Subtract existing `combo` first so `combo.states` remains 100% pairwise
+                    // disjoint (never double-counting partially overlapping shapes!).
+                    let pieces =
+                        subtract_combo_from_state(&self.root, self.ctx, &st, &self.lines[idx].combo);
+                    for piece in pieces {
+                        if count_layouts(&piece, self.ctx) > 0 {
+                            insert_merged_state_into_combo(
+                                &self.root,
+                                self.ctx,
+                                self.total_layouts,
+                                &mut self.lines[idx].combo,
+                                piece,
+                            );
+                            newly_merged.push(piece);
+                        }
+                    }
                 }
             } else if chunk.len() > 1 {
                 let mid = chunk.len() / 2;
@@ -1838,6 +1860,22 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             self.lines[idx].unmergeable_layouts =
                                 self.lines[idx].unmergeable_layouts.saturating_add(w);
                             return;
+                        }
+                    }
+                    // If `r_st` (0 or 1 explicit pin) is proven individually SD-winnable after
+                    // `first_lead` yet failed `line`'s `hint_tt` strategy and aborted full union,
+                    // it represents a major alternative continuation (e.g. `♣T → ♣9` vs `♣T → ♣AK`,
+                    // or `♥K` on `♥3-3` vs `♥4-2`). Offer it as a contending challenger line!
+                    if r_individually_ok {
+                        let (r_pe, r_pw) =
+                            explicit_pins_relative_to_root(&r_st, &self.root, self.ctx);
+                        let n_pins: u32 = r_pe
+                            .iter()
+                            .chain(r_pw.iter())
+                            .map(|m| m.count_ones())
+                            .sum();
+                        if n_pins <= 1 {
+                            self.offer_incompatible_seed(idx, r_st, vec![first_lead]);
                         }
                     }
                     // Aborted: split multi-shape regions immediately, and split 1-shape regions

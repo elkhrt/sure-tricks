@@ -3153,6 +3153,89 @@ pub(crate) fn split_dd_region(state: &State, ctx: &RootContext) -> Option<(DdSpl
     split_dd_region_guided(state, ctx, None)
 }
 
+#[cfg(test)]
+fn enumerate_concrete_layouts_exact(
+    state: &State,
+    ctx: &RootContext,
+    cap: usize,
+) -> Vec<([SuitMask; 4], [SuitMask; 4])> {
+    fn gen_suit_masks(cards: &[u8], choose: usize, start: usize, cur: u16, out: &mut Vec<u16>, cap: usize) {
+        if out.len() >= cap {
+            return;
+        }
+        if choose == 0 {
+            out.push(cur);
+            return;
+        }
+        if start + choose > cards.len() {
+            return;
+        }
+        for i in start..=(cards.len() - choose) {
+            gen_suit_masks(cards, choose - 1, i + 1, cur | (1u16 << cards[i]), out, cap);
+            if out.len() >= cap {
+                return;
+            }
+        }
+    }
+
+    let mut fl_ranks: [Vec<u8>; 4] = Default::default();
+    for s in 0..4 {
+        let mut fl = state.floating[s];
+        while fl != 0 {
+            let r = fl.trailing_zeros() as u8;
+            fl &= fl - 1;
+            fl_ranks[s].push(r);
+        }
+    }
+
+    let mut out = Vec::new();
+    for s_idx in state.valid_shapes.iter_ones() {
+        let sh = ctx.shapes[s_idx];
+        let mut need = [0usize; 4];
+        let mut feasible = true;
+        for s in 0..4 {
+            let have_e = state.played_e[s] + state.pinned_e[s].count_ones() as u8;
+            if sh[s] < have_e {
+                feasible = false;
+                break;
+            }
+            let n = (sh[s] - have_e) as usize;
+            if n > fl_ranks[s].len() {
+                feasible = false;
+                break;
+            }
+            need[s] = n;
+        }
+        if !feasible {
+            continue;
+        }
+        let mut suit_choices: [Vec<u16>; 4] = Default::default();
+        for s in 0..4 {
+            gen_suit_masks(&fl_ranks[s], need[s], 0, 0, &mut suit_choices[s], cap);
+        }
+        for &m0 in &suit_choices[0] {
+            for &m1 in &suit_choices[1] {
+                for &m2 in &suit_choices[2] {
+                    for &m3 in &suit_choices[3] {
+                        let e_add = [m0, m1, m2, m3];
+                        let mut east = state.pinned_e;
+                        let mut west = state.pinned_w;
+                        for s in 0..4 {
+                            east[s] |= e_add[s];
+                            west[s] |= state.floating[s] & !e_add[s];
+                        }
+                        out.push((east, west));
+                        if out.len() >= cap {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Counterexample-guided symbolic DD region splitter.
 /// When `sep_pair = Some((w_win_east, w_dead_east))` is provided, prefers a predicate that
 /// strictly separates the winning witness from the losing witness, and never prefers a low
