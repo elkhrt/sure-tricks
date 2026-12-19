@@ -19529,7 +19529,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                         &mut displayed,
                         &stage1_states,
                         ext_budget,
-                        Some(std::time::Duration::from_secs(2)),
+                        Some(std::time::Duration::from_secs_f64(2.0 * scale)),
                         self.cfg.tt_mb,
                     );
                     if improved {
@@ -19650,6 +19650,8 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                 self.res_solver.reset_search_limits(Some(150_000));
                                 let _ = self.res_solver.can_make(&s0_after, self.ctx, self.target);
                             }
+                            let full_tree_cap = (8_192.0 * scale) as usize;
+                            let partial_tree_cap = (4_096.0 * scale) as usize;
                             self.res_strategy = build_explicit_strategy_for_states(
                                 &self.best_combination.states,
                                 self.ctx,
@@ -19657,23 +19659,23 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                 Some(first_lead),
                                 &mut self.res_solver,
                                 merge_b,
-                                8_192,
+                                full_tree_cap,
                                 u8::MAX,
                             );
                             self.res_strategy_complete = self.res_strategy.is_some();
                             if self.res_strategy.is_none() {
-                                // Full tree exceeded 8,192 nodes (e.g. 12-trick deal): build a fast
+                                // Full tree exceeded `full_tree_cap` (e.g. 12-trick deal): build a fast
                                 // depth-capped explicit `Strategy` (100% sound for `Unm` proofs via
                                 // `can_ever_make_fast_with_strategy` DD fallback on `depth_cap`!).
-                                let cap_plies = (8 + self.rounds_completed * 2).min(16) as u8;
+                                let cap_plies = (8 + self.rounds_completed * 2).min(52) as u8;
                                 self.res_strategy = build_explicit_strategy_for_states(
                                     &self.best_combination.states[..1],
                                     self.ctx,
                                     self.target,
                                     Some(first_lead),
                                     &mut self.res_solver,
-                                    merge_b.min(300_000),
-                                    4_096,
+                                    merge_b,
+                                    partial_tree_cap,
                                     cap_plies,
                                 );
                             }
@@ -19683,11 +19685,12 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                         let closure_secs = (4.0 * scale).round() as u64;
                         let closure_deadline =
                             std::time::Instant::now() + std::time::Duration::from_secs(closure_secs);
-                        let filter_b = (40_000.0 * scale).min(200_000.0) as u64;
+                        let filter_b = (40_000.0 * scale) as u64;
                         let single_b = (120_000.0 * scale) as u64;
                         let dead_b = self
                             .cur_dd_dead_budget
                             .clamp((80_000.0 * scale) as u64, (250_000.0 * scale) as u64);
+                        let ext_tree_cap = (16_384.0 * scale) as usize;
                         let mut deferred_res: Vec<ResidualQueueItem> = Vec::new();
                         let mut pops_cnt = 0u32;
 
@@ -19724,7 +19727,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                         self.target,
                                         &mut self.res_solver,
                                         merge_b,
-                                        16_384,
+                                        ext_tree_cap,
                                     ) {
                                         self.res_strategy = Some(next_strat);
                                         insert_merged_state_into_combo(
@@ -20120,7 +20123,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                                         self.ctx,
                                                         self.target,
                                                         &mut self.res_solver,
-                                                        merge_b.min(300_000),
+                                                        merge_b.min((300_000.0 * scale) as u64),
                                                     ) == Some(true)
                                                     {
                                                         child_tier = 2;
