@@ -232,7 +232,7 @@ pub fn parse_hand(s: &str) -> Result<[SuitMask; 4], String> {
 }
 
 /// 320-bit bitset of valid East original shapes (max 280 possible shapes in any 52-card deal).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
 pub struct ShapeSet(pub [u64; 5]);
 
 impl ShapeSet {

@@ -1629,7 +1629,7 @@ fn can_ever_make_fast_inner(
             if mask == 0 {
                 return;
             }
-            if state.cond_card.is_none() {
+            if state.cond_card.is_none() && eff_strat.is_none() {
                 push_pinned_equiv(state, s, mask, out);
             } else {
                 let mut m = mask;
@@ -1645,7 +1645,7 @@ fn can_ever_make_fast_inner(
             if mask == 0 {
                 return;
             }
-            if state.cond_card.is_some() {
+            if state.cond_card.is_some() || eff_strat.is_some() {
                 let mut m = mask;
                 while m != 0 {
                     let r = m.trailing_zeros() as u8;

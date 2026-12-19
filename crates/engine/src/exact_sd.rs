@@ -2961,138 +2961,318 @@ pub fn can_strategy_extension_ever_win(
     ab || can_ever
 }
 
-/// Fast (<5ms) extraction of a depth-bounded partial `Strategy` from a warm `Solver`'s `hint_tt`
-/// over `states`. Observed defense moves (and their touching-run equivalents) receive the committed
-/// continuation; any unvisited defense move (e.g. a show-out / discard never seen in `states`)
-/// defaults to `Strategy::Unexplored { reason: "unvisited_def" }` so `can_strategy_extension_ever_win`
-/// falls back to the exact DD check at that deeper post-commitment node!
-fn extract_partial_strategy_from_hints(
+/// Monotone Strategy-Tree Extension (`O(|R|)` — ZERO re-solving of previously proven regions!):
+///
+/// Given a partial `Strategy` `strat` (proven to win 100% of previously merged regions `L` without
+/// ever reaching `Strategy::Unexplored` or `Strategy::Fail`) and a new disjoint region `state`:
+/// - On committed `DeclarerPlay { card, next }` nodes: declarer MUST play `card` (branching factor 1).
+/// - On committed `DefenseBranch`: every legal defense move `d` in `state` is verified against its
+///   existing continuation; any unvisited defense move hitting `Strategy::Unexplored` is solved via
+///   `solver.can_make` and permanently grafted into `branches` (leaving `default = Unexplored`).
+/// - On `Strategy::Unexplored`: solves `state` via `solver.can_make` and builds an explicit
+///   `DeclarerPlay` / `DefenseBranch` sub-strategy (ZERO `SureWin` leaves, ZERO strategy fusion!).
+///
+/// Returns `Ok(Some(new_strat))` if `strat` was soundly extended to cover 100% of `state`,
+/// `Ok(None)` if `state` is incompatible with `strat`'s committed moves, or `Err(())` on budget cap.
+pub fn extend_strategy_for_region(
+    strat: &Strategy,
+    state: &State,
+    ctx: &RootContext,
+    target: u8,
+    solver: &mut Solver,
+    node_budget: u64,
+    max_tree_nodes: usize,
+) -> Result<Option<Strategy>, ()> {
+    let mut tree_nodes = 0usize;
+    let mut solver_nodes = 0u64;
+    extend_strategy_rec(
+        strat,
+        state,
+        ctx,
+        target,
+        solver,
+        node_budget,
+        &mut solver_nodes,
+        max_tree_nodes,
+        &mut tree_nodes,
+        false,
+    )
+}
+
+/// Build a single explicit `Strategy` tree covering ALL states in `states` via sequential
+/// monotone extension (starting from `Strategy::Unexplored`, optionally locking `first_lead`).
+fn build_explicit_strategy_for_states(
     states: &[State],
     ctx: &RootContext,
     target: u8,
-    solver: &Solver,
-    forced_first: Option<Card>,
-    max_plies: u8,
-) -> Strategy {
-    if states.is_empty() || max_plies == 0 {
-        return Strategy::Unexplored {
-            reason: "depth_cap",
-        };
+    first_lead: Option<Card>,
+    solver: &mut Solver,
+    node_budget: u64,
+    max_tree_nodes: usize,
+) -> Option<Strategy> {
+    if states.is_empty() {
+        return None;
     }
-    let s0 = &states[0];
-    if s0.tricks_ns >= target {
-        return Strategy::TerminalWin;
-    }
-    if s0.current_player().is_declarer_side() {
-        let Some(c) = forced_first.or_else(|| solver.probe_strategy_hint(s0)) else {
-            return Strategy::Unexplored { reason: "no_hint" };
-        };
-        let next_states: Vec<State> = states
-            .iter()
-            .filter_map(|st| st.apply_move(ctx, c))
-            .collect();
-        if next_states.len() != states.len() {
-            return Strategy::Unexplored {
-                reason: "illegal_hint",
-            };
-        }
-        let next = extract_partial_strategy_from_hints(
-            &next_states,
-            ctx,
-            target,
-            solver,
-            None,
-            max_plies - 1,
-        );
-        Strategy::DeclarerPlay {
+    let mut cur = match first_lead {
+        Some(c) if states[0].current_player().is_declarer_side() => Strategy::DeclarerPlay {
             card: c,
-            next: Box::new(next),
+            next: Box::new(Strategy::Unexplored { reason: "root" }),
+        },
+        _ => Strategy::Unexplored { reason: "root" },
+    };
+    for st in states {
+        match extend_strategy_for_region(&cur, st, ctx, target, solver, node_budget, max_tree_nodes)
+        {
+            Ok(Some(next_s)) => cur = next_s,
+            _ => return None,
         }
-    } else {
-        // Collect all equivalence-representative defense moves across `states`.
-        let mut rep_moves: Vec<Card> = Vec::new();
-        let mut tmp = Vec::with_capacity(16);
-        for st in states {
-            tmp.clear();
-            st.legal_moves_equiv(ctx, &mut tmp);
-            for &m in &tmp {
-                if !rep_moves.contains(&m) {
-                    rep_moves.push(m);
+    }
+    Some(cur)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_strategy_rec(
+    strat: &Strategy,
+    state: &State,
+    ctx: &RootContext,
+    target: u8,
+    solver: &mut Solver,
+    node_budget: u64,
+    solver_nodes: &mut u64,
+    max_tree_nodes: usize,
+    tree_nodes: &mut usize,
+    already_verified_winnable: bool,
+) -> Result<Option<Strategy>, ()> {
+    if state.tricks_ns >= target {
+        return Ok(Some(if matches!(strat, Strategy::Unexplored { .. }) {
+            Strategy::TerminalWin
+        } else {
+            strat.clone()
+        }));
+    }
+    if state.tricks_ns + state.remaining_tricks() < target {
+        return Ok(None);
+    }
+    if *tree_nodes >= max_tree_nodes || *solver_nodes >= node_budget {
+        return Err(());
+    }
+    *tree_nodes += 1;
+
+    match strat {
+        Strategy::Fail | Strategy::TerminalWin => Ok(None),
+        Strategy::SureWin { .. } => Err(()),
+        Strategy::Unexplored { .. } => {
+            // Extendable hole! Verify `state` is winnable (if not already proven by parent hole)
+            // and extract an explicit DeclarerPlay / DefenseBranch tree (zero SureWin leaves!).
+            let rem_b = node_budget.saturating_sub(*solver_nodes).max(1);
+            let mut hint_mv: Option<Card> = None;
+            if !already_verified_winnable {
+                solver.reset_search_limits(Some(rem_b));
+                let (ok, mv) = solver.can_make(state, ctx, target);
+                *solver_nodes = solver_nodes.saturating_add(solver.nodes());
+                if solver.aborted() {
+                    return Err(());
                 }
+                if !ok {
+                    return Ok(None);
+                }
+                hint_mv = mv;
+            }
+            if state.current_player().is_declarer_side() {
+                let mut c_opt = hint_mv.or_else(|| solver.probe_strategy_hint(state));
+                if let Some(c) = c_opt {
+                    if state.apply_move(ctx, c).is_none() {
+                        c_opt = None;
+                    }
+                }
+                let c = if let Some(c) = c_opt {
+                    c
+                } else {
+                    let rem_b2 = node_budget.saturating_sub(*solver_nodes).max(1);
+                    solver.reset_search_limits(Some(rem_b2));
+                    let (ok, mv) = solver.can_make(state, ctx, target);
+                    *solver_nodes = solver_nodes.saturating_add(solver.nodes());
+                    if solver.aborted() {
+                        return Err(());
+                    }
+                    if !ok {
+                        return Ok(None);
+                    }
+                    match mv {
+                        Some(m) => m,
+                        None => return Err(()),
+                    }
+                };
+                let Some(next_st) = state.apply_move(ctx, c) else {
+                    return Ok(None);
+                };
+                let hole = Strategy::Unexplored { reason: "fill" };
+                let Some(child) = extend_strategy_rec(
+                    &hole,
+                    &next_st,
+                    ctx,
+                    target,
+                    solver,
+                    node_budget,
+                    solver_nodes,
+                    max_tree_nodes,
+                    tree_nodes,
+                    true,
+                )?
+                else {
+                    // Fallback: cached hint may not suffice for this exact sub-state; re-solve!
+                    let rem_b3 = node_budget.saturating_sub(*solver_nodes).max(1);
+                    solver.reset_search_limits(Some(rem_b3));
+                    let (ok, mv) = solver.can_make(state, ctx, target);
+                    *solver_nodes = solver_nodes.saturating_add(solver.nodes());
+                    if solver.aborted() {
+                        return Err(());
+                    }
+                    if !ok {
+                        return Ok(None);
+                    }
+                    let Some(c2) = mv else {
+                        return Err(());
+                    };
+                    if c2 == c {
+                        return Ok(None);
+                    }
+                    let Some(next_st2) = state.apply_move(ctx, c2) else {
+                        return Ok(None);
+                    };
+                    let Some(child2) = extend_strategy_rec(
+                        &hole,
+                        &next_st2,
+                        ctx,
+                        target,
+                        solver,
+                        node_budget,
+                        solver_nodes,
+                        max_tree_nodes,
+                        tree_nodes,
+                        true,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(Strategy::DeclarerPlay {
+                        card: c2,
+                        next: Box::new(child2),
+                    }));
+                };
+                Ok(Some(Strategy::DeclarerPlay {
+                    card: c,
+                    next: Box::new(child),
+                }))
+            } else {
+                // Defender turn inside a fresh `Unexplored` hole: test EVERY legal defense card
+                // explicitly (zero touching-run collapsing -> 100% unconditionally sound!).
+                let mut all_moves = Vec::with_capacity(16);
+                state.legal_moves_all(ctx, &mut all_moves);
+                if all_moves.is_empty() {
+                    return Ok(None);
+                }
+                let hole = Strategy::Unexplored { reason: "fill" };
+                let mut branches: Vec<(Card, Strategy)> = Vec::with_capacity(all_moves.len());
+                for &d in &all_moves {
+                    let Some(next_st) = state.apply_move(ctx, d) else {
+                        continue;
+                    };
+                    let Some(child) = extend_strategy_rec(
+                        &hole,
+                        &next_st,
+                        ctx,
+                        target,
+                        solver,
+                        node_budget,
+                        solver_nodes,
+                        max_tree_nodes,
+                        tree_nodes,
+                        true,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    branches.push((d, child));
+                }
+                Ok(Some(Strategy::DefenseBranch {
+                    branches,
+                    default: Box::new(Strategy::Unexplored {
+                        reason: "unvisited_def",
+                    }),
+                }))
             }
         }
-        if rep_moves.is_empty() {
-            return Strategy::Unexplored {
-                reason: "no_def_moves",
+        Strategy::DeclarerPlay { card, next } => {
+            if !state.current_player().is_declarer_side() {
+                return Ok(None);
+            }
+            let Some(next_st) = state.apply_move(ctx, *card) else {
+                return Ok(None);
             };
-        }
-
-        // Compute NS + current-trick barriers for touching-run propagation so equivalent spot
-        // cards (e.g. `♥7`, `♥6`, `♥5`) share the exact same committed branch!
-        let mut barriers = [0u16; 4];
-        for s in 0..4 {
-            barriers[s] = s0.ns_cards[0][s] | s0.ns_cards[1][s];
-        }
-        for i in 0..s0.trick_len as usize {
-            let tc = s0.trick_cards[i];
-            barriers[tc.suit_idx()] |= tc.bit();
-        }
-        let mut opp_union = [0u16; 4];
-        for st in states {
-            for s in 0..4 {
-                opp_union[s] |= st.pinned_e[s] | st.pinned_w[s] | st.floating[s];
-            }
-        }
-
-        let mut branches: Vec<(Card, Strategy)> = Vec::new();
-        let mut rep_strats: Vec<(Card, Strategy)> = Vec::new();
-        let mut seen_cards = 0u64;
-        for &d in &rep_moves {
-            let next_states: Vec<State> = states
-                .iter()
-                .filter_map(|st| st.apply_move(ctx, d))
-                .collect();
-            if next_states.is_empty() {
-                continue;
-            }
-            let child = extract_partial_strategy_from_hints(
-                &next_states,
+            let Some(new_next) = extend_strategy_rec(
+                next,
+                &next_st,
                 ctx,
                 target,
                 solver,
-                None,
-                max_plies - 1,
-            );
-            seen_cards |= 1u64 << d.0;
-            rep_strats.push((d, child.clone()));
-            branches.push((d, child));
+                node_budget,
+                solver_nodes,
+                max_tree_nodes,
+                tree_nodes,
+                false,
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(Strategy::DeclarerPlay {
+                card: *card,
+                next: Box::new(new_next),
+            }))
         }
-
-        // Propagate committed branches to touching opponent cards in the same run.
-        for s in 0..4 {
-            let mut m = opp_union[s];
-            let suit = Suit::from_usize(s);
-            while m != 0 {
-                let r = top_rank(m);
-                m &= !(1u16 << r);
-                let c = Card::new(suit, r);
-                if (seen_cards & (1u64 << c.0)) != 0 {
+        Strategy::DefenseBranch { branches, default } => {
+            if state.current_player().is_declarer_side() {
+                return Ok(None);
+            }
+            let mut all_moves = Vec::with_capacity(16);
+            state.legal_moves_all(ctx, &mut all_moves);
+            if all_moves.is_empty() {
+                return Ok(None);
+            }
+            let mut new_branches = branches.clone();
+            for &d in &all_moves {
+                let Some(next_st) = state.apply_move(ctx, d) else {
                     continue;
-                }
-                if let Some((_, rep_strat)) = rep_strats
-                    .iter()
-                    .find(|(rc, _)| defense_cards_touching_barriers(c, *rc, &barriers))
-                {
-                    branches.push((c, rep_strat.clone()));
+                };
+                let cur_child = match branches.iter().find(|(bc, _)| *bc == d) {
+                    Some((_, s)) => s,
+                    None => default.as_ref(),
+                };
+                let Some(updated_child) = extend_strategy_rec(
+                    cur_child,
+                    &next_st,
+                    ctx,
+                    target,
+                    solver,
+                    node_budget,
+                    solver_nodes,
+                    max_tree_nodes,
+                    tree_nodes,
+                    false,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if let Some((_, slot)) = new_branches.iter_mut().find(|(bc, _)| *bc == d) {
+                    *slot = updated_child;
+                } else {
+                    new_branches.push((d, updated_child));
                 }
             }
-        }
-
-        Strategy::DefenseBranch {
-            branches,
-            default: Box::new(Strategy::Unexplored {
-                reason: "unvisited_def",
-            }),
+            Ok(Some(Strategy::DefenseBranch {
+                branches: new_branches,
+                default: default.clone(),
+            }))
         }
     }
 }
@@ -14021,7 +14201,8 @@ fn subtract_states_from_regions(
 /// Compress a slice of states by merging states with identical explicit pins relative to `root`
 /// and coalescing 1-card flipped siblings `(pe | c, pw)` + `(pe, pw | c)` on identical shapes.
 fn compress_states_by_pins(root: &State, ctx: &RootContext, states: &[State]) -> Vec<State> {
-    let mut by_pin: HashMap<([SuitMask; 4], [SuitMask; 4]), State> = HashMap::new();
+    let mut by_pin: std::collections::BTreeMap<([SuitMask; 4], [SuitMask; 4]), State> =
+        std::collections::BTreeMap::new();
     for &st in states {
         let key = explicit_pins_relative_to_root(&st, root, ctx);
         by_pin
@@ -14349,7 +14530,8 @@ fn extend_combination_over_uncovered_inner(
 
     // Compress states sharing identical explicit pins relative to `root` so multiple unpinned
     // regions from Stage 3 merge cleanly into one `base_st` instead of failing the pin-group check!
-    let mut by_pin: HashMap<([SuitMask; 4], [SuitMask; 4]), State> = HashMap::new();
+    let mut by_pin: std::collections::BTreeMap<([SuitMask; 4], [SuitMask; 4]), State> =
+        std::collections::BTreeMap::new();
     for &st in &combo.states {
         let key = explicit_pins_relative_to_root(&st, root, ctx);
         by_pin
@@ -15586,7 +15768,8 @@ fn extend_combination_fixed_lead(
     }
     // Compress states sharing identical explicit pins relative to `root_after` into a single
     // `base_st` + distinct 1-pin groups so `extend_combination_over_uncovered` accepts it cleanly.
-    let mut by_pin: HashMap<([SuitMask; 4], [SuitMask; 4]), State> = HashMap::new();
+    let mut by_pin: std::collections::BTreeMap<([SuitMask; 4], [SuitMask; 4]), State> =
+        std::collections::BTreeMap::new();
     for st in raw_after {
         let key = explicit_pins_relative_to_root(&st, &root_after, ctx);
         by_pin
@@ -18753,7 +18936,8 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                         use_quick_tricks: true,
                         use_dd_upper_bound: false,
                     });
-                    let mut by_shape: HashMap<ShapeSet, Vec<CoalescedSdBlock>> = HashMap::new();
+                    let mut by_shape: std::collections::BTreeMap<ShapeSet, Vec<CoalescedSdBlock>> =
+                        std::collections::BTreeMap::new();
                     for b in std::mem::take(&mut self.regions) {
                         by_shape.entry(b.state.valid_shapes).or_default().push(b);
                     }
@@ -19202,8 +19386,17 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                     let first_lead = first_lead_opt.unwrap();
                     let root_after_opt = self.root.apply_move(self.ctx, first_lead);
                     if let Some(root_after) = root_after_opt {
-                        // 1. Sync `res_heap` / `res_dead_heap` with `best_combination` (exact complement `root \ L`).
-                        if self.res_lead != Some(first_lead) {
+                        // 1. Sync `res_heap` / `res_dead_heap` / `res_strategy` with `best_combination`.
+                        //    Reset cleanly whenever `first_lead` changes OR `best_combination` was
+                        //    updated externally (prevents stale `Unm` across same-lead strategy
+                        //    switches like `♣7 → ♣A` replaced by `♣7 → ♣9`!).
+                        let scale = self.round_scale();
+                        let merge_b = self
+                            .cur_leaf_budget
+                            .clamp((250_000.0 * scale) as u64, (600_000.0 * scale) as u64);
+                        if self.res_lead != Some(first_lead)
+                            || self.best_combination.layouts != self.res_tracked_layouts
+                        {
                             self.res_lead = Some(first_lead);
                             self.res_heap.clear();
                             self.res_dead_heap.clear();
@@ -19217,9 +19410,6 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                 vec![self.root],
                                 &self.best_combination.states,
                             );
-                            // Per-shape seeding: split each complement state into single-shape
-                            // regions so the very first pop is already at 1 shape (avoiding 7
-                            // layers of coarse shape splits before isolating pins or proving Unm!).
                             let mut unk_sum = 0u128;
                             for st in comp {
                                 let (st_pe, st_pw) =
@@ -19250,8 +19440,8 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                             }
                             self.res_unknown_layouts = unk_sum;
                             self.res_tracked_layouts = self.best_combination.layouts;
-                            // Fast warm-up of `res_solver.hint_tt` on `state[0]` (~50ms) and extract
-                            // depth-bounded partial `Strategy` `S` (<5ms) for strategy-locked pruning!
+                            // Warm `res_solver` on `state[0]` and attempt to build an explicit,
+                            // zero-`SureWin` `Strategy` tree `S` for `best_combination.states`!
                             if let Some(s0_after) = self
                                 .best_combination
                                 .states
@@ -19261,70 +19451,23 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                 self.res_solver.reset_search_limits(Some(150_000));
                                 let _ = self.res_solver.can_make(&s0_after, self.ctx, self.target);
                             }
-                            self.res_strategy = Some(extract_partial_strategy_from_hints(
+                            self.res_strategy = build_explicit_strategy_for_states(
                                 &self.best_combination.states,
                                 self.ctx,
                                 self.target,
-                                &self.res_solver,
                                 Some(first_lead),
-                                10,
-                            ));
-                        } else if self.best_combination.layouts > self.res_tracked_layouts {
-                            let mut old_items: Vec<ResidualQueueItem> =
-                                std::mem::take(&mut self.res_heap).into_vec();
-                            old_items.extend(std::mem::take(&mut self.res_dead_heap).into_vec());
-                            let mut unk_sum = 0u128;
-                            for it in old_items {
-                                let pieces = subtract_states_from_regions(
-                                    &self.root,
-                                    self.ctx,
-                                    vec![it.state],
-                                    &self.best_combination.states,
-                                );
-                                for st in pieces {
-                                    let w = count_layouts(&st, self.ctx);
-                                    if w > 0 {
-                                        unk_sum += w;
-                                        let item = ResidualQueueItem {
-                                            tier: it.tier,
-                                            weight: w,
-                                            seq: self.res_seq,
-                                            state: st,
-                                        };
-                                        self.res_seq += 1;
-                                        if it.tier == 0 {
-                                            self.res_dead_heap.push(item);
-                                        } else {
-                                            self.res_heap.push(item);
-                                        }
-                                    }
-                                }
-                            }
-                            self.res_unknown_layouts = unk_sum;
-                            self.res_tracked_layouts = self.best_combination.layouts;
+                                &mut self.res_solver,
+                                merge_b,
+                                8_192,
+                            );
                         }
 
                         // 2. Smoothly escalating residual closure step (persistent across rounds!).
-                        //    Refresh `res_strategy` at an escalating ply depth each round, and
-                        //    interleave `res_dead_heap` 1-in-2 so `Unm` climbs alongside `SD`!
-                        let scale = self.round_scale();
-                        let strat_plies = (12 + self.rounds_completed * 2).min(28) as u8;
-                        self.res_strategy = Some(extract_partial_strategy_from_hints(
-                            &self.best_combination.states,
-                            self.ctx,
-                            self.target,
-                            &self.res_solver,
-                            Some(first_lead),
-                            strat_plies,
-                        ));
                         let closure_secs = (4.0 * scale).round() as u64;
                         let closure_deadline =
                             std::time::Instant::now() + std::time::Duration::from_secs(closure_secs);
                         let filter_b = (40_000.0 * scale).min(200_000.0) as u64;
                         let single_b = (120_000.0 * scale) as u64;
-                        let merge_b = self
-                            .cur_leaf_budget
-                            .clamp((250_000.0 * scale) as u64, (600_000.0 * scale) as u64);
                         let dead_b = self
                             .cur_dd_dead_budget
                             .clamp((80_000.0 * scale) as u64, (250_000.0 * scale) as u64);
@@ -19353,6 +19496,32 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                     self.res_unknown_layouts.saturating_sub(w);
                                 continue;
                             };
+
+                            // Step 0 (Explicit Strategy Tree fast path — O(|R|), ZERO re-solving of L!):
+                            if let Some(ref cur_strat) = self.res_strategy {
+                                if let Ok(Some(next_strat)) = extend_strategy_for_region(
+                                    cur_strat,
+                                    &r_st,
+                                    self.ctx,
+                                    self.target,
+                                    &mut self.res_solver,
+                                    merge_b,
+                                    16_384,
+                                ) {
+                                    self.res_strategy = Some(next_strat);
+                                    insert_merged_state_into_combo(
+                                        &self.root,
+                                        self.ctx,
+                                        self.total_layouts,
+                                        &mut self.best_combination,
+                                        r_st,
+                                    );
+                                    self.res_unknown_layouts =
+                                        self.res_unknown_layouts.saturating_sub(w);
+                                    self.res_tracked_layouts = self.best_combination.layouts;
+                                    continue;
+                                }
+                            }
 
                             // Build compact `trial_after = compress(L_after ∪ {r_after})`.
                             let mut l_after: Vec<State> = self
@@ -22243,5 +22412,130 @@ mod tests {
         }
         assert!(solver.is_done());
         assert_eq!(solver.snapshot().best_combination.layouts, ex.best_win_layouts);
+    }
+
+    #[test]
+    fn test_explicit_strategy_tree_extension_soundness_30_random_deals() {
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn gen_range(&mut self, upper: usize) -> usize {
+                (self.next_u64() as usize) % upper
+            }
+        }
+        let mut rng = Rng(0x5A17_C0DE_1234_ABCD);
+        let mut tested = 0usize;
+
+        for trial in 0..80 {
+            if tested >= 30 {
+                break;
+            }
+            let cph = if trial < 20 { 3 } else { 4 };
+            let mut deck: Vec<u8> = (0..52u8).collect();
+            for i in (1..deck.len()).rev() {
+                let j = rng.gen_range(i + 1);
+                deck.swap(i, j);
+            }
+            let mut north = [0u16; 4];
+            let mut south = [0u16; 4];
+            let mut opp_cards = [0u16; 4];
+            for &id in &deck[0..cph] {
+                north[(id / 13) as usize] |= 1 << (id % 13);
+            }
+            for &id in &deck[cph..2 * cph] {
+                south[(id / 13) as usize] |= 1 << (id % 13);
+            }
+            for &id in &deck[2 * cph..4 * cph] {
+                opp_cards[(id / 13) as usize] |= 1 << (id % 13);
+            }
+            let prob = DealProblem {
+                north,
+                south,
+                opp_cards,
+                trump: if trial % 2 == 0 { Some(Suit::Spades) } else { None },
+                lead: Player::South,
+                pinned_east: [0; 4],
+                pinned_west: [0; 4],
+                allowed_east_shapes: None,
+            };
+            let Ok((ctx, root)) = RootContext::build(&prob) else {
+                continue;
+            };
+            let target = if cph == 3 { 2 } else { 3 };
+            let ex = solve_exact_sd(
+                &root,
+                &ctx,
+                target,
+                &ExactSdConfig {
+                    max_nodes: Some(250_000),
+                    tt_mb: 2,
+                },
+            );
+            if ex.aborted || ex.best_win_layouts == 0 {
+                continue;
+            }
+
+            // Iteratively build & monotonically extend an explicit `Strategy` tree over individual
+            // shapes of `root` using `extend_strategy_for_region`!
+            let mut solver = Solver::new(SolveConfig {
+                tt_mb: 2,
+                max_nodes: Some(100_000),
+                use_quick_tricks: true,
+                use_dd_upper_bound: true,
+            });
+            let mut strat = Strategy::Unexplored { reason: "init" };
+            let mut merged_states: Vec<State> = Vec::new();
+            for sidx in root.valid_shapes.iter_ones() {
+                let mut one = root;
+                one.valid_shapes = ShapeSet::EMPTY;
+                one.valid_shapes.set(sidx);
+                one.propagate_forced_pins(&ctx);
+                if count_layouts(&one, &ctx) == 0 {
+                    continue;
+                }
+                if let Ok(Some(next_s)) =
+                    extend_strategy_for_region(&strat, &one, &ctx, target, &mut solver, 100_000, 4096)
+                {
+                    strat = next_s;
+                    merged_states.push(one);
+                }
+            }
+            let total_merged: u128 = merged_states.iter().map(|s| count_layouts(s, &ctx)).sum();
+            assert!(
+                total_merged <= ex.best_win_layouts,
+                "trial {}: extended strategy {} > exact V* {}",
+                trial,
+                total_merged,
+                ex.best_win_layouts
+            );
+
+            // Exhaustive concrete verification: EVERY SINGLE concrete layout in every merged state
+            // MUST win against ALL legal defense lines under the single explicit `strat`!
+            for st in &merged_states {
+                let worlds = enumerate_weighted_worlds_impl(st, &ctx, None, None).unwrap();
+                for w in &worlds {
+                    let dd = DdState::from_concrete(st, &ctx, w.east, w.west);
+                    let out = evaluate_concrete_outcome(&strat, &dd, target, false);
+                    assert!(
+                        out == Some(true),
+                        "trial {}: concrete layout outcome {:?} (east={:?}, west={:?}, target={})",
+                        trial,
+                        out,
+                        w.east,
+                        w.west,
+                        target
+                    );
+                }
+            }
+            tested += 1;
+        }
+        assert_eq!(tested, 30);
     }
 }
