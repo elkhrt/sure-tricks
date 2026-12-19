@@ -2999,6 +2999,56 @@ pub fn extend_strategy_for_region(
     )
 }
 
+/// Order-preserving bijection on a touching run `run` (sorted descending by rank) when `peer = run[j]`
+/// is played instead of `rep = run[0]`: maps `run[1..=j]` -> `run[0..j]` (preserving strict rank
+/// order of all remaining cards in the run!).
+fn shift_defense_run_in_strategy(strat: &Strategy, run: &[Card], peer_idx: usize) -> Strategy {
+    if peer_idx == 0 || run.len() <= 1 {
+        return strat.clone();
+    }
+    let map_card = |c: Card| -> Card {
+        for i in 1..=peer_idx {
+            if run[i] == c {
+                return run[i - 1];
+            }
+        }
+        c
+    };
+    match strat {
+        Strategy::TerminalWin
+        | Strategy::Fail
+        | Strategy::SureWin { .. }
+        | Strategy::Unexplored { .. } => strat.clone(),
+        Strategy::DeclarerPlay { card, next } => Strategy::DeclarerPlay {
+            card: *card,
+            next: Box::new(shift_defense_run_in_strategy(next, run, peer_idx)),
+        },
+        Strategy::DefenseBranch { branches, default } => Strategy::DefenseBranch {
+            branches: branches
+                .iter()
+                .map(|(c, s)| (map_card(*c), shift_defense_run_in_strategy(s, run, peer_idx)))
+                .collect(),
+            default: Box::new(shift_defense_run_in_strategy(default, run, peer_idx)),
+        },
+    }
+}
+
+/// Returns `true` if playing `c` at `state.trick_len == 1` strictly loses to `trick_cards[0]`
+/// (meaning neither `c` nor any card in its touching run can win this trick, so partner can
+/// never overtake `c` to change the trick winner).
+#[inline]
+fn strictly_loses_to_trick_lead(state: &State, c: Card, trump: Option<Suit>) -> bool {
+    if state.trick_len != 1 {
+        return false;
+    }
+    let lead_c = state.trick_cards[0];
+    if c.suit() == lead_c.suit() {
+        c.rank() < lead_c.rank()
+    } else {
+        trump != Some(c.suit())
+    }
+}
+
 /// Build a single explicit `Strategy` tree covering ALL states in `states` via sequential
 /// monotone extension (starting from `Strategy::Unexplored`, optionally locking `first_lead`).
 fn build_explicit_strategy_for_states(
@@ -3165,17 +3215,61 @@ fn extend_strategy_rec(
                     next: Box::new(child),
                 }))
             } else {
-                // Defender turn inside a fresh `Unexplored` hole: test EVERY legal defense card
-                // explicitly (zero touching-run collapsing -> 100% unconditionally sound!).
+                // Defender turn inside a fresh `Unexplored` hole: collapse touching runs within
+                // the same ownership bucket whenever partner cannot overtake (`is_pin`, `trick_len >= 2`,
+                // or `trick_len == 1` losing to lead), using the exact order-preserving shift bijection!
                 let mut all_moves = Vec::with_capacity(16);
                 state.legal_moves_all(ctx, &mut all_moves);
                 if all_moves.is_empty() {
                     return Ok(None);
                 }
+                all_moves.sort_unstable_by(|a, b| {
+                    a.suit_idx()
+                        .cmp(&b.suit_idx())
+                        .then_with(|| b.rank().cmp(&a.rank()))
+                });
+                let mut barriers = [0u16; 4];
+                for s in 0..4 {
+                    barriers[s] = state.ns_cards[0][s] | state.ns_cards[1][s];
+                }
+                for i in 0..state.trick_len as usize {
+                    let tc = state.trick_cards[i];
+                    barriers[tc.suit_idx()] |= tc.bit();
+                }
+                let (pinned, other_pinned) = if state.current_player() == Player::East {
+                    (state.pinned_e, state.pinned_w)
+                } else {
+                    (state.pinned_w, state.pinned_e)
+                };
+                let mut pin_barriers = barriers;
+                let mut fl_barriers = barriers;
+                for s in 0..4 {
+                    pin_barriers[s] |= state.floating[s] | other_pinned[s];
+                    fl_barriers[s] |= state.pinned_e[s] | state.pinned_w[s];
+                }
+                let mut groups: Vec<(bool, Vec<Card>)> = Vec::new();
+                for &d in &all_moves {
+                    let is_pin = (pinned[d.suit_idx()] & d.bit()) != 0;
+                    let can_collapse = is_pin
+                        || state.trick_len >= 2
+                        || strictly_loses_to_trick_lead(state, d, ctx.trump);
+                    let b = if is_pin { &pin_barriers } else { &fl_barriers };
+                    if can_collapse {
+                        if let Some((_, run)) = groups.iter_mut().find(|(rp, run)| {
+                            *rp == is_pin
+                                && defense_cards_touching_barriers(d, *run.last().unwrap(), b)
+                        }) {
+                            run.push(d);
+                            continue;
+                        }
+                    }
+                    groups.push((is_pin, vec![d]));
+                }
                 let hole = Strategy::Unexplored { reason: "fill" };
                 let mut branches: Vec<(Card, Strategy)> = Vec::with_capacity(all_moves.len());
-                for &d in &all_moves {
-                    let Some(next_st) = state.apply_move(ctx, d) else {
+                for (_, run) in groups {
+                    let rep = run[0];
+                    let Some(next_st) = state.apply_move(ctx, rep) else {
                         continue;
                     };
                     let Some(child) = extend_strategy_rec(
@@ -3193,7 +3287,9 @@ fn extend_strategy_rec(
                     else {
                         return Ok(None);
                     };
-                    branches.push((d, child));
+                    for (idx, &p) in run.iter().enumerate() {
+                        branches.push((p, shift_defense_run_in_strategy(&child, &run, idx)));
+                    }
                 }
                 Ok(Some(Strategy::DefenseBranch {
                     branches,
@@ -3239,13 +3335,61 @@ fn extend_strategy_rec(
             if all_moves.is_empty() {
                 return Ok(None);
             }
-            let mut new_branches = branches.clone();
+            all_moves.sort_unstable_by(|a, b| {
+                a.suit_idx()
+                    .cmp(&b.suit_idx())
+                    .then_with(|| b.rank().cmp(&a.rank()))
+            });
+            let mut barriers = [0u16; 4];
+            for s in 0..4 {
+                barriers[s] = state.ns_cards[0][s] | state.ns_cards[1][s];
+            }
+            for i in 0..state.trick_len as usize {
+                let tc = state.trick_cards[i];
+                barriers[tc.suit_idx()] |= tc.bit();
+            }
+            let (pinned, other_pinned) = if state.current_player() == Player::East {
+                (state.pinned_e, state.pinned_w)
+            } else {
+                (state.pinned_w, state.pinned_e)
+            };
+            let mut pin_barriers = barriers;
+            let mut fl_barriers = barriers;
+            for s in 0..4 {
+                pin_barriers[s] |= state.floating[s] | other_pinned[s];
+                fl_barriers[s] |= state.pinned_e[s] | state.pinned_w[s];
+            }
+            // Collapse ONLY unvisited cards (`b_idx.is_none()`) in the same ownership bucket
+            // when partner cannot overtake, using exact order-preserving run shift!
+            let mut groups: Vec<(bool, Option<usize>, Vec<Card>)> = Vec::new();
             for &d in &all_moves {
-                let Some(next_st) = state.apply_move(ctx, d) else {
+                let is_pin = (pinned[d.suit_idx()] & d.bit()) != 0;
+                let can_collapse = is_pin
+                    || state.trick_len >= 2
+                    || strictly_loses_to_trick_lead(state, d, ctx.trump);
+                let b = if is_pin { &pin_barriers } else { &fl_barriers };
+                let b_idx = branches.iter().position(|(bc, _)| *bc == d);
+                if b_idx.is_none() && can_collapse {
+                    if let Some((_, _, run)) = groups.iter_mut().find(|(rp, bi, run)| {
+                        bi.is_none()
+                            && *rp == is_pin
+                            && defense_cards_touching_barriers(d, *run.last().unwrap(), b)
+                    }) {
+                        run.push(d);
+                        continue;
+                    }
+                }
+                groups.push((is_pin, b_idx, vec![d]));
+            }
+
+            let mut new_branches = branches.clone();
+            for (_, b_idx, run) in groups {
+                let rep = run[0];
+                let Some(next_st) = state.apply_move(ctx, rep) else {
                     continue;
                 };
-                let cur_child = match branches.iter().find(|(bc, _)| *bc == d) {
-                    Some((_, s)) => s,
+                let cur_child = match b_idx {
+                    Some(i) => &branches[i].1,
                     None => default.as_ref(),
                 };
                 let Some(updated_child) = extend_strategy_rec(
@@ -3263,10 +3407,13 @@ fn extend_strategy_rec(
                 else {
                     return Ok(None);
                 };
-                if let Some((_, slot)) = new_branches.iter_mut().find(|(bc, _)| *bc == d) {
-                    *slot = updated_child;
-                } else {
-                    new_branches.push((d, updated_child));
+                for (idx, &p) in run.iter().enumerate() {
+                    let shifted = shift_defense_run_in_strategy(&updated_child, &run, idx);
+                    if let Some((_, slot)) = new_branches.iter_mut().find(|(bc, _)| *bc == p) {
+                        *slot = shifted;
+                    } else {
+                        new_branches.push((p, shifted));
+                    }
                 }
             }
             Ok(Some(Strategy::DefenseBranch {
@@ -22433,8 +22580,8 @@ mod tests {
         let mut rng = Rng(0x5A17_C0DE_1234_ABCD);
         let mut tested = 0usize;
 
-        for trial in 0..80 {
-            if tested >= 30 {
+        for trial in 0..120 {
+            if tested >= 50 {
                 break;
             }
             let cph = if trial < 20 { 3 } else { 4 };
@@ -22536,6 +22683,6 @@ mod tests {
             }
             tested += 1;
         }
-        assert_eq!(tested, 30);
+        assert_eq!(tested, 50);
     }
 }
