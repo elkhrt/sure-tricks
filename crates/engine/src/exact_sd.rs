@@ -2983,6 +2983,29 @@ pub fn extend_strategy_for_region(
     node_budget: u64,
     max_tree_nodes: usize,
 ) -> Result<Option<Strategy>, ()> {
+    extend_strategy_for_region_depth(
+        strat,
+        state,
+        ctx,
+        target,
+        solver,
+        node_budget,
+        max_tree_nodes,
+        u8::MAX,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_strategy_for_region_depth(
+    strat: &Strategy,
+    state: &State,
+    ctx: &RootContext,
+    target: u8,
+    solver: &mut Solver,
+    node_budget: u64,
+    max_tree_nodes: usize,
+    max_plies: u8,
+) -> Result<Option<Strategy>, ()> {
     let mut tree_nodes = 0usize;
     let mut solver_nodes = 0u64;
     extend_strategy_rec(
@@ -2996,6 +3019,7 @@ pub fn extend_strategy_for_region(
         max_tree_nodes,
         &mut tree_nodes,
         false,
+        max_plies,
     )
 }
 
@@ -3051,6 +3075,7 @@ fn strictly_loses_to_trick_lead(state: &State, c: Card, trump: Option<Suit>) -> 
 
 /// Build a single explicit `Strategy` tree covering ALL states in `states` via sequential
 /// monotone extension (starting from `Strategy::Unexplored`, optionally locking `first_lead`).
+#[allow(clippy::too_many_arguments)]
 fn build_explicit_strategy_for_states(
     states: &[State],
     ctx: &RootContext,
@@ -3059,6 +3084,7 @@ fn build_explicit_strategy_for_states(
     solver: &mut Solver,
     node_budget: u64,
     max_tree_nodes: usize,
+    max_plies: u8,
 ) -> Option<Strategy> {
     if states.is_empty() {
         return None;
@@ -3071,8 +3097,16 @@ fn build_explicit_strategy_for_states(
         _ => Strategy::Unexplored { reason: "root" },
     };
     for st in states {
-        match extend_strategy_for_region(&cur, st, ctx, target, solver, node_budget, max_tree_nodes)
-        {
+        match extend_strategy_for_region_depth(
+            &cur,
+            st,
+            ctx,
+            target,
+            solver,
+            node_budget,
+            max_tree_nodes,
+            max_plies,
+        ) {
             Ok(Some(next_s)) => cur = next_s,
             _ => return None,
         }
@@ -3092,6 +3126,7 @@ fn extend_strategy_rec(
     max_tree_nodes: usize,
     tree_nodes: &mut usize,
     already_verified_winnable: bool,
+    rem_plies: u8,
 ) -> Result<Option<Strategy>, ()> {
     if state.tricks_ns >= target {
         return Ok(Some(if matches!(strat, Strategy::Unexplored { .. }) {
@@ -3102,6 +3137,15 @@ fn extend_strategy_rec(
     }
     if state.tricks_ns + state.remaining_tricks() < target {
         return Ok(None);
+    }
+    if rem_plies == 0 {
+        return Ok(Some(if matches!(strat, Strategy::Unexplored { .. }) {
+            Strategy::Unexplored {
+                reason: "depth_cap",
+            }
+        } else {
+            strat.clone()
+        }));
     }
     if *tree_nodes >= max_tree_nodes || *solver_nodes >= node_budget {
         return Err(());
@@ -3157,6 +3201,7 @@ fn extend_strategy_rec(
                     return Ok(None);
                 };
                 let hole = Strategy::Unexplored { reason: "fill" };
+                let next_plies = rem_plies.saturating_sub(1);
                 let Some(child) = extend_strategy_rec(
                     &hole,
                     &next_st,
@@ -3168,6 +3213,7 @@ fn extend_strategy_rec(
                     max_tree_nodes,
                     tree_nodes,
                     true,
+                    next_plies,
                 )?
                 else {
                     // Fallback: cached hint may not suffice for this exact sub-state; re-solve!
@@ -3201,6 +3247,7 @@ fn extend_strategy_rec(
                         max_tree_nodes,
                         tree_nodes,
                         true,
+                        next_plies,
                     )?
                     else {
                         return Ok(None);
@@ -3283,6 +3330,7 @@ fn extend_strategy_rec(
                         max_tree_nodes,
                         tree_nodes,
                         true,
+                        rem_plies.saturating_sub(1),
                     )?
                     else {
                         return Ok(None);
@@ -3317,6 +3365,7 @@ fn extend_strategy_rec(
                 max_tree_nodes,
                 tree_nodes,
                 false,
+                rem_plies.saturating_sub(1),
             )?
             else {
                 return Ok(None);
@@ -3403,6 +3452,7 @@ fn extend_strategy_rec(
                     max_tree_nodes,
                     tree_nodes,
                     false,
+                    rem_plies.saturating_sub(1),
                 )?
                 else {
                     return Ok(None);
@@ -18303,6 +18353,7 @@ pub struct AnytimeSymbolicSuitPlay<'a> {
     res_unknown_layouts: u128,
     res_solver: Solver,
     res_strategy: Option<Strategy>,
+    res_strategy_complete: bool,
 
     // Monotonic best results
     best_combination: SingleDummyCombination,
@@ -18388,6 +18439,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
             res_unknown_layouts: total_layouts,
             res_solver,
             res_strategy: None,
+            res_strategy_complete: false,
             best_combination: empty_combo,
             alt_combinations: Vec::new(),
         }
@@ -19606,7 +19658,25 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                 &mut self.res_solver,
                                 merge_b,
                                 8_192,
+                                u8::MAX,
                             );
+                            self.res_strategy_complete = self.res_strategy.is_some();
+                            if self.res_strategy.is_none() {
+                                // Full tree exceeded 8,192 nodes (e.g. 12-trick deal): build a fast
+                                // depth-capped explicit `Strategy` (100% sound for `Unm` proofs via
+                                // `can_ever_make_fast_with_strategy` DD fallback on `depth_cap`!).
+                                let cap_plies = (8 + self.rounds_completed * 2).min(16) as u8;
+                                self.res_strategy = build_explicit_strategy_for_states(
+                                    &self.best_combination.states[..1],
+                                    self.ctx,
+                                    self.target,
+                                    Some(first_lead),
+                                    &mut self.res_solver,
+                                    merge_b.min(300_000),
+                                    4_096,
+                                    cap_plies,
+                                );
+                            }
                         }
 
                         // 2. Smoothly escalating residual closure step (persistent across rounds!).
@@ -19644,29 +19714,31 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                 continue;
                             };
 
-                            // Step 0 (Explicit Strategy Tree fast path — O(|R|), ZERO re-solving of L!):
-                            if let Some(ref cur_strat) = self.res_strategy {
-                                if let Ok(Some(next_strat)) = extend_strategy_for_region(
-                                    cur_strat,
-                                    &r_st,
-                                    self.ctx,
-                                    self.target,
-                                    &mut self.res_solver,
-                                    merge_b,
-                                    16_384,
-                                ) {
-                                    self.res_strategy = Some(next_strat);
-                                    insert_merged_state_into_combo(
-                                        &self.root,
+                            // Step 0 (Complete Explicit Strategy Tree fast path — O(|R|), ZERO re-solving of L!):
+                            if self.res_strategy_complete {
+                                if let Some(ref cur_strat) = self.res_strategy {
+                                    if let Ok(Some(next_strat)) = extend_strategy_for_region(
+                                        cur_strat,
+                                        &r_st,
                                         self.ctx,
-                                        self.total_layouts,
-                                        &mut self.best_combination,
-                                        r_st,
-                                    );
-                                    self.res_unknown_layouts =
-                                        self.res_unknown_layouts.saturating_sub(w);
-                                    self.res_tracked_layouts = self.best_combination.layouts;
-                                    continue;
+                                        self.target,
+                                        &mut self.res_solver,
+                                        merge_b,
+                                        16_384,
+                                    ) {
+                                        self.res_strategy = Some(next_strat);
+                                        insert_merged_state_into_combo(
+                                            &self.root,
+                                            self.ctx,
+                                            self.total_layouts,
+                                            &mut self.best_combination,
+                                            r_st,
+                                        );
+                                        self.res_unknown_layouts =
+                                            self.res_unknown_layouts.saturating_sub(w);
+                                        self.res_tracked_layouts = self.best_combination.layouts;
+                                        continue;
+                                    }
                                 }
                             }
 
