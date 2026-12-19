@@ -580,6 +580,14 @@ impl Solver {
 
                 let probe = self.tt.probe(key, &rel_owners, need_rem);
                 if let Some((can, best, hit_rel_k)) = probe.cutoff {
+                    if can && state.lead.is_declarer_side() {
+                        if let Some(c) = best {
+                            let ply = ((state.tricks_played as usize) * 4).min(51);
+                            if self.pending_hints.len() < HINT_TT_SIZE || ply < 28 {
+                                self.pending_hints.push((public_strategy_hash(state), c));
+                            }
+                        }
+                    }
                     let hit_min_rank = rel_k_to_min_rank(&hit_rel_k, &live);
                     return (can, best, hit_min_rank);
                 }
@@ -640,8 +648,10 @@ impl Solver {
                 let Some(next) = state.apply_move(ctx, c) else {
                     continue;
                 };
+                let hint_mark = self.pending_hints.len();
                 let (ok, _, mut child_min_rank) = self.can_make_inner(&next, ctx, target_total_ns);
                 if self.aborted {
+                    self.pending_hints.truncate(hint_mark);
                     return (false, None, [0; 4]);
                 }
                 if state.trick_len == 3 {
@@ -649,7 +659,7 @@ impl Solver {
                 }
                 if ok {
                     self.record_killer(ply, player.index(), c);
-                    if self.pending_hints.len() < HINT_TT_SIZE {
+                    if self.pending_hints.len() < HINT_TT_SIZE || ply < 28 {
                         self.pending_hints.push((public_strategy_hash(state), c));
                     }
                     if let Some((key, rel_owners, live)) = tt_info {
@@ -659,6 +669,10 @@ impl Solver {
                     }
                     return (true, Some(c), child_min_rank);
                 }
+                // Roll back hints recorded inside failed declarer branches so `hint_tt` is NEVER
+                // polluted with dead moves and never overflows `HINT_TT_SIZE` before the winning
+                // shallow Trick 2-6 moves are pushed!
+                self.pending_hints.truncate(hint_mark);
                 let (run_last, run_top) = run_bounds[c.0 as usize];
                 let cs = c.suit_idx();
                 if run_top > run_last && child_min_rank[cs] <= run_top {

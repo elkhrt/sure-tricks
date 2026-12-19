@@ -13,7 +13,7 @@
 //!   root line `A` is proven to win all layouts `B` wins or could still win
 //!   (`Covered(B) ∪ Pending(B) ⊆ Covered(A)` and `LB(A) > LB(B)`).
 
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 use std::time::{Duration, Instant};
 
 use crate::count::count_layouts;
@@ -130,7 +130,7 @@ struct CandidateLine {
     pending_dead: BinaryHeap<LineWorkItem>,
     pending_layouts: u128,
     unmergeable_layouts: u128,
-    swept_pins: HashSet<([u16; 4], [u16; 4])>,
+    swept_pins: HashMap<([u16; 4], [u16; 4]), u64>,
     steps_taken: u64,
     seq: u32,
 }
@@ -475,13 +475,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
             }
             _ => {
-                // Every 8th step, give a turn to a Tier-2 non-strictly-dominated line (if any);
-                // otherwise work on incumbent / challenger / global.
+                // Alternate Slot 3: on `step % 8 == 3`, give a turn to a Tier-2 non-strictly-
+                // dominated line (if any); on `step % 8 == 7`, give a second turn to contending
+                // challengers so strong alternative leads (`♣T` vs `♥5`) can overtake!
                 if self.step_count % 8 == 3 {
                     if let Some(t2) = self.pick_tier2_line(best_idx, best_lb) {
                         self.do_line_residual_step(t2);
                         did_work = true;
                     }
+                } else if let Some(ci) = self.pick_contending_challenger(best_idx, best_lb) {
+                    self.do_line_residual_step(ci);
+                    did_work = true;
                 }
             }
         }
@@ -686,6 +690,84 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         for line in &mut self.lines {
             line.subtract_from_pending(&self.root, self.ctx, st);
         }
+    }
+
+    /// Collects ALL causally decisive 1-pin `(pe, pw)` pairs on `state` (evaluated after
+    /// `first_lead`) by flipping each floating card in `win_ws` via fast concrete DD (~0.3ms).
+    /// Unlike `split_region_causal` (which stops at the highest-rank causal card like `♦K`),
+    /// this also surfaces lower-rank decisive honors like `♣Q in West` (on 6NT T2) and
+    /// `♥J in West` (on 4♠ T2) immediately!
+    fn discover_causal_1pins(
+        &mut self,
+        idx: usize,
+        state: &State,
+        first_lead: Option<Card>,
+        win_ws: &[([SuitMask; 4], [SuitMask; 4])],
+    ) -> Vec<([u16; 4], [u16; 4])> {
+        let mut out: Vec<([u16; 4], [u16; 4])> = Vec::new();
+        if state.valid_shapes.iter_ones().count() != 1 || win_ws.is_empty() {
+            return out;
+        }
+        let eval_st = match first_lead {
+            Some(c0) => state.apply_move(self.ctx, c0).unwrap_or(*state),
+            None => *state,
+        };
+        let shared = SharedState::from_state(&eval_st, self.ctx);
+        for &(w_ew, w_ww) in win_ws {
+            for s in 0..4 {
+                // Focus on honors & high intermediates (rank >= 7, i.e. 9..A) when scanning all
+                // causal 1-pins so we don't waste DD probes on 15 spot cards.
+                let mut m = state.floating[s] & !((1u16 << 7) - 1);
+                while m != 0 {
+                    let r = 15 - m.leading_zeros() as u8;
+                    let bit = 1u16 << r;
+                    m ^= bit;
+                    let in_e = (w_ew[s] & bit) != 0;
+                    let mut pe = [0u16; 4];
+                    let mut pw = [0u16; 4];
+                    if in_e {
+                        pe[s] = bit;
+                    } else {
+                        pw[s] = bit;
+                    }
+                    if self
+                        .lines[idx]
+                        .swept_pins
+                        .get(&(pe, pw))
+                        .is_some_and(|&prev_b| prev_b >= 400_000)
+                        || out.contains(&(pe, pw))
+                    {
+                        continue;
+                    }
+                    let opp_fl = if in_e {
+                        w_ww[s] & state.floating[s]
+                    } else {
+                        w_ew[s] & state.floating[s]
+                    };
+                    if opp_fl == 0 {
+                        continue;
+                    }
+                    let swap_bit = 1u16 << (opp_fl.trailing_zeros() as u8);
+                    let mut e2 = w_ew;
+                    let mut w2 = w_ww;
+                    if in_e {
+                        e2[s] = (e2[s] & !bit) | swap_bit;
+                        w2[s] = (w2[s] & !swap_bit) | bit;
+                    } else {
+                        w2[s] = (w2[s] & !bit) | swap_bit;
+                        e2[s] = (e2[s] & !swap_bit) | bit;
+                    }
+                    self.dd_concrete.reset_search_limits(Some(100_000));
+                    let (ok, _) = self
+                        .dd_concrete
+                        .can_make(&shared.to_dd_state(e2, w2), self.target);
+                    if !self.dd_concrete.aborted() && !ok {
+                        out.push((pe, pw));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Counterfactual causal split: given one or more concrete DD-winning witnesses `win_ws` on a
@@ -1069,6 +1151,72 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             first_lead,
             self.cfg.initial_leaf_budget.max(300_000),
         );
+        let (pe, pw) = explicit_pins_relative_to_root(&clean_seed, &self.root, self.ctx);
+
+        // Core-Pair Joint Hint Warming: if a sibling line sharing `first_lead` already has a
+        // major state `peer_st` with a different pin family (e.g. unpinned `♥3-3` vs `♦K in East`,
+        // or `♥J in West` vs `♥A in West`), try jointly proving `[rep_1_shape(peer_st), clean_seed]`
+        // BEFORE sweeping! A 2-shape core pair solves in ~20-100ms and populates `hint_tt` with
+        // the TRUE joint strategy that works for BOTH families!
+        let mut joint_rep: Option<(State, [u16; 4], [u16; 4])> = None;
+        if let Some(c0) = first_lead {
+            if let Some(clean_after) = clean_seed.apply_move(self.ctx, c0) {
+                let root_after = self.root.apply_move(self.ctx, c0);
+                // Pick the heaviest state from the strongest sibling line with a different pin pair.
+                let mut best_peer: Option<(u128, State, [u16; 4], [u16; 4])> = None;
+                for other in &self.lines {
+                    if other.combo.leads.first().copied() != Some(c0) {
+                        continue;
+                    }
+                    for st in &other.combo.states {
+                        let (ope, opw) = explicit_pins_relative_to_root(st, &self.root, self.ctx);
+                        if ope == pe && opw == pw {
+                            continue;
+                        }
+                        let w = count_layouts(st, self.ctx);
+                        if best_peer.as_ref().map_or(true, |bp| w > bp.0) {
+                            best_peer = Some((w, *st, ope, opw));
+                        }
+                    }
+                }
+                if let (Some((_, peer_st, ope, opw)), Some(ra)) = (best_peer, root_after) {
+                    // Pick the single heaviest shape of `peer_st` disjoint from `clean_seed`.
+                    let mut best_rep_sh: Option<(u128, State)> = None;
+                    for si in peer_st.valid_shapes.iter_ones() {
+                        let mut one_sh = ShapeSet::EMPTY;
+                        one_sh.set(si);
+                        if let Some(one_st) = build_state_with_explicit_pins(
+                            &self.root, self.ctx, one_sh, &ope, &opw,
+                        ) {
+                            for piece in
+                                subtract_state_from_region(&self.root, self.ctx, &one_st, &clean_seed)
+                            {
+                                let pw_l = count_layouts(&piece, self.ctx);
+                                if pw_l > 0 && best_rep_sh.as_ref().map_or(true, |br| pw_l > br.0) {
+                                    best_rep_sh = Some((pw_l, piece));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, rep_st)) = best_rep_sh {
+                        if let Some(rep_after) = rep_st.apply_move(self.ctx, c0) {
+                            let pair = compress_states_by_pins(&ra, self.ctx, &[rep_after, clean_after]);
+                            if can_make_union(
+                                &pair,
+                                self.ctx,
+                                self.target,
+                                &mut self.solver,
+                                self.cfg.initial_leaf_budget.max(600_000),
+                            ) == Some(true)
+                            {
+                                joint_rep = Some((rep_st, ope, opw));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut combo = SingleDummyCombination {
             layouts: 0,
             prob_pct: 0.0,
@@ -1083,6 +1231,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             &mut combo,
             clean_seed,
         );
+        if let Some((rep_st, _, _)) = joint_rep {
+            insert_merged_state_into_combo(
+                &self.root,
+                self.ctx,
+                self.total_layouts,
+                &mut combo,
+                rep_st,
+            );
+        }
         if combo.layouts == 0 {
             return;
         }
@@ -1098,11 +1255,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             pending_dead: BinaryHeap::new(),
             pending_layouts: 0,
             unmergeable_layouts: 0,
-            swept_pins: HashSet::new(),
+            swept_pins: HashMap::new(),
             steps_taken: 0,
             seq: 0,
         };
-        // Initialize exact per-shape disjoint partition of `root \ clean_seed` (excluding known
+        // Initialize exact per-shape disjoint partition of `root \ combo` (excluding known
         // `dead_shapes`) so residual steps operate on clean single-shape regions immediately!
         for sidx in self.root.valid_shapes.iter_ones() {
             if self.dead_shapes.contains(sidx) {
@@ -1121,10 +1278,38 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         }
         let idx = self.lines.len();
         self.lines.push(line);
-        // Immediately sweep `clean_seed`'s pin family across all remaining shapes using the warm
-        // `hint_tt`!
-        let (pe, pw) = explicit_pins_relative_to_root(&clean_seed, &self.root, self.ctx);
-        self.sweep_pin_with_hints(idx, pe, pw, self.cfg.initial_leaf_budget.max(600_000), true);
+        // Immediately sweep `clean_seed`'s pin family (and `joint_rep`'s pin family if jointly
+        // proven!) across all remaining shapes using the freshly warmed joint `hint_tt`!
+        let sweep_b = self.cfg.initial_leaf_budget.max(600_000);
+        self.sweep_pin_with_hints(idx, pe, pw, sweep_b, true, false);
+        if let Some((_, ope, opw)) = joint_rep {
+            self.sweep_pin_with_hints(idx, ope, opw, sweep_b, true, false);
+        } else if pe != [0; 4] || pw != [0; 4] {
+            self.sweep_pin_with_hints(idx, [0; 4], [0; 4], sweep_b, false, false);
+        }
+        // Cross-pollinate 1-pin families already discovered on sibling lines sharing `first_lead`!
+        if let Some(c0) = first_lead {
+            let mut peer_pins: Vec<([u16; 4], [u16; 4])> = Vec::new();
+            for (j, other) in self.lines.iter().enumerate() {
+                if j == idx || other.combo.leads.first().copied() != Some(c0) {
+                    continue;
+                }
+                for st in &other.combo.states {
+                    let (ope, opw) = explicit_pins_relative_to_root(st, &self.root, self.ctx);
+                    let np: u32 = ope.iter().chain(opw.iter()).map(|m| m.count_ones()).sum();
+                    if np == 1
+                        && (ope != pe || opw != pw)
+                        && !self.lines[idx].swept_pins.contains_key(&(ope, opw))
+                        && !peer_pins.contains(&(ope, opw))
+                    {
+                        peer_pins.push((ope, opw));
+                    }
+                }
+            }
+            for (ope, opw) in peer_pins {
+                self.sweep_pin_with_hints(idx, ope, opw, sweep_b.min(400_000), false, false);
+            }
+        }
     }
 
     /// Greedily removes any unnecessary explicit pins from a proven-winnable `seed_st` so newly
@@ -1191,10 +1376,21 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         pw: [u16; 4],
         budget: u64,
         force: bool,
+        allow_spawn: bool,
     ) {
-        if !force && self.lines[idx].swept_pins.contains(&(pe, pw)) {
+        if !force
+            && self.lines[idx]
+                .swept_pins
+                .get(&(pe, pw))
+                .is_some_and(|&prev_b| prev_b >= budget)
+        {
             return;
         }
+        self.lines[idx]
+            .swept_pins
+            .entry((pe, pw))
+            .and_modify(|b| *b = (*b).max(budget))
+            .or_insert(budget);
         let first_lead = self.lines[idx].combo.leads.first().copied();
         let root_eff = match first_lead {
             Some(c0) => match self.root.apply_move(self.ctx, c0) {
@@ -1232,7 +1428,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             cands.push((n_fl, uncov, sh_st, probe));
         }
         if cands.is_empty() {
-            self.lines[idx].swept_pins.insert((pe, pw));
+            self.lines[idx].swept_pins.insert((pe, pw), u64::MAX);
             return;
         }
 
@@ -1267,7 +1463,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // caught a tiny freak void shape), warm `hint_tt` JOINTLY with `combo` via
         // `can_make_union` on the highest-weight non-winners!
         let mut incompat_seed: Option<State> = None;
-        let mut warmed_joint = win_weight.saturating_mul(4) >= total_cand_weight;
+        let warmed_joint = win_weight.saturating_mul(4) >= total_cand_weight;
         let mut any_aborted = false;
         if !warmed_joint && !non_winners.is_empty() {
             non_winners.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -1292,12 +1488,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     per_probe_b,
                 ) {
                     Some(true) => {
-                        warmed_joint = true;
                         found_new_warm = true;
                         break;
                     }
                     Some(false) => {
-                        if incompat_seed.is_none() {
+                        if allow_spawn && incompat_seed.is_none() {
                             self.solver.reset_search_limits(Some(per_probe_b));
                             let (ok, _) = self.solver.can_make(&probe, self.ctx, self.target);
                             if !self.solver.aborted() && ok {
@@ -1307,6 +1502,13 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     }
                     None => {
                         any_aborted = true;
+                        if allow_spawn && incompat_seed.is_none() {
+                            self.solver.reset_search_limits(Some(per_probe_b.min(300_000)));
+                            let (ok, _) = self.solver.can_make(&probe, self.ctx, self.target);
+                            if !self.solver.aborted() && ok {
+                                incompat_seed = Some(sh_st);
+                            }
+                        }
                     }
                 }
             }
@@ -1319,8 +1521,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
             }
         }
-        if warmed_joint || !any_aborted {
-            self.lines[idx].swept_pins.insert((pe, pw));
+        if !any_aborted {
+            self.lines[idx].swept_pins.insert((pe, pw), u64::MAX);
         }
         if winners.is_empty() {
             if let (Some(seed_st), Some(c0)) = (incompat_seed, first_lead) {
@@ -1592,7 +1794,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         self.lines[idx].subtract_from_pending(&self.root, self.ctx, &gen_st);
                         let (pe, pw) =
                             explicit_pins_relative_to_root(&gen_st, &self.root, self.ctx);
-                        self.sweep_pin_with_hints(idx, pe, pw, item.budget.max(400_000), true);
+                        self.sweep_pin_with_hints(idx, pe, pw, item.budget.max(400_000), true, true);
                         return;
                     }
                 }
@@ -1638,7 +1840,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 self.lines[idx].strategy_complete = false;
                 self.lines[idx].subtract_from_pending(&self.root, self.ctx, &gen_st);
                 let (pe, pw) = explicit_pins_relative_to_root(&gen_st, &self.root, self.ctx);
-                self.sweep_pin_with_hints(idx, pe, pw, item.budget.max(400_000), true);
+                self.sweep_pin_with_hints(idx, pe, pw, item.budget.max(400_000), true, true);
                 return;
             }
 
@@ -1690,7 +1892,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                     .map(|m| m.count_ones())
                                     .sum();
                                 if n_pins <= 2 {
-                                    self.sweep_pin_with_hints(idx, c_pe, c_pw, 400_000, false);
+                                    self.sweep_pin_with_hints(idx, c_pe, c_pw, 400_000, false, true);
+                                }
+                                // Also sweep any OTHER causally decisive 1-pin honors from `win_ws`
+                                // (e.g. `♣Q in West` alongside `♦K in East`, or `♥J in West`
+                                // alongside `♥A`) — each 1-pin is swept at most once per line!
+                                for (p_pe, p_pw) in
+                                    self.discover_causal_1pins(idx, &r_st, Some(first_lead), &win_ws)
+                                {
+                                    self.sweep_pin_with_hints(idx, p_pe, p_pw, 400_000, false, true);
                                 }
                             }
                             return;
@@ -1791,7 +2001,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     self.lines[idx].strategy_complete = false;
                     self.lines[idx].subtract_from_pending(&self.root, self.ctx, &gen_st);
                     let (pe, pw) = explicit_pins_relative_to_root(&gen_st, &self.root, self.ctx);
-                    self.sweep_pin_with_hints(idx, pe, pw, item.budget.max(400_000), true);
+                    self.sweep_pin_with_hints(idx, pe, pw, item.budget.max(400_000), true, true);
                     return;
                 }
                 Some(false) => {
@@ -1924,7 +2134,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         .map(|m| m.count_ones())
                         .sum();
                     if n_pins <= 2 {
-                        self.sweep_pin_with_hints(idx, c_pe, c_pw, 400_000, false);
+                        self.sweep_pin_with_hints(idx, c_pe, c_pw, 400_000, false, true);
+                    }
+                    for (p_pe, p_pw) in
+                        self.discover_causal_1pins(idx, &r_st, Some(first_lead), &win_ws)
+                    {
+                        self.sweep_pin_with_hints(idx, p_pe, p_pw, 400_000, false, true);
                     }
                 }
                 return;
