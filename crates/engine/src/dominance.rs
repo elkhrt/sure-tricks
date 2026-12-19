@@ -1058,6 +1058,28 @@ pub fn can_ever_make_fast_with_tt(
     tt: &mut TranspositionTable,
     witness_def_move: Option<Card>,
 ) -> (bool, bool) {
+    let (ok, ab, _) = can_ever_make_fast_with_tt_nodes(
+        state,
+        ctx,
+        target,
+        node_budget,
+        dd_solver,
+        tt,
+        witness_def_move,
+    );
+    (ok, ab)
+}
+
+/// Same as `can_ever_make_fast_with_tt`, also returning the exact number of search nodes spent.
+pub fn can_ever_make_fast_with_tt_nodes(
+    state: &State,
+    ctx: &RootContext,
+    target: u8,
+    node_budget: u64,
+    dd_solver: &mut DdSolver,
+    tt: &mut TranspositionTable,
+    witness_def_move: Option<Card>,
+) -> (bool, bool, u64) {
     let root_ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
     let mut fctx = FastDeadCtx {
         ctx,
@@ -1072,7 +1094,7 @@ pub fn can_ever_make_fast_with_tt(
         root_ply,
     };
     let (ok, ab, _) = can_ever_make_fast_inner(state, &mut fctx);
-    (ok, ab)
+    (ok, ab, fctx.nodes)
 }
 
 /// Exact universal lower bound on EW's unavoidable trump tricks across ALL `L ∈ S(state)`.

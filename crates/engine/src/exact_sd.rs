@@ -2999,15 +2999,19 @@ fn can_strategy_extension_ever_win_inner(
         if rem_budget == 0 {
             return true;
         }
-        let (can_ever, ab) = crate::dominance::can_ever_make_fast_with_tt(
+        // Cap per-leaf DD budget so one aborting leaf cannot consume the entire call's budget,
+        // and charge the exact nodes spent back to `*nodes`.
+        let leaf_budget = (rem_budget / 2).max(15_000).min(rem_budget);
+        let (can_ever, ab, used_nodes) = crate::dominance::can_ever_make_fast_with_tt_nodes(
             state,
             ctx,
             target,
-            rem_budget,
+            leaf_budget,
             dd_solver,
             dead_tt,
             None,
         );
+        *nodes = nodes.saturating_add(used_nodes);
         return ab || can_ever;
     }
     if *nodes >= node_budget {
@@ -17979,6 +17983,14 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
         self.phase
     }
 
+    /// Smooth anytime escalation multiplier (`1.25^rounds`, capped only at `20` rounds ≈ `86×`
+    /// to prevent overflow) so every time & node budget starts fast for instant feedback and
+    /// grows steadily without artificial hard ceilings!
+    #[inline]
+    fn round_scale(&self) -> f64 {
+        1.25_f64.powi(self.rounds_completed.min(20) as i32)
+    }
+
     pub fn snapshot(&self) -> AnytimeSuitPlaySnapshot {
         let pct = |n: u128| -> f64 {
             if self.total_layouts == 0 {
@@ -18181,8 +18193,11 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
             AnytimeSuitPlayPhase::Partitioning => {
                 let mut splits_this_step = 0u32;
                 let mut pops_this_step = 0u32;
-                let max_step_splits = self.cfg.splits_per_round.max(1);
-                let step_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                let scale = self.round_scale();
+                let max_step_splits =
+                    ((self.cfg.splits_per_round.max(1) as f64) * scale).round() as u32;
+                let step_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs_f64(3.0 * scale);
 
                 while splits_this_step < max_step_splits {
                     if pops_this_step > 0 && std::time::Instant::now() >= step_deadline {
@@ -18744,7 +18759,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                     dp_time_budget: if dd_complete {
                         None
                     } else {
-                        Some(std::time::Duration::from_secs(4))
+                        Some(std::time::Duration::from_secs_f64(4.0 * self.round_scale()))
                     },
                     max_front_size: self.cfg.max_front_size,
                     max_dp_tricks: self.cur_dp_tricks,
@@ -18825,12 +18840,15 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                     let dd_complete_fls = self.dd_heap.is_empty()
                         && self.dead_heap.is_empty()
                         && self.deferred_win_candidates.is_empty();
+                    let scale = self.round_scale();
                     let split_cfg = SymbolicSuitPlayConfig {
-                        dp_leaf_node_budget: self.cur_leaf_budget.clamp(300_000, 1_500_000),
+                        dp_leaf_node_budget: self
+                            .cur_leaf_budget
+                            .clamp((300_000.0 * scale) as u64, (1_200_000.0 * scale) as u64),
                         dp_time_budget: if dd_complete_fls {
                             None
                         } else {
-                            Some(std::time::Duration::from_secs(3))
+                            Some(std::time::Duration::from_secs_f64(3.0 * scale))
                         },
                         tt_mb: self.cfg.tt_mb,
                         ..SymbolicSuitPlayConfig::default()
@@ -18865,14 +18883,16 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                 let dd_complete_now = self.dd_heap.is_empty()
                     && self.dead_heap.is_empty()
                     && self.deferred_win_candidates.is_empty();
-                // Bound `ext_budget` relative to the per-step time cap while `!dd_complete_now`
-                // so stagnant rounds don't burn the entire 10-12s step on a single 19M-node trial!
+                // Smoothly increasing anytime budgets (never frozen at a flat cap, yet always
+                // proportional to the current round's time budget so single trials never stall!).
+                let scale = self.round_scale();
                 let ext_budget = if dd_complete_now {
-                    self.cur_leaf_budget.max(300_000)
+                    self.cur_leaf_budget.max((300_000.0 * scale) as u64)
                 } else {
-                    self.cur_leaf_budget.clamp(300_000, 1_500_000)
+                    self.cur_leaf_budget
+                        .clamp((300_000.0 * scale) as u64, (1_000_000.0 * scale) as u64)
                 };
-                let base_ext_secs = (4 + self.rounds_completed as u64 * 2).min(12);
+                let base_ext_secs = (4.0 * scale).round() as u64;
                 let best_time = Some(std::time::Duration::from_secs(base_ext_secs));
                 let alt_time = Some(std::time::Duration::from_secs((base_ext_secs / 2).max(2)));
 
@@ -19177,16 +19197,30 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                             self.res_tracked_layouts = self.best_combination.layouts;
                         }
 
-                        // 2. Bounded residual closure step (4s..8s per round; persistent across rounds!).
-                        //    Interleave 1 `res_dead_heap` pop every 3 `res_heap` pops so `Unm`
-                        //    (proven unmergeable) climbs alongside `SD` (merged)!
-                        let closure_secs = (4 + self.rounds_completed as u64).min(8);
+                        // 2. Smoothly escalating residual closure step (persistent across rounds!).
+                        //    Refresh `res_strategy` at an escalating ply depth each round, and
+                        //    interleave `res_dead_heap` 1-in-2 so `Unm` climbs alongside `SD`!
+                        let scale = self.round_scale();
+                        let strat_plies = (12 + self.rounds_completed * 2).min(28) as u8;
+                        self.res_strategy = Some(extract_partial_strategy_from_hints(
+                            &self.best_combination.states,
+                            self.ctx,
+                            self.target,
+                            &self.res_solver,
+                            Some(first_lead),
+                            strat_plies,
+                        ));
+                        let closure_secs = (4.0 * scale).round() as u64;
                         let closure_deadline =
                             std::time::Instant::now() + std::time::Duration::from_secs(closure_secs);
-                        let filter_b = 40_000u64;
-                        let single_b = 150_000u64;
-                        let merge_b = self.cur_leaf_budget.clamp(250_000, 600_000);
-                        let dead_b = self.cur_dd_dead_budget.clamp(80_000, 250_000);
+                        let filter_b = (40_000.0 * scale).min(200_000.0) as u64;
+                        let single_b = (120_000.0 * scale) as u64;
+                        let merge_b = self
+                            .cur_leaf_budget
+                            .clamp((250_000.0 * scale) as u64, (600_000.0 * scale) as u64);
+                        let dead_b = self
+                            .cur_dd_dead_budget
+                            .clamp((80_000.0 * scale) as u64, (250_000.0 * scale) as u64);
                         let mut deferred_res: Vec<ResidualQueueItem> = Vec::new();
                         let mut pops_cnt = 0u32;
 
@@ -19194,7 +19228,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                             if std::time::Instant::now() >= closure_deadline {
                                 break;
                             }
-                            let pop_dead = (pops_cnt % 4 == 3 && !self.res_dead_heap.is_empty())
+                            let pop_dead = (pops_cnt % 2 == 1 && !self.res_dead_heap.is_empty())
                                 || self.res_heap.is_empty();
                             let Some(it) = (if pop_dead {
                                 self.res_dead_heap.pop()
