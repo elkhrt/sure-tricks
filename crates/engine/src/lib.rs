@@ -25,7 +25,7 @@ pub use exact_sd::{
     can_strategy_ever_win, cegar_single_dummy, compute_fail_clauses, count_weighted_layouts,
     defense_can_beat,
     defense_can_beat_causal, enumerate_weighted_worlds, evaluate_strategy,
-    extend_combination_over_uncovered, grow_best_move_union_lb, re_solve_suitplay_with_weights, run_symbolic_suitplay_dp,
+    grow_best_move_union_lb, re_solve_suitplay_with_weights, run_symbolic_suitplay_dp,
     score_combination_weighted, solve_best_move_cegar, solve_core_sieve, solve_exact_sd,
     solve_symbolic_core_sieve, solve_symbolic_suitplay, solve_symbolic_suitplay_anytime,
     solve_top_down_sd_coalesce,
