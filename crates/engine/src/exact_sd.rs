@@ -10642,6 +10642,7 @@ fn can_make_union_inner(
             } else {
                 node_budget
             };
+            let hint_mark = pending_hints.len();
             match can_make_union_inner(
                 &next_states,
                 ctx,
@@ -10660,14 +10661,19 @@ fn can_make_union_inner(
                         decl_killers[ply][1] = decl_killers[ply][0];
                         decl_killers[ply][0] = Some(c);
                     }
-                    if pending_hints.len() < 4096 {
+                    if ply < 28 || pending_hints.len() < 32_768 {
                         pending_hints.push((s0, c));
                     }
                     found = true;
                     break;
                 }
-                Some(false) => {}
-                None => aborted_moves.push(c),
+                Some(false) => {
+                    pending_hints.truncate(hint_mark);
+                }
+                None => {
+                    pending_hints.truncate(hint_mark);
+                    aborted_moves.push(c);
+                }
             }
         }
 
@@ -10700,6 +10706,7 @@ fn can_make_union_inner(
                 let p2_budget = (*nodes)
                     .saturating_add((rem_left / rem_ab).max(50_000))
                     .min(node_budget);
+                let hint_mark = pending_hints.len();
                 match can_make_union_inner(
                     &next_states,
                     ctx,
@@ -10718,14 +10725,19 @@ fn can_make_union_inner(
                             decl_killers[ply][1] = decl_killers[ply][0];
                             decl_killers[ply][0] = Some(c);
                         }
-                        if pending_hints.len() < 4096 {
+                        if ply < 28 || pending_hints.len() < 32_768 {
                             pending_hints.push((s0, c));
                         }
                         found = true;
                         break;
                     }
-                    Some(false) => {}
-                    None => saw_abort = true,
+                    Some(false) => {
+                        pending_hints.truncate(hint_mark);
+                    }
+                    None => {
+                        pending_hints.truncate(hint_mark);
+                        saw_abort = true;
+                    }
                 }
             }
         }

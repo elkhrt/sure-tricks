@@ -56,7 +56,7 @@ pub struct SolveResult {
     pub aborted: bool,
 }
 
-const HINT_TT_SIZE: usize = 65_536;
+const HINT_TT_SIZE: usize = 262_144;
 const HINT_TT_MASK: usize = HINT_TT_SIZE - 1;
 
 #[inline]
@@ -71,6 +71,15 @@ fn public_strategy_hash(state: &State) -> usize {
             | ((state.ns_cards[p][3] as u64) << 48);
         h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ pack;
     }
+    // Hash ONLY remaining opponent honors (T, J, Q, K, A = bits 8..=12) so `hint_tt` never
+    // collides when a decisive honor drops vs stays out (`♥J` vs `♥5`, `♣Q` vs `♣5`, `♦K` vs `♦2`),
+    // while still generalizing 100% across shapes where defenders follow with different spot cards!
+    const HONOR_MASK: u16 = 0x1F00;
+    let opp_honors = (((state.pinned_e[0] | state.pinned_w[0] | state.floating[0]) & HONOR_MASK) as u64)
+        | ((((state.pinned_e[1] | state.pinned_w[1] | state.floating[1]) & HONOR_MASK) as u64) << 16)
+        | ((((state.pinned_e[2] | state.pinned_w[2] | state.floating[2]) & HONOR_MASK) as u64) << 32)
+        | ((((state.pinned_e[3] | state.pinned_w[3] | state.floating[3]) & HONOR_MASK) as u64) << 48);
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ opp_honors;
     let played = (state.played_e[0] as u64)
         | ((state.played_e[1] as u64) << 4)
         | ((state.played_e[2] as u64) << 8)
@@ -439,7 +448,7 @@ impl Solver {
         }
         self.pending_hints.clear();
         let (ok, mv, _) = self.can_make_inner(state, ctx, target_total_ns);
-        if !self.aborted && ok {
+        if !self.aborted && ok && !self.follow_hints_only {
             for &(idx, card) in &self.pending_hints {
                 self.hint_tt[idx] = Some(card);
             }
