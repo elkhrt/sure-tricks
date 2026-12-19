@@ -14040,6 +14040,103 @@ fn compress_states_by_pins(root: &State, ctx: &RootContext, states: &[State]) ->
     out
 }
 
+/// Returns `true` iff `cand` is 100% disjoint from every state in `existing` (either disjoint
+/// shapes or contradictory explicit pins on every overlapping shape).
+fn is_state_disjoint_from_slice(
+    root: &State,
+    ctx: &RootContext,
+    cand: &State,
+    existing: &[State],
+) -> bool {
+    let (c_pe, c_pw) = explicit_pins_relative_to_root(cand, root, ctx);
+    for st in existing {
+        if cand.valid_shapes.and(st.valid_shapes).is_empty() {
+            continue;
+        }
+        let (s_pe, s_pw) = explicit_pins_relative_to_root(st, root, ctx);
+        if !pins_disjoint(&c_pe, &c_pw, &s_pe, &s_pw) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Greedily unpins redundant cards from a newly merged `r_st` (lowest rank first) while keeping
+/// `r_st` 100% disjoint from `combo.states` and preserving `can_make_union_following_hints == true`.
+/// Turns over-split 6-pin 800-layout merges (e.g. `♦K in E + 5 irrelevant cards`) into compact
+/// 1–2 pin 10,000+ layout blocks in a few milliseconds!
+#[allow(clippy::too_many_arguments)]
+fn generalize_merged_state(
+    root: &State,
+    root_after: &State,
+    ctx: &RootContext,
+    target: u8,
+    first_lead: Card,
+    combo: &SingleDummyCombination,
+    mut r_st: State,
+    solver: &mut Solver,
+    filter_b: u64,
+) -> State {
+    let (mut pe, mut pw) = explicit_pins_relative_to_root(&r_st, root, ctx);
+    if pe == [0; 4] && pw == [0; 4] {
+        return r_st;
+    }
+    let mut pinned: Vec<(usize, u8, bool)> = Vec::new();
+    for s in 0..4 {
+        let mut m = pe[s];
+        while m != 0 {
+            let r = m.trailing_zeros() as u8;
+            m &= m - 1;
+            pinned.push((s, r, true));
+        }
+        let mut m = pw[s];
+        while m != 0 {
+            let r = m.trailing_zeros() as u8;
+            m &= m - 1;
+            pinned.push((s, r, false));
+        }
+    }
+    // Try dropping lowest-rank cards first so spot/intermediate cards drop before key honors!
+    pinned.sort_unstable_by_key(|&(_, r, _)| r);
+
+    let l_base: Vec<State> = combo
+        .states
+        .iter()
+        .filter_map(|s| s.apply_move(ctx, first_lead))
+        .collect();
+
+    for (s, r, is_e) in pinned {
+        let bit = 1u16 << r;
+        let mut try_pe = pe;
+        let mut try_pw = pw;
+        if is_e {
+            try_pe[s] &= !bit;
+        } else {
+            try_pw[s] &= !bit;
+        }
+        let Some(gen_st) =
+            build_state_with_explicit_pins(root, ctx, r_st.valid_shapes, &try_pe, &try_pw)
+        else {
+            continue;
+        };
+        if !is_state_disjoint_from_slice(root, ctx, &gen_st, &combo.states) {
+            continue;
+        }
+        let Some(gen_after) = gen_st.apply_move(ctx, first_lead) else {
+            continue;
+        };
+        let mut trial = l_base.clone();
+        trial.push(gen_after);
+        let trial_c = compress_states_by_pins(root_after, ctx, &trial);
+        if can_make_union_following_hints(&trial_c, ctx, target, solver, filter_b) {
+            r_st = gen_st;
+            pe = try_pe;
+            pw = try_pw;
+        }
+    }
+    r_st
+}
+
 /// Insert a proven-disjoint, proven-mergeable `new_st` into `combo`, coalescing identical-pin
 /// states and rebuilding exact `layouts`, `prob_pct`, and `clauses`.
 fn insert_merged_state_into_combo(
@@ -14325,7 +14422,54 @@ fn extend_combination_over_uncovered_inner(
     solver.reset_search_limits(Some(node_budget));
     let (ok0, _) = solver.can_make(&base_st, ctx, target);
     if solver.aborted() || !ok0 {
-        return None;
+        if forced_ply2.is_some() && !expired() {
+            // A competing 3rd-hand play (e.g. finesse `♣7 → ♣9` vs cash `♣7 → ♣A`) may lose some
+            // shapes in `combo`'s `base_st` while winning a much larger set overall! Re-seed
+            // `base_st` from the heaviest single shape that wins under `forced_ply2`.
+            let mut cands: Vec<(u128, usize)> = base_st
+                .valid_shapes
+                .iter_ones()
+                .chain(
+                    root.valid_shapes
+                        .iter_ones()
+                        .filter(|&i| !base_st.valid_shapes.contains(i) && !dead_shapes.contains(i)),
+                )
+                .map(|sidx| {
+                    let mut one = *root;
+                    one.valid_shapes = ShapeSet::EMPTY;
+                    one.valid_shapes.set(sidx);
+                    (count_layouts(&one, ctx), sidx)
+                })
+                .filter(|&(w, _)| w > 0)
+                .collect();
+            cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let seed_b = node_budget.min(120_000);
+            let mut found_seed: Option<State> = None;
+            for (_, sidx) in cands.into_iter().take(24) {
+                if expired() {
+                    break;
+                }
+                let mut one = *root;
+                one.valid_shapes = ShapeSet::EMPTY;
+                one.valid_shapes.set(sidx);
+                one.propagate_forced_pins(ctx);
+                solver.reset_search_limits(Some(seed_b));
+                let (ok_s, _) = solver.can_make(&one, ctx, target);
+                if !solver.aborted() && ok_s {
+                    found_seed = Some(one);
+                    break;
+                }
+            }
+            let Some(seed_st) = found_seed else {
+                return None;
+            };
+            base_st = seed_st;
+            base_pe = [0; 4];
+            base_pw = [0; 4];
+            pinned_groups.clear();
+        } else {
+            return None;
+        }
     }
 
     // Pass 5-pre: Unpin any unnecessary explicit pins on `base_st` relative to `root`!
@@ -18882,7 +19026,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                             grew = true;
                         }
                     }
-                    if !grew && self.rounds_completed >= 1 && self.best_combination.leads.first().is_some() {
+                    if self.rounds_completed >= 1 && self.best_combination.leads.first().is_some() {
                         if let Some(ext) = extend_combination_fixed_lead(
                             &self.root,
                             self.ctx,
@@ -19229,15 +19373,64 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                 &mut self.res_solver,
                                 filter_b,
                             ) {
+                                let gen_st = generalize_merged_state(
+                                    &self.root,
+                                    &root_after,
+                                    self.ctx,
+                                    self.target,
+                                    first_lead,
+                                    &self.best_combination,
+                                    r_st,
+                                    &mut self.res_solver,
+                                    filter_b,
+                                );
+                                let gen_w = count_layouts(&gen_st, self.ctx);
                                 insert_merged_state_into_combo(
                                     &self.root,
                                     self.ctx,
                                     self.total_layouts,
                                     &mut self.best_combination,
-                                    r_st,
+                                    gen_st,
                                 );
-                                self.res_unknown_layouts =
-                                    self.res_unknown_layouts.saturating_sub(w);
+                                if gen_w > w {
+                                    // Subtract newly-generalized layouts from remaining queues!
+                                    let mut old_items: Vec<ResidualQueueItem> =
+                                        std::mem::take(&mut self.res_heap).into_vec();
+                                    old_items.extend(
+                                        std::mem::take(&mut self.res_dead_heap).into_vec(),
+                                    );
+                                    old_items.extend(std::mem::take(&mut deferred_res));
+                                    let mut unk_sum = 0u128;
+                                    for oit in old_items {
+                                        for st in subtract_state_from_region(
+                                            &self.root,
+                                            self.ctx,
+                                            &oit.state,
+                                            &gen_st,
+                                        ) {
+                                            let sw = count_layouts(&st, self.ctx);
+                                            if sw > 0 {
+                                                unk_sum += sw;
+                                                let ni = ResidualQueueItem {
+                                                    tier: oit.tier,
+                                                    weight: sw,
+                                                    seq: self.res_seq,
+                                                    state: st,
+                                                };
+                                                self.res_seq += 1;
+                                                if oit.tier == 0 {
+                                                    self.res_dead_heap.push(ni);
+                                                } else {
+                                                    self.res_heap.push(ni);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    self.res_unknown_layouts = unk_sum;
+                                } else {
+                                    self.res_unknown_layouts =
+                                        self.res_unknown_layouts.saturating_sub(w);
+                                }
                                 self.res_tracked_layouts = self.best_combination.layouts;
                                 continue;
                             }
@@ -19412,15 +19605,63 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                     merge_b,
                                 ) {
                                     Some(true) => {
+                                        let gen_st = generalize_merged_state(
+                                            &self.root,
+                                            &root_after,
+                                            self.ctx,
+                                            self.target,
+                                            first_lead,
+                                            &self.best_combination,
+                                            r_st,
+                                            &mut self.res_solver,
+                                            filter_b,
+                                        );
+                                        let gen_w = count_layouts(&gen_st, self.ctx);
                                         insert_merged_state_into_combo(
                                             &self.root,
                                             self.ctx,
                                             self.total_layouts,
                                             &mut self.best_combination,
-                                            r_st,
+                                            gen_st,
                                         );
-                                        self.res_unknown_layouts =
-                                            self.res_unknown_layouts.saturating_sub(w);
+                                        if gen_w > w {
+                                            let mut old_items: Vec<ResidualQueueItem> =
+                                                std::mem::take(&mut self.res_heap).into_vec();
+                                            old_items.extend(
+                                                std::mem::take(&mut self.res_dead_heap).into_vec(),
+                                            );
+                                            old_items.extend(std::mem::take(&mut deferred_res));
+                                            let mut unk_sum = 0u128;
+                                            for oit in old_items {
+                                                for st in subtract_state_from_region(
+                                                    &self.root,
+                                                    self.ctx,
+                                                    &oit.state,
+                                                    &gen_st,
+                                                ) {
+                                                    let sw = count_layouts(&st, self.ctx);
+                                                    if sw > 0 {
+                                                        unk_sum += sw;
+                                                        let ni = ResidualQueueItem {
+                                                            tier: oit.tier,
+                                                            weight: sw,
+                                                            seq: self.res_seq,
+                                                            state: st,
+                                                        };
+                                                        self.res_seq += 1;
+                                                        if oit.tier == 0 {
+                                                            self.res_dead_heap.push(ni);
+                                                        } else {
+                                                            self.res_heap.push(ni);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            self.res_unknown_layouts = unk_sum;
+                                        } else {
+                                            self.res_unknown_layouts =
+                                                self.res_unknown_layouts.saturating_sub(w);
+                                        }
                                         self.res_tracked_layouts = self.best_combination.layouts;
                                         continue;
                                     }
