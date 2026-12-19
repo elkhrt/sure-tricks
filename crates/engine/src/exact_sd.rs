@@ -15705,9 +15705,10 @@ fn extend_combination_over_uncovered_inner(
 
             // One-shot fallback-branch seeding: for 1-card pins that scored 0 hits in
             // `can_make_following_hints` (e.g. `♦K in East` on 6NT before `hint_tt` ever saw a
-            // diamond finesse!), test ONE full-minimax `verify_combo_with_pins` on its heaviest
-            // uncovered shape; if it succeeds, `hint_tt` is now warmed with the fallback line and
-            // we immediately sweep all remaining uncovered shapes for that pin in one fast batch!
+            // diamond finesse!), find the heaviest uncovered shape where `(pe, pw)` actually has
+            // 2/2 DD-winning concrete witnesses (~1ms check, avoiding dead shapes like `rem_shapes[0]`!),
+            // then test ONE full-minimax `verify_combo_with_pins` to warm `hint_tt` and sweep all shapes!
+            let mut dd_seed_chk = DdSolver::new(2);
             let mut seeded_tries = 0usize;
             for &(pe, pw) in &pin_candidates {
                 if expired() || seeded_tries >= 6 || p_grps.len() >= max_p_grps {
@@ -15722,15 +15723,33 @@ fn extend_combination_over_uncovered_inner(
                 if p_grps.iter().any(|&(e, w, _)| e == pe && w == pw) {
                     continue;
                 }
-                let seed_sidx = rem_shapes.iter().find_map(|&(_, sidx)| {
+                let seed_sidx = rem_shapes.iter().take(24).find_map(|&(_, sidx)| {
                     if !is_slot_disjoint(sidx, &pe, &pw, &b_st, &p_grps) {
                         return None;
                     }
                     let mut one_sh = ShapeSet::EMPTY;
                     one_sh.set(sidx);
-                    build_state_with_explicit_pins(root, ctx, one_sh, &pe, &pw)
-                        .filter(|st| count_layouts(st, ctx) > 0)
-                        .map(|_| sidx)
+                    let one_st = build_state_with_explicit_pins(root, ctx, one_sh, &pe, &pw)?;
+                    if count_layouts(&one_st, ctx) == 0 {
+                        return None;
+                    }
+                    let mut all_win = true;
+                    let mut saw_any = false;
+                    for (ew, ww) in crate::dominance::sample_diverse_witnesses(&one_st, ctx, 2) {
+                        saw_any = true;
+                        let dd = DdState::from_concrete(&one_st, ctx, ew, ww);
+                        dd_seed_chk.reset_search_limits(Some(60_000));
+                        let (w_ok, _, _) = dd_seed_chk.can_make_full(&dd, target);
+                        if dd_seed_chk.aborted() || !w_ok {
+                            all_win = false;
+                            break;
+                        }
+                    }
+                    if saw_any && all_win {
+                        Some(sidx)
+                    } else {
+                        None
+                    }
                 });
                 let Some(sidx0) = seed_sidx else {
                     continue;
@@ -16078,9 +16097,8 @@ fn extend_combination_fixed_lead(
         pre_states.push(pre);
     }
     let mut leads = ext.leads;
-    if leads.first().copied() != Some(first_lead) {
-        leads.insert(0, first_lead);
-    }
+    leads.retain(|&c| c != first_lead);
+    leads.insert(0, first_lead);
     Some(SingleDummyCombination {
         layouts: ext.layouts,
         prob_pct: (ext.layouts as f64 / total_layouts as f64) * 100.0,
@@ -18345,6 +18363,7 @@ pub struct AnytimeSymbolicSuitPlay<'a> {
 
     // Persistent Residual Closure state (`Merge-or-Prove-Unmergeable` for `best_combination`)
     res_lead: Option<Card>,
+    res_leads_prefix: Vec<Card>,
     res_tracked_layouts: u128,
     res_heap: std::collections::BinaryHeap<ResidualQueueItem>,
     res_dead_heap: std::collections::BinaryHeap<ResidualQueueItem>,
@@ -18431,6 +18450,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
             last_ext_alt_best: HashMap::new(),
             uncovered_live_witnesses: Vec::new(),
             res_lead: None,
+            res_leads_prefix: Vec::new(),
             res_tracked_layouts: 0,
             res_heap: std::collections::BinaryHeap::new(),
             res_dead_heap: std::collections::BinaryHeap::new(),
@@ -19593,15 +19613,25 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                         let merge_b = self
                             .cur_leaf_budget
                             .clamp((250_000.0 * scale) as u64, (600_000.0 * scale) as u64);
-                        if self.res_lead != Some(first_lead)
-                            || self.best_combination.layouts != self.res_tracked_layouts
-                        {
+                        let cur_prefix: Vec<Card> = self
+                            .best_combination
+                            .leads
+                            .iter()
+                            .take(2)
+                            .copied()
+                            .collect();
+                        let line_switched = self.res_lead != Some(first_lead)
+                            || self.res_leads_prefix != cur_prefix
+                            || self.best_combination.layouts < self.res_tracked_layouts;
+                        if line_switched {
                             self.res_lead = Some(first_lead);
+                            self.res_leads_prefix = cur_prefix;
                             self.res_heap.clear();
                             self.res_dead_heap.clear();
                             self.res_unmergeable_layouts = 0;
                             self.res_seq = 0;
                             self.res_strategy = None;
+                            self.res_strategy_complete = false;
                             self.res_solver.clear_move_ordering();
                             let comp = subtract_states_from_regions(
                                 &self.root,
@@ -19639,8 +19669,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                             }
                             self.res_unknown_layouts = unk_sum;
                             self.res_tracked_layouts = self.best_combination.layouts;
-                            // Warm `res_solver` on `state[0]` and attempt to build an explicit,
-                            // zero-`SureWin` `Strategy` tree `S` for `best_combination.states`!
+                            // Warm `res_solver` on `state[0]` and build explicit `Strategy` tree!
                             if let Some(s0_after) = self
                                 .best_combination
                                 .states
@@ -19664,21 +19693,59 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                             );
                             self.res_strategy_complete = self.res_strategy.is_some();
                             if self.res_strategy.is_none() {
-                                // Full tree exceeded `full_tree_cap` (e.g. 12-trick deal): build a fast
-                                // depth-capped explicit `Strategy` (100% sound for `Unm` proofs via
-                                // `can_ever_make_fast_with_strategy` DD fallback on `depth_cap`!).
-                                let cap_plies = (8 + self.rounds_completed * 2).min(52) as u8;
-                                self.res_strategy = build_explicit_strategy_for_states(
-                                    &self.best_combination.states[..1],
-                                    self.ctx,
-                                    self.target,
-                                    Some(first_lead),
-                                    &mut self.res_solver,
-                                    merge_b,
-                                    partial_tree_cap,
-                                    cap_plies,
-                                );
+                                // Step down ply depth `[8+2r, 6, 4]` so 12-trick deals ALWAYS get
+                                // a valid committed `Strategy` tree for 100%-sound `Unm` proofs!
+                                let top_plies = (8 + self.rounds_completed * 2).min(52) as u8;
+                                for cap_p in [top_plies, 6, 4] {
+                                    if let Some(s) = build_explicit_strategy_for_states(
+                                        &self.best_combination.states[..1],
+                                        self.ctx,
+                                        self.target,
+                                        Some(first_lead),
+                                        &mut self.res_solver,
+                                        merge_b,
+                                        partial_tree_cap,
+                                        cap_p,
+                                    ) {
+                                        self.res_strategy = Some(s);
+                                        break;
+                                    }
+                                }
                             }
+                        } else if self.best_combination.layouts > self.res_tracked_layouts {
+                            // Monotone growth on the same line (`first_lead` + `leads[..2]` unchanged):
+                            // preserve `res_unmergeable_layouts` & all splits, and subtract newly covered layouts!
+                            let mut old_items: Vec<ResidualQueueItem> =
+                                std::mem::take(&mut self.res_heap).into_vec();
+                            old_items.extend(std::mem::take(&mut self.res_dead_heap).into_vec());
+                            let mut unk_sum = 0u128;
+                            for oit in old_items {
+                                for st in subtract_states_from_regions(
+                                    &self.root,
+                                    self.ctx,
+                                    vec![oit.state],
+                                    &self.best_combination.states,
+                                ) {
+                                    let sw = count_layouts(&st, self.ctx);
+                                    if sw > 0 {
+                                        unk_sum += sw;
+                                        let ni = ResidualQueueItem {
+                                            tier: oit.tier,
+                                            weight: sw,
+                                            seq: self.res_seq,
+                                            state: st,
+                                        };
+                                        self.res_seq += 1;
+                                        if oit.tier == 0 {
+                                            self.res_dead_heap.push(ni);
+                                        } else {
+                                            self.res_heap.push(ni);
+                                        }
+                                    }
+                                }
+                            }
+                            self.res_unknown_layouts = unk_sum;
+                            self.res_tracked_layouts = self.best_combination.layouts;
                         }
 
                         // 2. Smoothly escalating residual closure step (persistent across rounds!).
