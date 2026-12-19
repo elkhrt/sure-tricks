@@ -2948,177 +2948,17 @@ pub fn can_strategy_extension_ever_win(
     dd_solver: &mut DdSolver,
     dead_tt: &mut crate::tt::TranspositionTable,
 ) -> bool {
-    let mut nodes = 0u64;
-    let branch_mask = strategy.explicit_branch_card_mask();
-    can_strategy_extension_ever_win_inner(
-        strategy,
-        branch_mask,
+    let (can_ever, ab, _) = crate::dominance::can_ever_make_fast_with_strategy(
         state,
+        Some(strategy),
         ctx,
         target,
         node_budget,
-        &mut nodes,
         dd_solver,
         dead_tt,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn can_strategy_extension_ever_win_inner(
-    strategy: &Strategy,
-    branch_mask: u64,
-    state: &State,
-    ctx: &RootContext,
-    target: u8,
-    node_budget: u64,
-    nodes: &mut u64,
-    dd_solver: &mut DdSolver,
-    dead_tt: &mut crate::tt::TranspositionTable,
-) -> bool {
-    if state.tricks_ns >= target {
-        return true;
-    }
-    let rem_tricks = state.remaining_tricks();
-    if state.tricks_ns + rem_tricks < target {
-        return false;
-    }
-    if state.trick_len == 0 {
-        let (ew_min, _) = crate::dominance::universal_quick_tricks_ew(state, ctx);
-        if state.tricks_ns + rem_tricks.saturating_sub(ew_min) < target {
-            return false;
-        }
-    }
-    if matches!(strategy, Strategy::Fail) {
-        return false;
-    }
-    if matches!(
-        strategy,
-        Strategy::Unexplored { .. } | Strategy::SureWin { .. }
-    ) {
-        let rem_budget = node_budget.saturating_sub(*nodes);
-        if rem_budget == 0 {
-            return true;
-        }
-        // Cap per-leaf DD budget so one aborting leaf cannot consume the entire call's budget,
-        // and charge the exact nodes spent back to `*nodes`.
-        let leaf_budget = (rem_budget / 2).max(15_000).min(rem_budget);
-        let (can_ever, ab, used_nodes) = crate::dominance::can_ever_make_fast_with_tt_nodes(
-            state,
-            ctx,
-            target,
-            leaf_budget,
-            dd_solver,
-            dead_tt,
-            None,
-        );
-        *nodes = nodes.saturating_add(used_nodes);
-        return ab || can_ever;
-    }
-    if *nodes >= node_budget {
-        return true;
-    }
-    *nodes += 1;
-
-    let player = state.current_player();
-    if player.is_declarer_side() {
-        match strategy {
-            Strategy::DeclarerPlay { card, next } => {
-                let Some(next_state) = state.apply_move(ctx, *card) else {
-                    return false;
-                };
-                can_strategy_extension_ever_win_inner(
-                    next,
-                    branch_mask,
-                    &next_state,
-                    ctx,
-                    target,
-                    node_budget,
-                    nodes,
-                    dd_solver,
-                    dead_tt,
-                )
-            }
-            _ => false,
-        }
-    } else {
-        let pinned = if player == Player::East {
-            state.pinned_e
-        } else {
-            state.pinned_w
-        };
-        let mut gp_masks = [0u16; 4];
-        if let Some(led_s) = state.led_suit() {
-            let ls = led_s.index();
-            if pinned[ls] != 0 {
-                gp_masks[ls] = pinned[ls];
-            } else if state.floating[ls] == 0 {
-                gp_masks = pinned;
-            }
-        } else {
-            gp_masks = pinned;
-        }
-
-        let need_all = strategy_has_explicit_branches(strategy)
-            || (branch_mask & opp_card_mask(state)) != 0;
-        let mut gp_moves = Vec::with_capacity(16);
-        for s in 0..4 {
-            if gp_masks[s] != 0 {
-                if need_all {
-                    push_all_mask_cards(s, gp_masks[s], &mut gp_moves);
-                } else {
-                    push_pinned_equiv(state, s, gp_masks[s], &mut gp_moves);
-                }
-            }
-        }
-
-        if !gp_moves.is_empty() {
-            for d in gp_moves {
-                let Some(next_state) = state.apply_move(ctx, d) else {
-                    continue;
-                };
-                if !can_strategy_extension_ever_win_inner(
-                    strategy.next_after_defense(d),
-                    branch_mask,
-                    &next_state,
-                    ctx,
-                    target,
-                    node_budget,
-                    nodes,
-                    dd_solver,
-                    dead_tt,
-                ) {
-                    return false;
-                }
-            }
-            true
-        } else {
-            let mut moves = Vec::with_capacity(16);
-            if need_all {
-                state.legal_moves_all(ctx, &mut moves);
-            } else {
-                state.legal_moves_equiv(ctx, &mut moves);
-            }
-            for d in moves {
-                let Some(next_state) = state.apply_move(ctx, d) else {
-                    continue;
-                };
-                if can_strategy_extension_ever_win_inner(
-                    strategy.next_after_defense(d),
-                    branch_mask,
-                    &next_state,
-                    ctx,
-                    target,
-                    node_budget,
-                    nodes,
-                    dd_solver,
-                    dead_tt,
-                ) {
-                    return true;
-                }
-            }
-            false
-        }
-    }
+        None,
+    );
+    ab || can_ever
 }
 
 /// Fast (<5ms) extraction of a depth-bounded partial `Strategy` from a warm `Solver`'s `hint_tt`
@@ -15339,6 +15179,112 @@ fn extend_combination_over_uncovered_inner(
                     }
                 }
             }
+
+            // One-shot fallback-branch seeding: for 1-card pins that scored 0 hits in
+            // `can_make_following_hints` (e.g. `♦K in East` on 6NT before `hint_tt` ever saw a
+            // diamond finesse!), test ONE full-minimax `verify_combo_with_pins` on its heaviest
+            // uncovered shape; if it succeeds, `hint_tt` is now warmed with the fallback line and
+            // we immediately sweep all remaining uncovered shapes for that pin in one fast batch!
+            let mut seeded_tries = 0usize;
+            for &(pe, pw) in &pin_candidates {
+                if expired() || seeded_tries >= 6 || p_grps.len() >= max_p_grps {
+                    break;
+                }
+                let pcnt: u32 = (0..4)
+                    .map(|s| pe[s].count_ones() + pw[s].count_ones())
+                    .sum();
+                if pcnt != 1 {
+                    continue;
+                }
+                if p_grps.iter().any(|&(e, w, _)| e == pe && w == pw) {
+                    continue;
+                }
+                let seed_sidx = rem_shapes.iter().find_map(|&(_, sidx)| {
+                    if !is_slot_disjoint(sidx, &pe, &pw, &b_st, &p_grps) {
+                        return None;
+                    }
+                    let mut one_sh = ShapeSet::EMPTY;
+                    one_sh.set(sidx);
+                    build_state_with_explicit_pins(root, ctx, one_sh, &pe, &pw)
+                        .filter(|st| count_layouts(st, ctx) > 0)
+                        .map(|_| sidx)
+                });
+                let Some(sidx0) = seed_sidx else {
+                    continue;
+                };
+                seeded_tries += 1;
+                let mut one_sh0 = ShapeSet::EMPTY;
+                one_sh0.set(sidx0);
+                let mut trial_p = p_grps.clone();
+                trial_p.push((pe, pw, one_sh0));
+                if verify_combo_with_pins(&b_st, &b_pe, &b_pw, &trial_p, solver, union_budget) {
+                    p_grps = trial_p;
+                    // `solver.hint_tt` now knows the fallback branch — sweep all remaining shapes!
+                    let mut sweep: Vec<(u128, usize)> = Vec::new();
+                    for &(_, sidx) in rem_shapes.iter().take(60) {
+                        if expired() {
+                            break;
+                        }
+                        if !is_slot_disjoint(sidx, &pe, &pw, &b_st, &p_grps) {
+                            continue;
+                        }
+                        let mut one_sh = ShapeSet::EMPTY;
+                        one_sh.set(sidx);
+                        if let Some(one_st) =
+                            build_state_with_explicit_pins(root, ctx, one_sh, &pe, &pw)
+                        {
+                            let pw_w = count_layouts(&one_st, ctx);
+                            if pw_w == 0 {
+                                continue;
+                            }
+                            solver.reset_search_limits(Some(filter_b5b));
+                            if solver.can_make_following_hints(&one_st, ctx, target) {
+                                sweep.push((pw_w, sidx));
+                            }
+                        }
+                    }
+                    if !sweep.is_empty() {
+                        let mut stack: Vec<Vec<(u128, usize)>> = vec![sweep];
+                        while let Some(batch) = stack.pop() {
+                            if expired() || batch.is_empty() {
+                                continue;
+                            }
+                            let mut tp = p_grps.clone();
+                            let Some(pos) =
+                                tp.iter().position(|&(e, w, _)| e == pe && w == pw)
+                            else {
+                                break;
+                            };
+                            let mut added = false;
+                            for &(_, sidx) in &batch {
+                                if is_slot_disjoint(sidx, &pe, &pw, &b_st, &p_grps) {
+                                    tp[pos].2.set(sidx);
+                                    added = true;
+                                }
+                            }
+                            if !added {
+                                continue;
+                            }
+                            let ok_b = verify_fast(&b_st, &tp, solver, union_budget)
+                                || verify_combo_with_pins(
+                                    &b_st,
+                                    &b_pe,
+                                    &b_pw,
+                                    &tp,
+                                    solver,
+                                    union_budget,
+                                );
+                            if ok_b {
+                                p_grps = tp;
+                            } else if batch.len() > 1 {
+                                let mid = batch.len() / 2;
+                                stack.push(batch[mid..].to_vec());
+                                stack.push(batch[..mid].to_vec());
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Step 2: Residual full-minimax sweep on top remaining uncovered shapes.
@@ -19127,18 +19073,35 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                 vec![self.root],
                                 &self.best_combination.states,
                             );
+                            // Per-shape seeding: split each complement state into single-shape
+                            // regions so the very first pop is already at 1 shape (avoiding 7
+                            // layers of coarse shape splits before isolating pins or proving Unm!).
                             let mut unk_sum = 0u128;
                             for st in comp {
-                                let w = count_layouts(&st, self.ctx);
-                                if w > 0 {
-                                    unk_sum += w;
-                                    self.res_heap.push(ResidualQueueItem {
-                                        tier: 1,
-                                        weight: w,
-                                        seq: self.res_seq,
-                                        state: st,
-                                    });
-                                    self.res_seq += 1;
+                                let (st_pe, st_pw) =
+                                    explicit_pins_relative_to_root(&st, &self.root, self.ctx);
+                                for sidx in st.valid_shapes.iter_ones() {
+                                    let mut one_sh = ShapeSet::EMPTY;
+                                    one_sh.set(sidx);
+                                    if let Some(one_st) = build_state_with_explicit_pins(
+                                        &self.root,
+                                        self.ctx,
+                                        one_sh,
+                                        &st_pe,
+                                        &st_pw,
+                                    ) {
+                                        let w = count_layouts(&one_st, self.ctx);
+                                        if w > 0 {
+                                            unk_sum += w;
+                                            self.res_heap.push(ResidualQueueItem {
+                                                tier: 1,
+                                                weight: w,
+                                                seq: self.res_seq,
+                                                state: one_st,
+                                            });
+                                            self.res_seq += 1;
+                                        }
+                                    }
                                 }
                             }
                             self.res_unknown_layouts = unk_sum;

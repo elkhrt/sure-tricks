@@ -1093,7 +1093,45 @@ pub fn can_ever_make_fast_with_tt_nodes(
         witness_def_move,
         root_ply,
     };
-    let (ok, ab, _) = can_ever_make_fast_inner(state, &mut fctx);
+    let (ok, ab, _) = can_ever_make_fast_inner(state, None, &mut fctx);
+    (ok, ab, fctx.nodes)
+}
+
+/// Strategy-locked covering-set existential check:
+/// - On committed declarer nodes of `strategy`, declarer is restricted to `strategy`'s move
+///   (branching factor 1).
+/// - On `Strategy::Unexplored` / `Strategy::SureWin` / `None`, falls back to full DD existential
+///   search with 8-way `PartitionTT`!
+/// - On defender nodes, uses full **covering-set MIN-defense** over floating cards (zero
+///   cooperative-defense leak!).
+///
+/// **100% Soundness:** Returns `(false, false, nodes)` ONLY when mathematically proven that NO
+/// extension of `strategy` can win ANY concrete layout in `state`.
+#[allow(clippy::too_many_arguments)]
+pub fn can_ever_make_fast_with_strategy(
+    state: &State,
+    strategy: Option<&crate::exact_sd::Strategy>,
+    ctx: &RootContext,
+    target: u8,
+    node_budget: u64,
+    dd_solver: &mut DdSolver,
+    tt: &mut TranspositionTable,
+    witness_def_move: Option<Card>,
+) -> (bool, bool, u64) {
+    let root_ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
+    let mut fctx = FastDeadCtx {
+        ctx,
+        target,
+        node_budget,
+        nodes: 0,
+        tt,
+        dd_solver,
+        decl_killers: [[None; 2]; 52],
+        def_killers: [[None; 2]; 52],
+        witness_def_move,
+        root_ply,
+    };
+    let (ok, ab, _) = can_ever_make_fast_inner(state, strategy, &mut fctx);
     (ok, ab, fctx.nodes)
 }
 
@@ -1323,8 +1361,10 @@ fn highest_n_bits(mut mask: u16, n: u8) -> u16 {
 
 fn can_ever_make_fast_inner(
     state: &State,
+    strategy: Option<&crate::exact_sd::Strategy>,
     fctx: &mut FastDeadCtx<'_>,
 ) -> (bool, bool, [u8; 4]) {
+    use crate::exact_sd::Strategy;
     let ctx = fctx.ctx;
     let target = fctx.target;
     if state.tricks_ns >= target {
@@ -1334,10 +1374,16 @@ fn can_ever_make_fast_inner(
     if state.tricks_ns + rem < target {
         return (false, false, [13; 4]);
     }
+    let eff_strat = match strategy {
+        Some(Strategy::Unexplored { .. }) | Some(Strategy::SureWin { .. }) | None => None,
+        Some(Strategy::Fail) => return (false, false, [13; 4]),
+        Some(Strategy::TerminalWin) => return (true, false, [13; 4]),
+        Some(s) => Some(s),
+    };
     if fctx.nodes >= fctx.node_budget {
         return (true, true, [0; 4]);
     }
-    if state.floating == [0; 4] {
+    if state.floating == [0; 4] && eff_strat.is_none() {
         let dd = DdState::from_concrete(state, ctx, state.pinned_e, state.pinned_w);
         let rem_b = fctx.node_budget.saturating_sub(fctx.nodes).max(1);
         fctx.dd_solver.reset_search_limits(Some(rem_b));
@@ -1355,8 +1401,8 @@ fn can_ever_make_fast_inner(
     let mut tt_best: Option<Card> = None;
 
     if state.trick_len == 0 && rem >= 2 {
-        // 1. PartitionTT probe (rank-abstracted winning-ranks cache!).
-        if state.cond_card.is_none() {
+        // 1. PartitionTT probe (only when `eff_strat.is_none()` so TT stays 100% strategy-independent!).
+        if state.cond_card.is_none() && eff_strat.is_none() {
             let mut ns_len = [[0u8; 4]; 2];
             let mut pe_len = [0u8; 4];
             let mut pw_len = [0u8; 4];
@@ -1395,9 +1441,11 @@ fn can_ever_make_fast_inner(
 
         // 2. O(1) 100%-sound quick tricks for BOTH sides (universal EW cashers only!).
         if state.lead.is_declarer_side() {
-            let (qt, mr) = quick_tricks_ns_with_ranks(state, ctx);
-            if qt >= need_rem {
-                return (true, false, mr);
+            if eff_strat.is_none() {
+                let (qt, mr) = quick_tricks_ns_with_ranks(state, ctx);
+                if qt >= need_rem {
+                    return (true, false, mr);
+                }
             }
         } else {
             let (qt_ew, mr_ew) = universal_quick_tricks_ew(state, ctx);
@@ -1435,49 +1483,62 @@ fn can_ever_make_fast_inner(
     let ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
 
     let (result, aborted, res_mr, best_mv) = if player.is_declarer_side() {
-        let mut moves = Vec::with_capacity(16);
-        let mut run_bounds = [(0u8, 0u8); 52];
-        state.legal_moves_equiv_with_runs(ctx, &mut moves, &mut run_bounds);
-        order_moves_optimistic(state, ctx, &mut moves, true);
-        let dk = fctx.decl_killers[ply];
-        promote_priority_moves(&mut moves, &[tt_best, dk[0], dk[1]]);
+        if let Some(Strategy::DeclarerPlay { card, next }) = eff_strat {
+            if let Some(next_st) = state.apply_move(ctx, *card) {
+                let (ok, ab, mut child_mr) =
+                    can_ever_make_fast_inner(&next_st, Some(next.as_ref()), fctx);
+                if !ab && state.trick_len == 3 {
+                    update_trick_min_rank_fast(state.lead, &next_st, &mut child_mr);
+                }
+                (ok, ab, child_mr, if ok && !ab { Some(*card) } else { None })
+            } else {
+                (false, false, [13; 4], None)
+            }
+        } else {
+            let mut moves = Vec::with_capacity(16);
+            let mut run_bounds = [(0u8, 0u8); 52];
+            state.legal_moves_equiv_with_runs(ctx, &mut moves, &mut run_bounds);
+            order_moves_optimistic(state, ctx, &mut moves, true);
+            let dk = fctx.decl_killers[ply];
+            promote_priority_moves(&mut moves, &[tt_best, dk[0], dk[1]]);
 
-        let mut any_aborted = false;
-        let mut found = false;
-        let mut win_mv: Option<Card> = None;
-        let mut acc_mr = [13u8; 4];
+            let mut any_aborted = false;
+            let mut found = false;
+            let mut win_mv: Option<Card> = None;
+            let mut acc_mr = [13u8; 4];
 
-        for &c in &moves {
-            let Some(next) = state.apply_move(ctx, c) else {
-                continue;
-            };
-            let (ok, ab, mut child_mr) = can_ever_make_fast_inner(&next, fctx);
-            if ab {
-                any_aborted = true;
-                found = true;
-                break;
+            for &c in &moves {
+                let Some(next) = state.apply_move(ctx, c) else {
+                    continue;
+                };
+                let (ok, ab, mut child_mr) = can_ever_make_fast_inner(&next, None, fctx);
+                if ab {
+                    any_aborted = true;
+                    found = true;
+                    break;
+                }
+                if state.trick_len == 3 {
+                    update_trick_min_rank_fast(state.lead, &next, &mut child_mr);
+                }
+                if ok {
+                    fctx.record_decl_killer(ply, c);
+                    found = true;
+                    win_mv = Some(c);
+                    acc_mr = child_mr;
+                    break;
+                }
+                // All-moves node refutation: apply touching-run pin-down for PartitionTT soundness!
+                let (run_last, run_top) = run_bounds[c.0 as usize];
+                let cs = c.suit_idx();
+                if child_mr[cs] <= run_top {
+                    child_mr[cs] = child_mr[cs].min(run_last);
+                }
+                for s in 0..4 {
+                    acc_mr[s] = acc_mr[s].min(child_mr[s]);
+                }
             }
-            if state.trick_len == 3 {
-                update_trick_min_rank_fast(state.lead, &next, &mut child_mr);
-            }
-            if ok {
-                fctx.record_decl_killer(ply, c);
-                found = true;
-                win_mv = Some(c);
-                acc_mr = child_mr;
-                break;
-            }
-            // All-moves node refutation: apply touching-run pin-down for PartitionTT soundness!
-            let (run_last, run_top) = run_bounds[c.0 as usize];
-            let cs = c.suit_idx();
-            if child_mr[cs] <= run_top {
-                child_mr[cs] = child_mr[cs].min(run_last);
-            }
-            for s in 0..4 {
-                acc_mr[s] = acc_mr[s].min(child_mr[s]);
-            }
+            (found, any_aborted, acc_mr, win_mv)
         }
-        (found, any_aborted, acc_mr, win_mv)
     } else {
         // ---- Covering-Set Defender Search (100% Sound!) ----
         let pinned = if player == Player::East {
@@ -1535,7 +1596,8 @@ fn can_ever_make_fast_inner(
                         known_false_mr[c.0 as usize] = [13; 4];
                         continue;
                     };
-                    let (ok, ab, mut mr) = can_ever_make_fast_inner(&next, fctx);
+                    let child_strat = eff_strat.map(|s| s.next_after_defense(c));
+                    let (ok, ab, mut mr) = can_ever_make_fast_inner(&next, child_strat, fctx);
                     if ab {
                         *any_aborted = true;
                         return None;
