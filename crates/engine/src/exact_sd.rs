@@ -768,7 +768,7 @@ fn enumerate_suit_runs(
 
 /// Shared world-independent portion of a game state during finite-world Pareto search.
 #[derive(Copy, Clone, Debug)]
-struct SharedState {
+pub(crate) struct SharedState {
     ns_cards: [[SuitMask; 4]; 2],
     trump: Option<Suit>,
     lead: Player,
@@ -780,7 +780,7 @@ struct SharedState {
 }
 
 impl SharedState {
-    fn from_state(state: &State, ctx: &RootContext) -> Self {
+    pub(crate) fn from_state(state: &State, ctx: &RootContext) -> Self {
         Self {
             ns_cards: state.ns_cards,
             trump: ctx.trump,
@@ -804,7 +804,7 @@ impl SharedState {
     }
 
     #[inline]
-    fn to_dd_state(&self, east: [SuitMask; 4], west: [SuitMask; 4]) -> DdState {
+    pub(crate) fn to_dd_state(&self, east: [SuitMask; 4], west: [SuitMask; 4]) -> DdState {
         DdState {
             hands: [self.ns_cards[0], east, self.ns_cards[1], west],
             trump: self.trump,
@@ -2996,7 +2996,7 @@ pub fn extend_strategy_for_region(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn extend_strategy_for_region_depth(
+pub(crate) fn extend_strategy_for_region_depth(
     strat: &Strategy,
     state: &State,
     ctx: &RootContext,
@@ -3076,7 +3076,7 @@ fn strictly_loses_to_trick_lead(state: &State, c: Card, trump: Option<Suit>) -> 
 /// Build a single explicit `Strategy` tree covering ALL states in `states` via sequential
 /// monotone extension (starting from `Strategy::Unexplored`, optionally locking `first_lead`).
 #[allow(clippy::too_many_arguments)]
-fn build_explicit_strategy_for_states(
+pub(crate) fn build_explicit_strategy_for_states(
     states: &[State],
     ctx: &RootContext,
     target: u8,
@@ -3940,7 +3940,7 @@ fn pick_causal_split_choice(
     pick_split_choice(state, ctx, win_witness, refutation.map(|r| r.witness))
 }
 
-fn extract_up_to_two_witnesses(
+pub(crate) fn extract_up_to_two_witnesses(
     sub_state: &State,
     ctx: &RootContext,
 ) -> Vec<([SuitMask; 4], [SuitMask; 4])> {
@@ -12631,7 +12631,7 @@ pub struct SymbolicSuitPlayResult {
 /// Extracts the opening declarer lead(s) / early plays for a proven winning `State`
 /// (e.g. current trick lead if declarer led, plus the next 1–2 declarer plays/leads along
 /// defense's natural lowest-card follow).
-fn extract_line_leads(
+pub(crate) fn extract_line_leads(
     state: &State,
     ctx: &RootContext,
     target: u8,
@@ -13795,7 +13795,7 @@ fn run_symbolic_suitplay_dp_with_seed(
 }
 
 /// Computes the exact non-forced explicit pin masks `(extra_e, extra_w)` of `st` relative to `root`.
-fn explicit_pins_relative_to_root(
+pub(crate) fn explicit_pins_relative_to_root(
     st: &State,
     root: &State,
     ctx: &RootContext,
@@ -13813,7 +13813,7 @@ fn explicit_pins_relative_to_root(
 }
 
 /// Builds a `State` from `root` restricted to `valid_shapes` with explicit pins `(extra_e, extra_w)`.
-fn build_state_with_explicit_pins(
+pub(crate) fn build_state_with_explicit_pins(
     root: &State,
     ctx: &RootContext,
     valid_shapes: ShapeSet,
@@ -14304,7 +14304,7 @@ pub fn extend_combination_over_uncovered(
 /// Exact symbolic set subtraction `region \ sub`: returns a list of pairwise-disjoint states
 /// whose exact union is `region \ sub`, preserving
 /// `sum(count_layouts) + count_layouts(region ∩ sub) == count_layouts(region)`.
-fn subtract_state_from_region(
+pub(crate) fn subtract_state_from_region(
     root: &State,
     ctx: &RootContext,
     region: &State,
@@ -14394,7 +14394,7 @@ fn subtract_states_from_regions(
 
 /// Compress a slice of states by merging states with identical explicit pins relative to `root`
 /// and coalescing 1-card flipped siblings `(pe | c, pw)` + `(pe, pw | c)` on identical shapes.
-fn compress_states_by_pins(root: &State, ctx: &RootContext, states: &[State]) -> Vec<State> {
+pub(crate) fn compress_states_by_pins(root: &State, ctx: &RootContext, states: &[State]) -> Vec<State> {
     let mut by_pin: std::collections::BTreeMap<([SuitMask; 4], [SuitMask; 4]), State> =
         std::collections::BTreeMap::new();
     for &st in states {
@@ -14441,7 +14441,7 @@ fn is_state_disjoint_from_slice(
 /// Turns over-split 6-pin 800-layout merges (e.g. `♦K in E + 5 irrelevant cards`) into compact
 /// 1–2 pin 10,000+ layout blocks in a few milliseconds!
 #[allow(clippy::too_many_arguments)]
-fn generalize_merged_state(
+pub(crate) fn generalize_merged_state(
     root: &State,
     root_after: &State,
     ctx: &RootContext,
@@ -14515,7 +14515,7 @@ fn generalize_merged_state(
 /// Insert a proven-disjoint, proven-mergeable `new_st` into `combo`, coalescing identical-pin
 /// states and rebuilding exact `layouts`, `prob_pct`, and `clauses`.
 /// Returns the exact disjoint `State` pieces in `seed \ combo`.
-fn subtract_combo_from_state(
+pub(crate) fn subtract_combo_from_state(
     root: &State,
     ctx: &RootContext,
     seed: &State,
@@ -14536,7 +14536,7 @@ fn subtract_combo_from_state(
 }
 
 /// Returns the exact number of layouts in `seed` that are NOT covered by any state in `combo`.
-fn uncovered_weight_vs_combo(
+pub(crate) fn uncovered_weight_vs_combo(
     root: &State,
     ctx: &RootContext,
     seed: &State,
@@ -14548,7 +14548,7 @@ fn uncovered_weight_vs_combo(
         .sum()
 }
 
-fn insert_merged_state_into_combo(
+pub(crate) fn insert_merged_state_into_combo(
     root: &State,
     ctx: &RootContext,
     total_layouts: u128,
@@ -14718,7 +14718,7 @@ fn extract_causal_pin_from_witness(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn extend_combination_over_uncovered_with_dead(
+pub(crate) fn extend_combination_over_uncovered_with_dead(
     root: &State,
     ctx: &RootContext,
     target: u8,
@@ -16007,7 +16007,7 @@ fn extend_combination_over_uncovered_inner(
 /// (unpinned) and Pass 5b (1-honor-pin conditional union, e.g. `♠Q in East`) grow the
 /// alternative to its true full coverage without switching back to the best line's opening lead.
 #[allow(clippy::too_many_arguments)]
-fn extend_combination_fixed_lead(
+pub(crate) fn extend_combination_fixed_lead(
     root: &State,
     ctx: &RootContext,
     target: u8,

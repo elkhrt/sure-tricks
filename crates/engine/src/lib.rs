@@ -8,6 +8,7 @@ pub mod spec;
 pub mod state;
 pub mod tt;
 pub mod types;
+pub mod worklist_sd;
 
 #[cfg(test)]
 mod oracle;
@@ -38,6 +39,7 @@ pub use exact_sd::{
     WeightedWorld, WinSetRegion, WinSetTemplate, WorldBitSet,
 };
 pub use solver::{SolveConfig, SolveResult, Solver};
+pub use worklist_sd::WorklistSymbolicSuitPlay;
 pub use spec::{
     format_conditions, format_conditions_for_state, specify_play_regions, LineSpecification,
     RegionSummary, SpecConfig,

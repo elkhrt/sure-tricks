@@ -30,3 +30,8 @@ These principles govern every change to the exact symbolic single-dummy engine (
 7. **Clean Code & Continuous Verification**
    - Delete dead code and obsolete kludges promptly when superseded by a cleaner general mechanism.
    - Keep all release unit tests passing with 0 compiler warnings, and rebuild WASM + web after engine changes.
+
+8. **Strict-Dominance-Only Pruning at the Root**
+   - At the root, never discard a line solely because its probability upper bound under uniform weights is below another line's lower bound (`UB(B) <= LB(A)`): users with bidding or play inferences still care about lines that win different layouts.
+   - Only discard a root line `B` when another root line `A` is proven to win on **all** layouts `B` wins or could still win (`Covered(B) ∪ Pending(B) ⊆ Covered(A)` with `LB(A) > LB(B)`).
+   - At deeper plies inside the search tree, standard alpha-beta / probability-dominance pruning is fine.
