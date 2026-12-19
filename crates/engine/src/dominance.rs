@@ -922,8 +922,16 @@ fn ordered_suit_list(ctx: &RootContext, hint_cards: &[Option<Card>]) -> [usize; 
 }
 
 /// 100%-universal (for ALL `L ∈ S`) quick-tricks lower bound for the defender on lead:
-/// counts ONLY top winners strictly in `pinned_leader[s]` above ALL other cards in suit `s`
-/// (`ns_s | pinned_partner[s] | floating[s]`), capped by `ns_safe[s]` (rounds before NS can ruff).
+/// 100%-universal (for ALL `L ∈ S`) quick-tricks lower bound for the defender on lead:
+/// combines:
+/// 1. `pinned_leader` top cashers (strictly above `ns | pinned_partner | floating`, capped by `safe[s]`),
+/// 2. 1-step partner entry transfer: if `leader` has `min_rem_leader[u] >= 1` in a suit `u` where
+///    `pinned_partner[u]` has a top casher (`k_partner[u] >= 1`), leader cashes `total_leader`
+///    (no trump-holding NS hand can discard since each `k <= safe[s]`), transfers in `u`, and
+///    partner cashes `total_partner`, AND
+/// 3. Universal single-suit lead-through tricks `lt_k[s]` (valid even when EW cards are floating!)
+///    added on top of `total_leader` (excluding suit `s`) or `total_leader + total_partner`
+///    (when partner has `min_rem_partner[s] >= 1` in an uncashed suit `s`).
 #[inline]
 pub(crate) fn universal_quick_tricks_ew(state: &State, ctx: &RootContext) -> (u8, [u8; 4]) {
     let leader_is_e = state.lead == Player::East;
@@ -936,11 +944,20 @@ pub(crate) fn universal_quick_tricks_ew(state: &State, ctx: &RootContext) -> (u8
     let n_has_t = ti.is_some_and(|t| state.ns_cards[0][t] != 0);
     let s_has_t = ti.is_some_and(|t| state.ns_cards[1][t] != 0);
 
-    let mut total = 0u8;
-    let mut mr = [13u8; 4];
-    let mut best_lt = 0u8;
-    // Compute `(min_rem_e[s], min_rem_w[s])` across all shapes in `state.valid_shapes`
-    // for 100%-universal lead-through quick tricks (works even when ALL EW cards are floating!).
+    let mut safe_arr = [0u8; 4];
+    let mut k_leader = [0u8; 4];
+    let mut mr_leader = [13u8; 4];
+    let mut k_partner = [0u8; 4];
+    let mut mr_partner = [13u8; 4];
+    let mut min_rem_leader = [0u8; 4];
+    let mut min_rem_partner = [0u8; 4];
+    let mut lt_arr = [0u8; 4];
+    let mut lt_from_partner = [0u8; 4];
+
+    let mut opp_top_arr = [0u8; 4];
+    let mut total_leader = 0u8;
+    let mut total_partner = 0u8;
+
     for s in 0..4 {
         let safe = if ti == Some(s) || (!n_has_t && !s_has_t) {
             13u8
@@ -954,10 +971,45 @@ pub(crate) fn universal_quick_tricks_ew(state: &State, ctx: &RootContext) -> (u8
                 (false, false) => 13,
             }
         };
+        safe_arr[s] = safe;
         if safe == 0 {
             continue;
         }
-        // 1. Pinned leader top cashers (summable across suits since leader stays on lead).
+
+        // Compute `(min_rem_e, min_rem_w)` across all shapes in `state.valid_shapes`.
+        let (min_re, min_rw) = if !state.valid_shapes.is_empty() {
+            let lo_e = state.played_e[s] as usize;
+            let hi_e = (ctx.opp_counts[s] - state.played_w[s]) as usize;
+            let mut min_e = hi_e;
+            for k in lo_e..=hi_e {
+                if !state.valid_shapes.and(ctx.mask_eq[s][k]).is_empty() {
+                    min_e = k;
+                    break;
+                }
+            }
+            let mut max_e = lo_e;
+            for k in (lo_e..=hi_e).rev() {
+                if !state.valid_shapes.and(ctx.mask_eq[s][k]).is_empty() {
+                    max_e = k;
+                    break;
+                }
+            }
+            (
+                (min_e as u8).saturating_sub(state.played_e[s]),
+                (ctx.opp_counts[s].saturating_sub(max_e as u8)).saturating_sub(state.played_w[s]),
+            )
+        } else {
+            (0, 0)
+        };
+        let (min_rl, min_rp) = if leader_is_e {
+            (min_re, min_rw)
+        } else {
+            (min_rw, min_re)
+        };
+        min_rem_leader[s] = min_rl;
+        min_rem_partner[s] = min_rp;
+
+        // 1a. Pinned leader top cashers.
         let pl = pinned_leader[s];
         if pl != 0 {
             let others =
@@ -969,7 +1021,8 @@ pub(crate) fn universal_quick_tricks_ew(state: &State, ctx: &RootContext) -> (u8
                 ((pl >> (thr + 1)).count_ones() as u8).min(safe)
             };
             if k > 0 {
-                total = total.saturating_add(k);
+                k_leader[s] = k;
+                total_leader = total_leader.saturating_add(k);
                 let mut m = pl;
                 let mut rem_k = k;
                 let mut r = 13u8;
@@ -978,15 +1031,37 @@ pub(crate) fn universal_quick_tricks_ew(state: &State, ctx: &RootContext) -> (u8
                     m &= !(1u16 << r);
                     rem_k -= 1;
                 }
-                mr[s] = r;
+                mr_leader[s] = r;
             }
         }
-        // 2. Universal single-suit lead-through quick tricks (independent of EW card split!):
-        //    - If leader has >= 1 card in `s` across all shapes and EW holds top_1 > NS,
-        //      EW is guaranteed >= 1 trick in `s`.
-        //    - If BOTH defenders have >= k cards in `s` across all shapes, `safe >= k`, and
-        //      EW combined holds top `k` cards strictly above NS, EW is guaranteed >= k tricks
-        //      in `s` by induction (zero blockage possible since `len >= k > k - 1`).
+
+        // 1b. Pinned partner top cashers (reachable via 1-step entry transfer).
+        let pp = pinned_partner[s];
+        if pp != 0 {
+            let others =
+                state.ns_cards[0][s] | state.ns_cards[1][s] | pinned_leader[s] | state.floating[s];
+            let k = if others == 0 {
+                (pp.count_ones() as u8).min(safe)
+            } else {
+                let thr = top_rank(others);
+                ((pp >> (thr + 1)).count_ones() as u8).min(safe)
+            };
+            if k > 0 {
+                k_partner[s] = k;
+                total_partner = total_partner.saturating_add(k);
+                let mut m = pp;
+                let mut rem_k = k;
+                let mut r = 13u8;
+                while rem_k > 0 && m != 0 {
+                    r = top_rank(m);
+                    m &= !(1u16 << r);
+                    rem_k -= 1;
+                }
+                mr_partner[s] = r;
+            }
+        }
+
+        // 2. Universal single-suit lead-through quick tricks (independent of EW card split!).
         let opp_s = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
         if opp_s != 0 && !state.valid_shapes.is_empty() {
             let ns_s = state.ns_cards[0][s] | state.ns_cards[1][s];
@@ -996,44 +1071,100 @@ pub(crate) fn universal_quick_tricks_ew(state: &State, ctx: &RootContext) -> (u8
                 let thr = top_rank(ns_s);
                 (opp_s >> (thr + 1)).count_ones() as u8
             };
+            opp_top_arr[s] = opp_top;
             if opp_top > 0 {
-                let lo_e = state.played_e[s] as usize;
-                let hi_e = (ctx.opp_counts[s] - state.played_w[s]) as usize;
-                let mut min_e = hi_e;
-                for k in lo_e..=hi_e {
-                    if !state.valid_shapes.and(ctx.mask_eq[s][k]).is_empty() {
-                        min_e = k;
-                        break;
-                    }
-                }
-                let mut max_e = lo_e;
-                for k in (lo_e..=hi_e).rev() {
-                    if !state.valid_shapes.and(ctx.mask_eq[s][k]).is_empty() {
-                        max_e = k;
-                        break;
-                    }
-                }
-                let min_rem_e = (min_e as u8).saturating_sub(state.played_e[s]);
-                let min_rem_w = (ctx.opp_counts[s].saturating_sub(max_e as u8))
-                    .saturating_sub(state.played_w[s]);
-                let min_rem_leader = if leader_is_e { min_rem_e } else { min_rem_w };
-                let mut lt_k = opp_top.min(safe).min(min_rem_e).min(min_rem_w);
-                if lt_k == 0 && min_rem_leader >= 1 {
-                    lt_k = 1;
-                }
-                if lt_k > best_lt {
-                    best_lt = lt_k;
+                let base_lt = opp_top.min(safe).min(min_re).min(min_rw);
+                lt_arr[s] = if base_lt == 0 && min_rl >= 1 { 1 } else { base_lt };
+                lt_from_partner[s] = if base_lt == 0 && min_rp >= 1 { 1 } else { base_lt };
+            }
+        }
+    }
+
+    // Best bound among:
+    // (a) `total_leader` alone
+    let mut best_qt = total_leader;
+    let mut best_mr = mr_leader;
+
+    // (b) `total_leader` + lead-through in one suit `s` (replacing `k_leader[s]` with `eff_lt`).
+    //     During `other_l = total_leader - k_leader[s]` cashers, leader never discards from `s`,
+    //     while partner's guaranteed length in `s` can drop by at most `other_l`.
+    for s in 0..4 {
+        if opp_top_arr[s] > 0 && safe_arr[s] > 0 {
+            let other_l = total_leader.saturating_sub(k_leader[s]);
+            let rem_p_after = min_rem_partner[s].saturating_sub(other_l);
+            let base = opp_top_arr[s]
+                .min(safe_arr[s])
+                .min(min_rem_leader[s])
+                .min(rem_p_after);
+            let eff_lt = if base == 0 && min_rem_leader[s] >= 1 {
+                1
+            } else {
+                base
+            };
+            let cand = other_l.saturating_add(eff_lt);
+            if cand > best_qt {
+                best_qt = cand;
+                let mut mr = mr_leader;
+                mr[s] = 13; // lead-through in `s` is independent of EW card split!
+                best_mr = mr;
+            }
+        }
+        // Also check single-suit `lt_arr[s]` alone (with `other_l = 0`).
+        if lt_arr[s] > best_qt {
+            best_qt = lt_arr[s];
+            best_mr = [13; 4];
+        }
+    }
+
+    // (c) 1-step partner transfer: leader cashes `total_leader`, transfers via a suit `u` where
+    //     `k_partner[u] >= 1` and `min_rem_leader[u] >= 1` (note `k_leader[u] == 0` automatically
+    //     since `k_partner[u] >= 1` requires `pinned_partner[u]` strictly above `pinned_leader[u]`),
+    //     then partner cashes `total_partner` (plus optional lead-through in an uncashed suit `s`).
+    let can_transfer = total_partner > 0
+        && (0..4).any(|u| k_partner[u] >= 1 && min_rem_leader[u] >= 1);
+    if can_transfer {
+        let mut combined_mr = [13u8; 4];
+        for s in 0..4 {
+            combined_mr[s] = mr_leader[s].min(mr_partner[s]);
+        }
+        let xfer_base = total_leader.saturating_add(total_partner);
+        if xfer_base > best_qt {
+            best_qt = xfer_base;
+            best_mr = combined_mr;
+        }
+        for s in 0..4 {
+            if k_leader[s] == 0 && opp_top_arr[s] > 0 && safe_arr[s] > 0 {
+                let other_p = total_partner.saturating_sub(k_partner[s]);
+                let rem_p_after = min_rem_partner[s].saturating_sub(total_leader);
+                let rem_l_after = min_rem_leader[s].saturating_sub(other_p);
+                let base = opp_top_arr[s]
+                    .min(safe_arr[s])
+                    .min(rem_p_after)
+                    .min(rem_l_after);
+                let eff_lt = if base == 0 && rem_p_after >= 1 {
+                    1
+                } else {
+                    base
+                };
+                let cand = total_leader
+                    .saturating_add(other_p)
+                    .saturating_add(eff_lt);
+                if cand > best_qt && lt_from_partner[s] >= eff_lt {
+                    best_qt = cand;
+                    let mut mr = combined_mr;
+                    mr[s] = 13;
+                    best_mr = mr;
                 }
             }
         }
     }
-    if best_lt >= total {
-        // Lead-through bound depends ONLY on `valid_shapes` and `ns_cards` (not EW card split!),
-        // so `[13; 4]` is 100% sound and maximally general in PartitionTT!
-        (best_lt, [13; 4])
-    } else {
-        (total, mr)
+
+    // Cap by total remaining tricks so the bound never exceeds `state.remaining_tricks()`.
+    let rem = state.remaining_tricks();
+    if best_qt > rem {
+        best_qt = rem;
     }
+    (best_qt, best_mr)
 }
 
 pub fn can_ever_make_fast(

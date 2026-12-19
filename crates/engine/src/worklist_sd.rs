@@ -118,6 +118,7 @@ struct CandidateLine {
     unmergeable_layouts: u128,
     sweep_pending: bool,
     sweep_count: u32,
+    steps_since_sweep: u64,
     steps_taken: u64,
     seq: u32,
 }
@@ -942,6 +943,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             unmergeable_layouts: 0,
             sweep_pending: true,
             sweep_count: 0,
+            steps_since_sweep: 0,
             steps_taken: 0,
             seq: 0,
         };
@@ -980,32 +982,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         }
 
         let prev_l = self.lines[idx].combo.layouts;
-        let mut grew = false;
-        if let Some(ext) = extend_combination_over_uncovered_with_dead(
-            &self.root,
-            self.ctx,
-            self.target,
-            self.total_layouts,
-            &self.lines[idx].combo,
-            time_budget,
-            node_budget,
-            self.cfg.tt_mb,
-            self.dead_shapes,
-            &self.dd_live_states,
-            &self.uncovered_live_witnesses,
-        ) {
-            if ext.layouts > prev_l {
-                self.lines[idx].combo = ext;
-                self.lines[idx].strategy = None;
-                self.lines[idx].strategy_complete = false;
-                let combo_clone = self.lines[idx].combo.clone();
-                self.lines[idx].subtract_combo_from_pending(&self.root, self.ctx, &combo_clone);
-                grew = true;
-            }
-        }
-        if !grew && self.lines[idx].sweep_count >= 1 && self.lines[idx].combo.leads.first().is_some() {
-            let cur_l = self.lines[idx].combo.layouts;
-            if let Some(ext) = extend_combination_fixed_lead(
+        let ext_opt = if self.lines[idx].sweep_count >= 1
+            && self.lines[idx].combo.leads.first().is_some()
+        {
+            extend_combination_fixed_lead(
                 &self.root,
                 self.ctx,
                 self.target,
@@ -1017,18 +997,34 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 self.dead_shapes,
                 &self.dd_live_states,
                 &self.uncovered_live_witnesses,
-            ) {
-                if ext.layouts > cur_l {
-                    self.lines[idx].combo = ext;
-                    self.lines[idx].strategy = None;
-                    self.lines[idx].strategy_complete = false;
-                    let combo_clone = self.lines[idx].combo.clone();
-                    self.lines[idx].subtract_combo_from_pending(&self.root, self.ctx, &combo_clone);
-                }
+            )
+        } else {
+            extend_combination_over_uncovered_with_dead(
+                &self.root,
+                self.ctx,
+                self.target,
+                self.total_layouts,
+                &self.lines[idx].combo,
+                time_budget,
+                node_budget,
+                self.cfg.tt_mb,
+                self.dead_shapes,
+                &self.dd_live_states,
+                &self.uncovered_live_witnesses,
+            )
+        };
+        if let Some(ext) = ext_opt {
+            if ext.layouts > prev_l {
+                self.lines[idx].combo = ext;
+                self.lines[idx].strategy = None;
+                self.lines[idx].strategy_complete = false;
+                let combo_clone = self.lines[idx].combo.clone();
+                self.lines[idx].subtract_combo_from_pending(&self.root, self.ctx, &combo_clone);
             }
         }
         self.lines[idx].sweep_count = self.lines[idx].sweep_count.saturating_add(1);
         self.lines[idx].sweep_pending = false;
+        self.lines[idx].steps_since_sweep = 0;
         self.lines[idx].steps_taken = self.lines[idx].steps_taken.saturating_add(1);
     }
 
@@ -1092,12 +1088,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
 
     fn do_line_residual_step(&mut self, idx: usize) {
         self.lines[idx].steps_taken = self.lines[idx].steps_taken.saturating_add(1);
-        // Logarithmically-spaced escalating `LineBatchSweep` (at steps 32, 96, 224, ...) so newly
-        // discovered `dd_live_states`, witnesses, and higher node budgets sweep across all
-        // shapes/pins without exploding sweep frequency!
-        let st_cnt = self.lines[idx].steps_taken;
-        if st_cnt >= 32
-            && (st_cnt + 32).is_power_of_two()
+        self.lines[idx].steps_since_sweep = self.lines[idx].steps_since_sweep.saturating_add(1);
+        // Exponentially spaced escalating `LineBatchSweep` (`4, 8, 16, 32, 64` steps since last
+        // sweep) so newly spawned challengers quickly get follow-up sweeps at higher budgets
+        // without exploding sweep frequency!
+        let next_gap = 4u64 << self.lines[idx].sweep_count.min(4);
+        if self.lines[idx].steps_since_sweep >= next_gap
             && !self.lines[idx].pending_live.is_empty()
         {
             self.lines[idx].sweep_pending = true;
