@@ -14514,13 +14514,13 @@ fn generalize_merged_state(
 
 /// Insert a proven-disjoint, proven-mergeable `new_st` into `combo`, coalescing identical-pin
 /// states and rebuilding exact `layouts`, `prob_pct`, and `clauses`.
-/// Returns the exact number of layouts in `seed` that are NOT covered by any state in `combo`.
-fn uncovered_weight_vs_combo(
+/// Returns the exact disjoint `State` pieces in `seed \ combo`.
+fn subtract_combo_from_state(
     root: &State,
     ctx: &RootContext,
     seed: &State,
     combo: &SingleDummyCombination,
-) -> u128 {
+) -> Vec<State> {
     let mut rem = vec![*seed];
     for cov in &combo.states {
         let mut next = Vec::new();
@@ -14529,10 +14529,23 @@ fn uncovered_weight_vs_combo(
         }
         rem = next;
         if rem.is_empty() {
-            return 0;
+            break;
         }
     }
-    rem.iter().map(|st| count_layouts(st, ctx)).sum()
+    rem
+}
+
+/// Returns the exact number of layouts in `seed` that are NOT covered by any state in `combo`.
+fn uncovered_weight_vs_combo(
+    root: &State,
+    ctx: &RootContext,
+    seed: &State,
+    combo: &SingleDummyCombination,
+) -> u128 {
+    subtract_combo_from_state(root, ctx, seed, combo)
+        .iter()
+        .map(|st| count_layouts(st, ctx))
+        .sum()
 }
 
 fn insert_merged_state_into_combo(
@@ -14842,7 +14855,7 @@ fn extend_combination_over_uncovered_inner(
                 .collect();
             sh_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
             let mut seeded = None;
-            for (_, sidx) in sh_cands.into_iter().take(4) {
+            for (_, sidx) in sh_cands {
                 if expired() {
                     break;
                 }
@@ -15291,9 +15304,9 @@ fn extend_combination_over_uncovered_inner(
                 rest_shapes = unc_shapes;
             }
 
-            // Phase 2: Full minimax on top 16 remaining shapes where a slight strategy tweak may work
-            // (capped at 16 so Pass 5a never burns 5s on 190 dead shapes and starves Pass 5b!).
-            for (_, sidx) in rest_shapes.into_iter().take(16) {
+            // Phase 2: Full minimax on remaining shapes where a slight strategy tweak may work,
+            // bounded purely by the escalating anytime `p5a_deadline`.
+            for (_, sidx) in rest_shapes {
                 if p5a_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                     break;
                 }
@@ -15468,7 +15481,6 @@ fn extend_combination_over_uncovered_inner(
         //  3. Pins from uncovered DD-live `extra_regions` (discovered by Stage 1 `Partitioning`!)
         //  4. Minimal causal cross-suit pins extracted from uncovered DD-live witnesses!
         //  5. 1-card floating honor pins and 2-card same-suit floating honor pairs
-        let max_p_grps = 12usize;
         let mut pin_candidates: Vec<([u16; 4], [u16; 4])> = Vec::new();
         let mut push_cand = |pe: [u16; 4], pw: [u16; 4]| {
             if (pe, pw) != (b_pe, b_pw) && !pin_candidates.contains(&(pe, pw)) {
@@ -15519,16 +15531,15 @@ fn extend_combination_over_uncovered_inner(
                 }
             }
             reg_pins.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-            for (_, r_pe, r_pw) in reg_pins.into_iter().take(8) {
+            for (_, r_pe, r_pw) in reg_pins {
                 push_cand(r_pe, r_pw);
             }
         }
 
         // Source 4: Minimal causal cross-suit pins extracted from uncovered DD-live witnesses
-        // (strictly bounded by `causal_deadline` <= 1.2s, keeping only compact <= 3-card pins!).
-        let mut causal_found = 0usize;
-        for &(sidx, ew, ww) in uncovered_witnesses.iter().take(6) {
-            if causal_expired() || causal_found >= 4 {
+        // (bounded purely by `causal_deadline`, keeping compact <= 3-card pins!).
+        for &(sidx, ew, ww) in uncovered_witnesses {
+            if causal_expired() {
                 break;
             }
             if !root.valid_shapes.contains(sidx) || dead_shapes.contains(sidx) {
@@ -15549,7 +15560,6 @@ fn extend_combination_over_uncovered_inner(
                     .sum();
                 if pcnt <= 3 && is_slot_disjoint(sidx, &c_pe, &c_pw, &b_st, &p_grps) {
                     push_cand(c_pe, c_pw);
-                    causal_found += 1;
                 }
             }
         }
@@ -15643,9 +15653,8 @@ fn extend_combination_over_uncovered_inner(
 
         if !rem_shapes.is_empty() && !expired() {
             // Rank `(pe, pw)` candidates by how much uncovered weight passes the fast 1-shape
-            // fixed-strategy filter, then batch-commit the best groups (up to `max_p_grps`).
+            // fixed-strategy filter, then batch-commit the best groups (bounded by `deadline`).
             let mut scored_pins: Vec<(u128, [u16; 4], [u16; 4], Vec<(u128, usize)>)> = Vec::new();
-            let scan_limit = rem_shapes.len().min(40);
             let p5b_scan_deadline = deadline.map(|d| {
                 let now = std::time::Instant::now();
                 if d > now {
@@ -15658,15 +15667,9 @@ fn extend_combination_over_uncovered_inner(
                 if p5b_scan_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                     break;
                 }
-                let existing_pos = p_grps
-                    .iter()
-                    .position(|&(e, w, _)| e == pe && w == pw);
-                if existing_pos.is_none() && p_grps.len() >= max_p_grps {
-                    continue;
-                }
                 let mut pin_winners: Vec<(u128, usize)> = Vec::new();
                 let mut pin_weight = 0u128;
-                for &(_, sidx) in rem_shapes.iter().take(scan_limit) {
+                for &(_, sidx) in &rem_shapes {
                     if p5b_scan_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                         break;
                     }
@@ -15712,12 +15715,6 @@ fn extend_combination_over_uncovered_inner(
                 if winners.is_empty() {
                     continue;
                 }
-                let existing_pos = p_grps
-                    .iter()
-                    .position(|&(e, w, _)| e == pe && w == pw);
-                if existing_pos.is_none() && p_grps.len() >= max_p_grps {
-                    continue;
-                }
                 let mut stack: Vec<Vec<(u128, usize)>> = vec![winners];
                 while let Some(batch) = stack.pop() {
                     if expired() || batch.is_empty() {
@@ -15730,9 +15727,6 @@ fn extend_combination_over_uncovered_inner(
                     {
                         p
                     } else {
-                        if trial_p.len() >= max_p_grps {
-                            continue;
-                        }
                         trial_p.push((pe, pw, ShapeSet::EMPTY));
                         trial_p.len() - 1
                     };
@@ -15771,9 +15765,8 @@ fn extend_combination_over_uncovered_inner(
             // 2/2 DD-winning concrete witnesses (~1ms check, avoiding dead shapes like `rem_shapes[0]`!),
             // then test ONE full-minimax `verify_combo_with_pins` to warm `hint_tt` and sweep all shapes!
             let mut dd_seed_chk = DdSolver::new(2);
-            let mut seeded_tries = 0usize;
             for &(pe, pw) in &pin_candidates {
-                if expired() || seeded_tries >= 6 || p_grps.len() >= max_p_grps {
+                if expired() {
                     break;
                 }
                 let pcnt: u32 = (0..4)
@@ -15816,7 +15809,6 @@ fn extend_combination_over_uncovered_inner(
                 let Some(sidx0) = seed_sidx else {
                     continue;
                 };
-                seeded_tries += 1;
                 let mut one_sh0 = ShapeSet::EMPTY;
                 one_sh0.set(sidx0);
                 let mut trial_p = p_grps.clone();
@@ -15894,7 +15886,7 @@ fn extend_combination_over_uncovered_inner(
         // Step 2: Residual full-minimax sweep on top remaining uncovered shapes.
         if !p_grps.is_empty() && !expired() {
             let (pe0, pw0, _) = p_grps[0];
-            for &(_, sidx) in rem_shapes.iter().take(24) {
+            for &(_, sidx) in &rem_shapes {
                 if expired() {
                     break;
                 }
@@ -15914,7 +15906,7 @@ fn extend_combination_over_uncovered_inner(
             }
         }
 
-        for &(_, sidx) in rem_shapes.iter().take(16) {
+        for &(_, sidx) in &rem_shapes {
             if expired() {
                 break;
             }
@@ -15928,9 +15920,6 @@ fn extend_combination_over_uncovered_inner(
                 let existing_pos = p_grps
                     .iter()
                     .position(|&(e, w, _)| e == pe && w == pw);
-                if existing_pos.is_none() && p_grps.len() >= max_p_grps {
-                    continue;
-                }
                 let mut one_sh = ShapeSet::EMPTY;
                 one_sh.set(sidx);
                 if build_state_with_explicit_pins(root, ctx, one_sh, &pe, &pw).is_none() {
@@ -18374,11 +18363,10 @@ pub struct AnytimeSymbolicSuitPlay<'a> {
     // Monotonic best results
     best_combination: SingleDummyCombination,
     alt_combinations: Vec<SingleDummyCombination>,
-    /// Persistent pool of semantically distinct challenger combinations spawned from heavy
-    /// uncovered DD-live regions that cannot merge into `best_combination` (or other challengers).
-    /// Unlike `alt_combinations` (deduplicated by opening lead for UI display), `challenger_pool`
-    /// allows competing lines that share the same opening lead and diverge on ANY trick.
-    challenger_pool: Vec<(SingleDummyCombination, (u128, u64))>,
+    /// Persistent pool of semantically distinct challenger combinations spawned from exact
+    /// uncovered DD-live residual pieces that are disjoint from `best_combination` and all
+    /// existing challengers. Tuple: `(combo, last_round_grown, (last_layouts, last_budget))`.
+    challenger_pool: Vec<(SingleDummyCombination, u32, (u128, u64))>,
 }
 
 impl<'a> AnytimeSymbolicSuitPlay<'a> {
@@ -18486,30 +18474,45 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
         1.25_f64.powi(self.rounds_completed.min(20) as i32)
     }
 
-    /// Registers an individually SD-winnable region `seed_st` as a new challenger line if it is
-    /// non-trivial (`>= 0.02%` of total layouts) and at least 50% uncovered by `best_combination`
-    /// and every existing challenger in `challenger_pool`.
+    /// Registers the heaviest exact disjoint uncovered piece of `seed_st` (after subtracting
+    /// `best_combination` and every existing challenger) into `challenger_pool`.
+    /// Zero arbitrary weight floors or overlap cutoffs: any non-empty disjoint piece qualifies,
+    /// prioritized by exact layout count; pool capacity scales with `rounds_completed`.
     fn register_challenger_seed(&mut self, seed_st: State, leads: Vec<Card>) {
         if self.total_layouts == 0 {
             return;
         }
-        let w = count_layouts(&seed_st, self.ctx);
-        if w == 0 || w.saturating_mul(5000) < self.total_layouts {
-            return;
-        }
+        let mut rem = vec![seed_st];
         if self.best_combination.layouts > 0 {
-            let uncov_best =
-                uncovered_weight_vs_combo(&self.root, self.ctx, &seed_st, &self.best_combination);
-            if uncov_best.saturating_mul(2) < w {
+            let mut next = Vec::new();
+            for st in rem {
+                next.extend(subtract_combo_from_state(
+                    &self.root,
+                    self.ctx,
+                    &st,
+                    &self.best_combination,
+                ));
+            }
+            rem = next;
+        }
+        for (ch, _, _) in &self.challenger_pool {
+            if rem.is_empty() {
                 return;
             }
-        }
-        for (ch, _) in &self.challenger_pool {
-            let uncov_ch = uncovered_weight_vs_combo(&self.root, self.ctx, &seed_st, ch);
-            if uncov_ch.saturating_mul(2) < w {
-                return;
+            let mut next = Vec::new();
+            for st in rem {
+                next.extend(subtract_combo_from_state(&self.root, self.ctx, &st, ch));
             }
+            rem = next;
         }
+        let Some((u_w, u_st)) = rem
+            .into_iter()
+            .map(|st| (count_layouts(&st, self.ctx), st))
+            .filter(|&(w, _)| w > 0)
+            .max_by_key(|&(w, _)| w)
+        else {
+            return;
+        };
         let mut ch = SingleDummyCombination {
             layouts: 0,
             prob_pct: 0.0,
@@ -18517,29 +18520,21 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
             states: Vec::new(),
             clauses: Vec::new(),
         };
-        insert_merged_state_into_combo(
-            &self.root,
-            self.ctx,
-            self.total_layouts,
-            &mut ch,
-            seed_st,
-        );
-        if ch.layouts == 0 {
+        insert_merged_state_into_combo(&self.root, self.ctx, self.total_layouts, &mut ch, u_st);
+        if ch.layouts == 0 || u_w == 0 {
             return;
         }
-        const MAX_CHALLENGERS: usize = 4;
-        if self.challenger_pool.len() < MAX_CHALLENGERS {
-            self.challenger_pool.push((ch, (0, 0)));
+        let pool_cap = 4usize.saturating_add(2usize.saturating_mul(self.rounds_completed as usize));
+        if self.challenger_pool.len() < pool_cap {
+            self.challenger_pool.push((ch, 0, (0, 0)));
         } else if let Some((min_idx, _)) = self
             .challenger_pool
             .iter()
             .enumerate()
-            .min_by_key(|(_, (c, last))| (last.0 > 0, c.layouts))
+            .min_by_key(|(_, (c, last_r, _))| (*last_r > 0, c.layouts))
         {
-            if ch.layouts > self.challenger_pool[min_idx].0.layouts
-                || self.challenger_pool[min_idx].1.0 > 0
-            {
-                self.challenger_pool[min_idx] = (ch, (0, 0));
+            if ch.layouts > self.challenger_pool[min_idx].0.layouts {
+                self.challenger_pool[min_idx] = (ch, 0, (0, 0));
             }
         }
     }
@@ -18548,7 +18543,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
     pub fn challengers_summary(&self) -> Vec<(f64, usize, Option<Card>, String)> {
         self.challenger_pool
             .iter()
-            .map(|(c, _)| {
+            .map(|(c, _, _)| {
                 let desc = if let Some(st) = c.states.first() {
                     let (pe, pw) = explicit_pins_relative_to_root(st, &self.root, self.ctx);
                     let mut pins = Vec::new();
@@ -19623,9 +19618,9 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                 }
 
                 // 2b. Residual-Seeded Challenger Pool (depth-independent alternative line discovery):
-                //     Seed new challengers from Stage 1 SD-winnable regions that `best_combination`
-                //     failed to absorb, then grow up to 2 challengers across ALL DD-live regions
-                //     (persisting across rounds so lines diverging on Trick 2, 3, ..., k can catch up!).
+                //     Seed new challengers from exact uncovered pieces of Stage 1 SD-winnable
+                //     regions, then grow challengers in fair round-robin order bounded purely by
+                //     the escalating anytime time budget (zero weight floors or flat count caps).
                 if self.best_combination.layouts > 0
                     && self.best_combination.layouts < self.total_layouts
                 {
@@ -19634,16 +19629,13 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                         .iter()
                         .enumerate()
                         .filter_map(|(i, r)| {
-                            if r.layouts.saturating_mul(5000) < self.total_layouts {
-                                return None;
-                            }
                             let uncov = uncovered_weight_vs_combo(
                                 &self.root,
                                 self.ctx,
                                 &r.state,
                                 &self.best_combination,
                             );
-                            if uncov.saturating_mul(2) >= r.layouts {
+                            if uncov > 0 {
                                 Some((uncov, i))
                             } else {
                                 None
@@ -19651,26 +19643,27 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                         })
                         .collect();
                     seed_regs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-                    for &(_, ridx) in seed_regs.iter().take(6) {
+                    for &(_, ridx) in &seed_regs {
                         let st = self.regions[ridx].state;
                         self.register_challenger_seed(st, Vec::new());
                     }
 
                     if !self.challenger_pool.is_empty() {
-                        // Prioritize freshly seeded challengers (`last_ext == (0, 0)`) first,
-                        // then highest-layout challengers that haven't been extended at `ext_budget`.
+                        // Fair round-robin order: least-recently-grown challengers first (so fresh
+                        // seeds and smaller incompatible lines are never starved by a displaced
+                        // incumbent), ties broken by descending layouts.
                         self.challenger_pool.sort_by(|a, b| {
-                            let a_fresh = a.1 .0 == 0 && a.1 .1 == 0;
-                            let b_fresh = b.1 .0 == 0 && b.1 .1 == 0;
-                            b_fresh
-                                .cmp(&a_fresh)
-                                .then_with(|| b.0.layouts.cmp(&a.0.layouts))
+                            a.1.cmp(&b.1).then_with(|| b.0.layouts.cmp(&a.0.layouts))
                         });
-                        let mut grown_cnt = 0usize;
+                        let cur_round_tag = self.rounds_completed.saturating_add(1);
+                        let ch_total_deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(base_ext_secs * 2);
                         let mut pool = std::mem::take(&mut self.challenger_pool);
                         let mut promoted_old_best: Option<SingleDummyCombination> = None;
-                        for (ch, last_ext) in &mut pool {
-                            if grown_cnt >= 2 || self.best_combination.layouts >= self.total_layouts
+                        for (ch, last_round, last_ext) in &mut pool {
+                            let now = std::time::Instant::now();
+                            if now >= ch_total_deadline
+                                || self.best_combination.layouts >= self.total_layouts
                             {
                                 break;
                             }
@@ -19679,14 +19672,17 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                             if !need_ext {
                                 continue;
                             }
-                            grown_cnt += 1;
+                            let rem_time = ch_total_deadline.saturating_duration_since(now);
+                            let slice_time = Some(
+                                rem_time.min(std::time::Duration::from_secs(base_ext_secs)),
+                            );
                             if let Some(ext) = extend_combination_over_uncovered_with_dead(
                                 &self.root,
                                 self.ctx,
                                 self.target,
                                 self.total_layouts,
                                 ch,
-                                best_time,
+                                slice_time,
                                 ext_budget,
                                 self.cfg.tt_mb,
                                 self.dead_shapes,
@@ -19697,6 +19693,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                     *ch = ext;
                                 }
                             }
+                            *last_round = cur_round_tag;
                             *last_ext = (ch.layouts, ext_budget);
                             if ch.layouts > self.best_combination.layouts {
                                 let old_best =
@@ -19705,8 +19702,8 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                 promoted_old_best = Some(old_best);
                             }
                         }
-                        // Remove any challenger that has been completely absorbed by `best_combination`.
-                        pool.retain(|(ch, _)| {
+                        // Remove any challenger completely absorbed by `best_combination`.
+                        pool.retain(|(ch, _, _)| {
                             ch.states.iter().any(|st| {
                                 uncovered_weight_vs_combo(
                                     &self.root,
@@ -19717,10 +19714,16 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                             })
                         });
                         if let Some(old_b) = promoted_old_best {
-                            pool.push((old_b, (self.last_ext_best_layouts, ext_budget)));
+                            pool.push((
+                                old_b,
+                                cur_round_tag,
+                                (self.last_ext_best_layouts, ext_budget),
+                            ));
                         }
+                        let pool_cap = 4usize
+                            .saturating_add(2usize.saturating_mul(self.rounds_completed as usize));
                         pool.sort_by(|a, b| b.0.layouts.cmp(&a.0.layouts));
-                        pool.truncate(4);
+                        pool.truncate(pool_cap);
                         self.challenger_pool = pool;
                     }
                 }
