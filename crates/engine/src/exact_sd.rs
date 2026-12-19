@@ -10342,6 +10342,116 @@ pub fn can_make_union(
     res
 }
 
+/// Fast 100%-sound O(k) strict fixed-strategy verifier: verifies that the **exact immutable**
+/// public strategy currently stored in `solver.hint_tt` wins EVERY state in `states` individually
+/// (declarer branching factor = 1, failing immediately if any reachable declarer position lacks a
+/// legal hint in `hint_tt`).
+///
+/// Soundness theorem: because `hint_tt` is indexed solely by `public_strategy_hash(state)` (which
+/// depends only on public board history) and is never mutated during verification, `strict_verify`
+/// passing on each `states[i]` proves that `hint_tt` itself is a single universal zero-strategy-
+/// fusion declarer strategy winning `⋃_i states[i]`.
+fn can_make_union_strict_hints(
+    states: &[State],
+    ctx: &RootContext,
+    target: u8,
+    solver: &Solver,
+    node_budget: u64,
+) -> (bool, u64) {
+    #[derive(Clone, Eq, PartialEq, Hash)]
+    struct StrictKey {
+        lead: Player,
+        ns_cards: [[SuitMask; 4]; 2],
+        played_e: [u8; 4],
+        pinned_e: [SuitMask; 4],
+        pinned_w: [SuitMask; 4],
+        floating: [SuitMask; 4],
+        valid_shapes: ShapeSet,
+        need_rem: u8,
+    }
+
+    fn inner(
+        st: &State,
+        ctx: &RootContext,
+        target: u8,
+        solver: &Solver,
+        node_budget: u64,
+        nodes: &mut u64,
+        memo: &mut HashMap<StrictKey, bool>,
+    ) -> bool {
+        if st.tricks_ns >= target {
+            return true;
+        }
+        let rem = st.remaining_tricks();
+        if st.tricks_ns + rem < target {
+            return false;
+        }
+        if *nodes >= node_budget {
+            return false;
+        }
+        *nodes += 1;
+
+        let need_rem = target - st.tricks_ns;
+        let mut mkey = None;
+        if st.trick_len == 0 && rem >= 2 {
+            let k = StrictKey {
+                lead: st.lead,
+                ns_cards: st.ns_cards,
+                played_e: st.played_e,
+                pinned_e: st.pinned_e,
+                pinned_w: st.pinned_w,
+                floating: st.floating,
+                valid_shapes: st.valid_shapes,
+                need_rem,
+            };
+            if let Some(&v) = memo.get(&k) {
+                return v;
+            }
+            mkey = Some(k);
+        }
+
+        let player = st.current_player();
+        let res = if player.is_declarer_side() {
+            let Some(h) = solver.probe_strategy_hint(st) else {
+                return false;
+            };
+            let Some(next) = st.apply_move(ctx, h) else {
+                return false;
+            };
+            inner(&next, ctx, target, solver, node_budget, nodes, memo)
+        } else {
+            let mut moves = Vec::with_capacity(16);
+            st.legal_moves_equiv(ctx, &mut moves);
+            let mut all_ok = true;
+            for d in moves {
+                if let Some(next) = st.apply_move(ctx, d) {
+                    if !inner(&next, ctx, target, solver, node_budget, nodes, memo) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            all_ok
+        };
+
+        if let Some(k) = mkey {
+            if memo.len() < UNION_MEMO_LIMIT {
+                memo.insert(k, res);
+            }
+        }
+        res
+    }
+
+    let mut nodes = 0u64;
+    let mut memo: HashMap<StrictKey, bool> = HashMap::new();
+    for st in states {
+        if !inner(st, ctx, target, solver, node_budget, &mut nodes, &mut memo) {
+            return (false, nodes);
+        }
+    }
+    (true, nodes)
+}
+
 /// Fast 100%-sound fixed-strategy union verifier: restricts declarer to the proven winning move
 /// in `solver.hint_tt` whenever legal (branching factor = 1), falling back to full declarer
 /// search only when no hint exists. Never writes negative bounds to `solver.tt`.
@@ -10352,24 +10462,49 @@ pub(crate) fn can_make_union_following_hints(
     solver: &mut Solver,
     node_budget: u64,
 ) -> bool {
+    can_make_union_following_hints_nodes(states, ctx, target, solver, node_budget).0
+}
+
+pub(crate) fn can_make_union_following_hints_nodes(
+    states: &[State],
+    ctx: &RootContext,
+    target: u8,
+    solver: &mut Solver,
+    node_budget: u64,
+) -> (bool, u64) {
     let mut initial: Vec<State> = states
         .iter()
         .copied()
         .filter(|s| !s.valid_shapes.is_empty())
         .collect();
     if initial.is_empty() {
-        return true;
+        return (true, 0);
     }
     compress_union_states(&mut initial);
     if initial.len() == 1 {
         solver.reset_search_limits(Some(node_budget));
-        return solver.can_make_following_hints(&initial[0], ctx, target);
+        let ok = solver.can_make_following_hints(&initial[0], ctx, target);
+        return (ok, solver.nodes());
     }
     if let Some(cond_st) = try_build_native_cond_union(&initial, ctx) {
         solver.reset_search_limits(Some(node_budget));
-        return solver.can_make_following_hints(&cond_st, ctx, target);
+        let ok = solver.can_make_following_hints(&cond_st, ctx, target);
+        return (ok, solver.nodes());
     }
     let mut nodes = 0u64;
+    if initial.len() >= 2 {
+        let (s_ok, s_nodes) = can_make_union_strict_hints(
+            &initial,
+            ctx,
+            target,
+            solver,
+            (node_budget / 6).max(16_000),
+        );
+        nodes = nodes.saturating_add(s_nodes);
+        if s_ok {
+            return (true, nodes);
+        }
+    }
     let mut memo: HashMap<UnionMemoKey, bool> = HashMap::new();
     let mut pending_hints: Vec<(State, Card)> = Vec::new();
     let mut decl_killers: [[Option<Card>; 2]; 52] = [[None; 2]; 52];
@@ -10392,7 +10527,7 @@ pub(crate) fn can_make_union_following_hints(
             solver.record_strategy_hint(&st, c);
         }
     }
-    res == Some(true)
+    (res == Some(true), nodes)
 }
 
 #[allow(clippy::too_many_arguments)]
