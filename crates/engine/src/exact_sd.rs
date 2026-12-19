@@ -14568,6 +14568,18 @@ impl Ord for ResidualQueueItem {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.tier
             .cmp(&other.tier)
+            .then_with(|| {
+                if self.tier == 0 {
+                    // Depth-first on `res_dead_heap`: fewest floating cards first so we drill
+                    // down to certifiable `Unm` blocks instead of breadth-first splitting 140
+                    // shapes once!
+                    let self_fl: u32 = self.state.floating.iter().map(|m| m.count_ones()).sum();
+                    let other_fl: u32 = other.state.floating.iter().map(|m| m.count_ones()).sum();
+                    other_fl.cmp(&self_fl)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
             .then_with(|| self.weight.cmp(&other.weight))
             .then_with(|| other.seq.cmp(&self.seq))
     }
@@ -19962,13 +19974,21 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                 let n_fl: u32 =
                                     r_after.floating.iter().map(|m| m.count_ones()).sum();
                                 if n_sh <= 16 || n_fl <= 16 {
+                                    // Probe large floating regions (>18 floating cards) with a
+                                    // fast 1/4 budget so they immediately split down to <=18
+                                    // floating cards where covering-set + quick-tricks certify `Unm`!
+                                    let eff_dead_b = if n_fl > 18 {
+                                        (dead_b / 4).max(20_000)
+                                    } else {
+                                        dead_b
+                                    };
                                     let ever_win = if let Some(ref strat) = self.res_strategy {
                                         can_strategy_extension_ever_win(
                                             strat,
                                             &r_st,
                                             self.ctx,
                                             self.target,
-                                            dead_b,
+                                            eff_dead_b,
                                             &mut self.dd_solver_concrete,
                                             &mut self.dead_tt,
                                         )
@@ -19977,7 +19997,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                                             &r_after,
                                             self.ctx,
                                             self.target,
-                                            dead_b,
+                                            eff_dead_b,
                                             &mut self.dd_solver_concrete,
                                             &mut self.dead_tt,
                                             w_def_hint,
