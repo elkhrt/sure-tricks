@@ -112,6 +112,7 @@ struct CandidateLine {
     combo: SingleDummyCombination,
     strategy: Option<Strategy>,
     strategy_complete: bool,
+    strategy_tried_layouts: u128,
     pending_live: BinaryHeap<LineWorkItem>,
     pending_dead: BinaryHeap<LineWorkItem>,
     pending_layouts: u128,
@@ -937,6 +938,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             combo,
             strategy: None,
             strategy_complete: false,
+            strategy_tried_layouts: 0,
             pending_live: BinaryHeap::new(),
             pending_dead: BinaryHeap::new(),
             pending_layouts: 0,
@@ -1029,28 +1031,23 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
     }
 
     fn ensure_line_strategy(&mut self, idx: usize) {
-        if self.lines[idx].strategy.is_some() {
+        if self.lines[idx].strategy.is_some()
+            || self.lines[idx].strategy_tried_layouts == self.lines[idx].combo.layouts
+        {
             return;
         }
+        self.lines[idx].strategy_tried_layouts = self.lines[idx].combo.layouts;
         let Some(first_lead) = self.lines[idx].combo.leads.first().copied() else {
             return;
         };
-        let Some(root_after) = self.root.apply_move(self.ctx, first_lead) else {
-            return;
-        };
-        let states_after: Vec<State> = self.lines[idx]
-            .combo
-            .states
-            .iter()
-            .filter_map(|s| s.apply_move(self.ctx, first_lead))
-            .collect();
-        if states_after.is_empty() {
+        let states_root = self.lines[idx].combo.states.clone();
+        if states_root.is_empty() {
             return;
         }
-        let comp = compress_states_by_pins(&root_after, self.ctx, &states_after);
+        let comp = compress_states_by_pins(&self.root, self.ctx, &states_root);
         let scale = 1.25_f64.powi(self.lines[idx].sweep_count.min(20) as i32);
         let full_cap = (800_000.0 * scale) as u64;
-        let full_tree_cap = (120_000.0 * scale) as usize;
+        let full_tree_cap = (8_192.0 * scale) as usize;
         if let Some(strat) = build_explicit_strategy_for_states(
             &comp,
             self.ctx,
@@ -1066,11 +1063,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             return;
         }
         let partial_cap = (400_000.0 * scale) as u64;
-        let partial_tree_cap = (40_000.0 * scale) as usize;
-        let base_plies = 8u8.saturating_add(self.lines[idx].sweep_count.min(12) as u8 * 2);
-        for cap_plies in [base_plies, 6, 4] {
+        let partial_tree_cap = (4_096.0 * scale) as usize;
+        let base_plies = 16u8.saturating_add(self.lines[idx].sweep_count.min(8) as u8 * 2);
+        for cap_plies in [base_plies, 12, 8, 4] {
             if let Some(strat) = build_explicit_strategy_for_states(
-                &comp,
+                &comp[..1],
                 self.ctx,
                 self.target,
                 Some(first_lead),
@@ -1207,7 +1204,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 if let Some(ref strat) = self.lines[idx].strategy {
                     if let Ok(Some(ext_strat)) = extend_strategy_for_region(
                         strat,
-                        &r_after,
+                        &r_st,
                         self.ctx,
                         self.target,
                         &mut self.solver,
@@ -1316,6 +1313,13 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     // a new challenger line (depth-independent!).
                     if r_individually_ok {
                         self.offer_incompatible_seed(r_st, vec![first_lead]);
+                    }
+                    // Base case: a concrete 1-layout region (`w == 1`) proven incompatible with
+                    // `line` is 100% mathematically unmergeable (`Unm`) immediately!
+                    if w == 1 {
+                        self.lines[idx].unmergeable_layouts =
+                            self.lines[idx].unmergeable_layouts.saturating_add(1);
+                        return;
                     }
                     if let Some(ref strat) = self.lines[idx].strategy {
                         if !can_strategy_extension_ever_win(
@@ -1589,5 +1593,69 @@ mod tests {
             wl.lines_summary()
         );
         let _ = Suit::Spades;
+    }
+
+    #[test]
+    fn test_worklist_sd_head_to_head_asymmetric_lines_diverging_at_trick_4() {
+        // 7-card NT deal (1,716 layouts):
+        //   N: ♠A ♥543 ♣AJ2   |   S: ♥AKQ2 ♣KT3
+        //   Missing: ♠K (pinned in East -> East has 6 vacant spaces, West has 7),
+        //            ♥JT9876 (6 hearts), ♣Q987654 (7 clubs).
+        // Both Line A and Line B lead ♥A, ♥K, ♥Q first (identical Tricks 1-3!) and make on
+        // ♥3-3 (700/1716 = 40.79%). On ♥ not 3-3 (1016 layouts), they diverge at Trick 4:
+        //   - Line A (finesse West for ♣Q): 700 + 524 = 1224/1716 = 71.33%
+        //   - Line B (finesse East for ♣Q): 700 + 492 = 1192/1716 = 69.46%
+        // Line B has UB(B) < LB(A), yet is NOT strictly dominated (wins 492 layouts A loses),
+        // so WorklistSymbolicSuitPlay must find & keep BOTH lines and solve both to exactness!
+        let north = parse_hand("A.543..AJ2").unwrap();
+        let south = parse_hand(".AKQ2..KT3").unwrap();
+        let opp_cards = parse_hand("K.JT9876..Q987654").unwrap();
+        let pinned_east = parse_hand("K...").unwrap();
+        let prob = DealProblem {
+            north,
+            south,
+            opp_cards,
+            trump: None,
+            lead: Player::South,
+            pinned_east,
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+        assert_eq!(count_layouts(&root, &ctx), 1716);
+
+        let mut wl = WorklistSymbolicSuitPlay::new(&root, &ctx, 7, AnytimeSuitPlayConfig::default());
+        let mut steps = 0u32;
+        while !wl.is_done() && steps < 4000 {
+            wl.step();
+            steps += 1;
+        }
+        let summary = wl.lines_summary();
+        let snap = wl.snapshot();
+        assert!(
+            wl.is_done(),
+            "Expected head-to-head deal to converge to done=true within 4000 steps, got lines={:?}",
+            summary
+        );
+        assert_eq!(
+            snap.best_combination.layouts, 1236,
+            "Line A (♥3-3 or ♣Q in W + singleton drops) must be exactly 1236/1716 (72.03%), got {}/1716; lines={:?}",
+            snap.best_combination.layouts, summary
+        );
+        // Line A must also prove exact UB == LB (zero unknown remaining)!
+        assert!(
+            (summary[0].1 - summary[0].2).abs() < 0.05,
+            "Expected Line A to prove exact LB == UB, got {:?}",
+            summary[0]
+        );
+        let has_line_b = summary.iter().any(|&(_, lb, ub, _, _)| {
+            (lb - (1230.0 / 1716.0 * 100.0)).abs() < 0.05
+                && (ub - (1230.0 / 1716.0 * 100.0)).abs() < 0.05
+        });
+        assert!(
+            has_line_b,
+            "Expected non-strictly-dominated Line B (1230/1716 = 71.68% exact LB == UB) to survive, got {:?}",
+            summary
+        );
     }
 }

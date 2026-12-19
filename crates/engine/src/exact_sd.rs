@@ -3089,6 +3089,28 @@ pub(crate) fn build_explicit_strategy_for_states(
     if states.is_empty() {
         return None;
     }
+    // Warm `solver.hint_tt` with a JOINT winning strategy across all `states` (after `first_lead`
+    // if given, so the search tree is 8× smaller!) so building `states[0]` follows the joint
+    // strategy instead of committing to an arbitrary tie-breaking move that conflicts with `states[1..]`.
+    if states.len() >= 2 {
+        let warm_states: Vec<State> = if let Some(c) = first_lead {
+            states.iter().filter_map(|s| s.apply_move(ctx, c)).collect()
+        } else {
+            states.to_vec()
+        };
+        if warm_states.len() == states.len() {
+            let _ = can_make_union(&warm_states, ctx, target, solver, node_budget.min(200_000));
+        }
+    }
+    // Order most-constrained (most pinned cards) states first so tight states commit the required
+    // tactical moves (e.g. finesse direction) before looser states (e.g. ♥3-3) follow them!
+    let mut order: Vec<usize> = (0..states.len()).collect();
+    order.sort_by_key(|&i| {
+        let pcnt: u32 = (0..4)
+            .map(|s| states[i].pinned_e[s].count_ones() + states[i].pinned_w[s].count_ones())
+            .sum();
+        (std::cmp::Reverse(pcnt), i)
+    });
     let mut cur = match first_lead {
         Some(c) if states[0].current_player().is_declarer_side() => Strategy::DeclarerPlay {
             card: c,
@@ -3096,7 +3118,8 @@ pub(crate) fn build_explicit_strategy_for_states(
         },
         _ => Strategy::Unexplored { reason: "root" },
     };
-    for st in states {
+    for idx in order {
+        let st = &states[idx];
         match extend_strategy_for_region_depth(
             &cur,
             st,
@@ -3319,6 +3342,7 @@ fn extend_strategy_rec(
                     let Some(next_st) = state.apply_move(ctx, rep) else {
                         continue;
                     };
+                    let before_nodes = *tree_nodes;
                     let Some(child) = extend_strategy_rec(
                         &hole,
                         &next_st,
@@ -3335,9 +3359,16 @@ fn extend_strategy_rec(
                     else {
                         return Ok(None);
                     };
-                    for (idx, &p) in run.iter().enumerate() {
-                        branches.push((p, shift_defense_run_in_strategy(&child, &run, idx)));
+                    let child_size = (*tree_nodes).saturating_sub(before_nodes).max(1);
+                    let extra_nodes = child_size.saturating_mul(run.len().saturating_sub(1));
+                    if (*tree_nodes).saturating_add(extra_nodes) > max_tree_nodes {
+                        return Err(());
                     }
+                    *tree_nodes += extra_nodes;
+                    for idx in (1..run.len()).rev() {
+                        branches.push((run[idx], shift_defense_run_in_strategy(&child, &run, idx)));
+                    }
+                    branches.push((rep, child));
                 }
                 Ok(Some(Strategy::DefenseBranch {
                     branches,
