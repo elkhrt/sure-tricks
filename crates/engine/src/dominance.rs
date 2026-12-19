@@ -1224,7 +1224,8 @@ pub fn can_ever_make_fast_with_tt_nodes(
         witness_def_move,
         root_ply,
     };
-    let (ok, ab, _) = can_ever_make_fast_inner(state, None, &mut fctx);
+    let (ok, ab, _) =
+        can_ever_make_fast_inner(state, None, crate::exact_sd::CardPerm::IDENTITY, &mut fctx);
     (ok, ab, fctx.nodes)
 }
 
@@ -1262,7 +1263,12 @@ pub fn can_ever_make_fast_with_strategy(
         witness_def_move,
         root_ply,
     };
-    let (ok, ab, _) = can_ever_make_fast_inner(state, strategy, &mut fctx);
+    let (ok, ab, _) = can_ever_make_fast_inner(
+        state,
+        strategy,
+        crate::exact_sd::CardPerm::IDENTITY,
+        &mut fctx,
+    );
     (ok, ab, fctx.nodes)
 }
 
@@ -1493,6 +1499,7 @@ fn highest_n_bits(mut mask: u16, n: u8) -> u16 {
 fn can_ever_make_fast_inner(
     state: &State,
     strategy: Option<&crate::exact_sd::Strategy>,
+    perm: crate::exact_sd::CardPerm,
     fctx: &mut FastDeadCtx<'_>,
 ) -> (bool, bool, [u8; 4]) {
     use crate::exact_sd::Strategy;
@@ -1617,7 +1624,7 @@ fn can_ever_make_fast_inner(
         if let Some(Strategy::DeclarerPlay { card, next }) = eff_strat {
             if let Some(next_st) = state.apply_move(ctx, *card) {
                 let (ok, ab, mut child_mr) =
-                    can_ever_make_fast_inner(&next_st, Some(next.as_ref()), fctx);
+                    can_ever_make_fast_inner(&next_st, Some(next.as_ref()), perm, fctx);
                 if !ab && state.trick_len == 3 {
                     update_trick_min_rank_fast(state.lead, &next_st, &mut child_mr);
                 }
@@ -1642,7 +1649,7 @@ fn can_ever_make_fast_inner(
                 let Some(next) = state.apply_move(ctx, c) else {
                     continue;
                 };
-                let (ok, ab, mut child_mr) = can_ever_make_fast_inner(&next, None, fctx);
+                let (ok, ab, mut child_mr) = can_ever_make_fast_inner(&next, None, perm, fctx);
                 if ab {
                     any_aborted = true;
                     found = true;
@@ -1727,8 +1734,15 @@ fn can_ever_make_fast_inner(
                         known_false_mr[c.0 as usize] = [13; 4];
                         continue;
                     };
-                    let child_strat = eff_strat.map(|s| s.next_after_defense(c));
-                    let (ok, ab, mut mr) = can_ever_make_fast_inner(&next, child_strat, fctx);
+                    let (child_strat, child_perm) = match eff_strat {
+                        Some(s) => {
+                            let (cs, cp) = s.next_after_defense_perm(c, perm);
+                            (Some(cs), cp)
+                        }
+                        None => (None, perm),
+                    };
+                    let (ok, ab, mut mr) =
+                        can_ever_make_fast_inner(&next, child_strat, child_perm, fctx);
                     if ab {
                         *any_aborted = true;
                         return None;

@@ -1047,7 +1047,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let comp = compress_states_by_pins(&self.root, self.ctx, &states_root);
         let scale = 1.25_f64.powi(self.lines[idx].sweep_count.min(20) as i32);
         let full_cap = (800_000.0 * scale) as u64;
-        let full_tree_cap = (8_192.0 * scale) as usize;
         if let Some(strat) = build_explicit_strategy_for_states(
             &comp,
             self.ctx,
@@ -1055,7 +1054,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             Some(first_lead),
             &mut self.solver,
             full_cap,
-            full_tree_cap,
             u8::MAX,
         ) {
             self.lines[idx].strategy = Some(strat);
@@ -1063,7 +1061,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             return;
         }
         let partial_cap = (400_000.0 * scale) as u64;
-        let partial_tree_cap = (4_096.0 * scale) as usize;
         let base_plies = 16u8.saturating_add(self.lines[idx].sweep_count.min(8) as u8 * 2);
         for cap_plies in [base_plies, 12, 8, 4] {
             if let Some(strat) = build_explicit_strategy_for_states(
@@ -1073,7 +1070,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 Some(first_lead),
                 &mut self.solver,
                 partial_cap,
-                partial_tree_cap,
                 cap_plies,
             ) {
                 self.lines[idx].strategy = Some(strat);
@@ -1199,8 +1195,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         if loss_w.is_none() && win_w.is_some() {
             // Fast O(|R|) path if explicit Strategy tree is complete!
             if self.lines[idx].strategy_complete {
-                let scale = 1.25_f64.powi(self.lines[idx].sweep_count.min(20) as i32);
-                let ext_tree_cap = (120_000.0 * scale) as usize;
                 if let Some(ref strat) = self.lines[idx].strategy {
                     if let Ok(Some(ext_strat)) = extend_strategy_for_region(
                         strat,
@@ -1209,7 +1203,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         self.target,
                         &mut self.solver,
                         item.budget,
-                        ext_tree_cap,
                     ) {
                         self.lines[idx].strategy = Some(ext_strat);
                         let gen_st = generalize_merged_state(
