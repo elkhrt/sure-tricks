@@ -925,7 +925,7 @@ fn ordered_suit_list(ctx: &RootContext, hint_cards: &[Option<Card>]) -> [usize; 
 /// counts ONLY top winners strictly in `pinned_leader[s]` above ALL other cards in suit `s`
 /// (`ns_s | pinned_partner[s] | floating[s]`), capped by `ns_safe[s]` (rounds before NS can ruff).
 #[inline]
-fn universal_quick_tricks_ew(state: &State, ctx: &RootContext) -> (u8, [u8; 4]) {
+pub(crate) fn universal_quick_tricks_ew(state: &State, ctx: &RootContext) -> (u8, [u8; 4]) {
     let leader_is_e = state.lead == Player::East;
     let (pinned_leader, pinned_partner) = if leader_is_e {
         (&state.pinned_e, &state.pinned_w)

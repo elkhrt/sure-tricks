@@ -2929,6 +2929,330 @@ fn can_strategy_ever_win_inner(
     }
 }
 
+/// Strategy-extension existential oracle for `ResidualClosure`:
+/// - On committed branches of `strategy`, declarer is locked to `strategy`'s move (branching factor 1).
+/// - On `Strategy::Unexplored { .. }` (e.g. a defense response never visited in `best_combination`,
+///   or past the strategy's depth cap), falls back to the exact double-dummy existential check
+///   `can_ever_make_fast_with_tt` at that deeper post-commitment state!
+///
+/// **100% Soundness:** Returns `false` ONLY when mathematically proven that NO extension of
+/// `strategy` (even with double-dummy play on all `Unexplored` branches) can win ANY concrete
+/// layout in `state`.
+#[allow(clippy::too_many_arguments)]
+pub fn can_strategy_extension_ever_win(
+    strategy: &Strategy,
+    state: &State,
+    ctx: &RootContext,
+    target: u8,
+    node_budget: u64,
+    dd_solver: &mut DdSolver,
+    dead_tt: &mut crate::tt::TranspositionTable,
+) -> bool {
+    let mut nodes = 0u64;
+    let branch_mask = strategy.explicit_branch_card_mask();
+    can_strategy_extension_ever_win_inner(
+        strategy,
+        branch_mask,
+        state,
+        ctx,
+        target,
+        node_budget,
+        &mut nodes,
+        dd_solver,
+        dead_tt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_strategy_extension_ever_win_inner(
+    strategy: &Strategy,
+    branch_mask: u64,
+    state: &State,
+    ctx: &RootContext,
+    target: u8,
+    node_budget: u64,
+    nodes: &mut u64,
+    dd_solver: &mut DdSolver,
+    dead_tt: &mut crate::tt::TranspositionTable,
+) -> bool {
+    if state.tricks_ns >= target {
+        return true;
+    }
+    let rem_tricks = state.remaining_tricks();
+    if state.tricks_ns + rem_tricks < target {
+        return false;
+    }
+    if state.trick_len == 0 {
+        let (ew_min, _) = crate::dominance::universal_quick_tricks_ew(state, ctx);
+        if state.tricks_ns + rem_tricks.saturating_sub(ew_min) < target {
+            return false;
+        }
+    }
+    if matches!(strategy, Strategy::Fail) {
+        return false;
+    }
+    if matches!(
+        strategy,
+        Strategy::Unexplored { .. } | Strategy::SureWin { .. }
+    ) {
+        let rem_budget = node_budget.saturating_sub(*nodes);
+        if rem_budget == 0 {
+            return true;
+        }
+        let (can_ever, ab) = crate::dominance::can_ever_make_fast_with_tt(
+            state,
+            ctx,
+            target,
+            rem_budget,
+            dd_solver,
+            dead_tt,
+            None,
+        );
+        return ab || can_ever;
+    }
+    if *nodes >= node_budget {
+        return true;
+    }
+    *nodes += 1;
+
+    let player = state.current_player();
+    if player.is_declarer_side() {
+        match strategy {
+            Strategy::DeclarerPlay { card, next } => {
+                let Some(next_state) = state.apply_move(ctx, *card) else {
+                    return false;
+                };
+                can_strategy_extension_ever_win_inner(
+                    next,
+                    branch_mask,
+                    &next_state,
+                    ctx,
+                    target,
+                    node_budget,
+                    nodes,
+                    dd_solver,
+                    dead_tt,
+                )
+            }
+            _ => false,
+        }
+    } else {
+        let pinned = if player == Player::East {
+            state.pinned_e
+        } else {
+            state.pinned_w
+        };
+        let mut gp_masks = [0u16; 4];
+        if let Some(led_s) = state.led_suit() {
+            let ls = led_s.index();
+            if pinned[ls] != 0 {
+                gp_masks[ls] = pinned[ls];
+            } else if state.floating[ls] == 0 {
+                gp_masks = pinned;
+            }
+        } else {
+            gp_masks = pinned;
+        }
+
+        let need_all = strategy_has_explicit_branches(strategy)
+            || (branch_mask & opp_card_mask(state)) != 0;
+        let mut gp_moves = Vec::with_capacity(16);
+        for s in 0..4 {
+            if gp_masks[s] != 0 {
+                if need_all {
+                    push_all_mask_cards(s, gp_masks[s], &mut gp_moves);
+                } else {
+                    push_pinned_equiv(state, s, gp_masks[s], &mut gp_moves);
+                }
+            }
+        }
+
+        if !gp_moves.is_empty() {
+            for d in gp_moves {
+                let Some(next_state) = state.apply_move(ctx, d) else {
+                    continue;
+                };
+                if !can_strategy_extension_ever_win_inner(
+                    strategy.next_after_defense(d),
+                    branch_mask,
+                    &next_state,
+                    ctx,
+                    target,
+                    node_budget,
+                    nodes,
+                    dd_solver,
+                    dead_tt,
+                ) {
+                    return false;
+                }
+            }
+            true
+        } else {
+            let mut moves = Vec::with_capacity(16);
+            if need_all {
+                state.legal_moves_all(ctx, &mut moves);
+            } else {
+                state.legal_moves_equiv(ctx, &mut moves);
+            }
+            for d in moves {
+                let Some(next_state) = state.apply_move(ctx, d) else {
+                    continue;
+                };
+                if can_strategy_extension_ever_win_inner(
+                    strategy.next_after_defense(d),
+                    branch_mask,
+                    &next_state,
+                    ctx,
+                    target,
+                    node_budget,
+                    nodes,
+                    dd_solver,
+                    dead_tt,
+                ) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Fast (<5ms) extraction of a depth-bounded partial `Strategy` from a warm `Solver`'s `hint_tt`
+/// over `states`. Observed defense moves (and their touching-run equivalents) receive the committed
+/// continuation; any unvisited defense move (e.g. a show-out / discard never seen in `states`)
+/// defaults to `Strategy::Unexplored { reason: "unvisited_def" }` so `can_strategy_extension_ever_win`
+/// falls back to the exact DD check at that deeper post-commitment node!
+fn extract_partial_strategy_from_hints(
+    states: &[State],
+    ctx: &RootContext,
+    target: u8,
+    solver: &Solver,
+    forced_first: Option<Card>,
+    max_plies: u8,
+) -> Strategy {
+    if states.is_empty() || max_plies == 0 {
+        return Strategy::Unexplored {
+            reason: "depth_cap",
+        };
+    }
+    let s0 = &states[0];
+    if s0.tricks_ns >= target {
+        return Strategy::TerminalWin;
+    }
+    if s0.current_player().is_declarer_side() {
+        let Some(c) = forced_first.or_else(|| solver.probe_strategy_hint(s0)) else {
+            return Strategy::Unexplored { reason: "no_hint" };
+        };
+        let next_states: Vec<State> = states
+            .iter()
+            .filter_map(|st| st.apply_move(ctx, c))
+            .collect();
+        if next_states.len() != states.len() {
+            return Strategy::Unexplored {
+                reason: "illegal_hint",
+            };
+        }
+        let next = extract_partial_strategy_from_hints(
+            &next_states,
+            ctx,
+            target,
+            solver,
+            None,
+            max_plies - 1,
+        );
+        Strategy::DeclarerPlay {
+            card: c,
+            next: Box::new(next),
+        }
+    } else {
+        // Collect all equivalence-representative defense moves across `states`.
+        let mut rep_moves: Vec<Card> = Vec::new();
+        let mut tmp = Vec::with_capacity(16);
+        for st in states {
+            tmp.clear();
+            st.legal_moves_equiv(ctx, &mut tmp);
+            for &m in &tmp {
+                if !rep_moves.contains(&m) {
+                    rep_moves.push(m);
+                }
+            }
+        }
+        if rep_moves.is_empty() {
+            return Strategy::Unexplored {
+                reason: "no_def_moves",
+            };
+        }
+
+        // Compute NS + current-trick barriers for touching-run propagation so equivalent spot
+        // cards (e.g. `♥7`, `♥6`, `♥5`) share the exact same committed branch!
+        let mut barriers = [0u16; 4];
+        for s in 0..4 {
+            barriers[s] = s0.ns_cards[0][s] | s0.ns_cards[1][s];
+        }
+        for i in 0..s0.trick_len as usize {
+            let tc = s0.trick_cards[i];
+            barriers[tc.suit_idx()] |= tc.bit();
+        }
+        let mut opp_union = [0u16; 4];
+        for st in states {
+            for s in 0..4 {
+                opp_union[s] |= st.pinned_e[s] | st.pinned_w[s] | st.floating[s];
+            }
+        }
+
+        let mut branches: Vec<(Card, Strategy)> = Vec::new();
+        let mut rep_strats: Vec<(Card, Strategy)> = Vec::new();
+        let mut seen_cards = 0u64;
+        for &d in &rep_moves {
+            let next_states: Vec<State> = states
+                .iter()
+                .filter_map(|st| st.apply_move(ctx, d))
+                .collect();
+            if next_states.is_empty() {
+                continue;
+            }
+            let child = extract_partial_strategy_from_hints(
+                &next_states,
+                ctx,
+                target,
+                solver,
+                None,
+                max_plies - 1,
+            );
+            seen_cards |= 1u64 << d.0;
+            rep_strats.push((d, child.clone()));
+            branches.push((d, child));
+        }
+
+        // Propagate committed branches to touching opponent cards in the same run.
+        for s in 0..4 {
+            let mut m = opp_union[s];
+            let suit = Suit::from_usize(s);
+            while m != 0 {
+                let r = top_rank(m);
+                m &= !(1u16 << r);
+                let c = Card::new(suit, r);
+                if (seen_cards & (1u64 << c.0)) != 0 {
+                    continue;
+                }
+                if let Some((_, rep_strat)) = rep_strats
+                    .iter()
+                    .find(|(rc, _)| defense_cards_touching_barriers(c, *rc, &barriers))
+                {
+                    branches.push((c, rep_strat.clone()));
+                }
+            }
+        }
+
+        Strategy::DefenseBranch {
+            branches,
+            default: Box::new(Strategy::Unexplored {
+                reason: "unvisited_def",
+            }),
+        }
+    }
+}
+
 fn push_all_mask_cards(s: usize, mut mask: SuitMask, out: &mut Vec<Card>) {
     let suit = Suit::from_usize(s);
     while mask != 0 {
@@ -13759,6 +14083,183 @@ pub fn extend_combination_over_uncovered(
     )
 }
 
+/// Exact symbolic set subtraction `region \ sub`: returns a list of pairwise-disjoint states
+/// whose exact union is `region \ sub`, preserving
+/// `sum(count_layouts) + count_layouts(region ∩ sub) == count_layouts(region)`.
+fn subtract_state_from_region(
+    root: &State,
+    ctx: &RootContext,
+    region: &State,
+    sub: &State,
+) -> Vec<State> {
+    let overlap_sh = region.valid_shapes.and(sub.valid_shapes);
+    if overlap_sh.is_empty() {
+        return vec![*region];
+    }
+    let (r_pe, r_pw) = explicit_pins_relative_to_root(region, root, ctx);
+    let (s_pe, s_pw) = explicit_pins_relative_to_root(sub, root, ctx);
+    if pins_disjoint(&r_pe, &r_pw, &s_pe, &s_pw) {
+        return vec![*region];
+    }
+
+    let mut out = Vec::new();
+    let mut outside_sh = region.valid_shapes;
+    for sidx in overlap_sh.iter_ones() {
+        outside_sh.clear(sidx);
+    }
+    if !outside_sh.is_empty() {
+        if let Some(st_out) = build_state_with_explicit_pins(root, ctx, outside_sh, &r_pe, &r_pw) {
+            if count_layouts(&st_out, ctx) > 0 {
+                out.push(st_out);
+            }
+        }
+    }
+
+    let mut cur_pe = r_pe;
+    let mut cur_pw = r_pw;
+    for s in 0..4 {
+        let mut add_e = s_pe[s] & !cur_pe[s] & !cur_pw[s];
+        while add_e != 0 {
+            let bit = add_e & add_e.wrapping_neg();
+            add_e &= !bit;
+            let mut opp_pw = cur_pw;
+            opp_pw[s] |= bit;
+            if let Some(st_opp) =
+                build_state_with_explicit_pins(root, ctx, overlap_sh, &cur_pe, &opp_pw)
+            {
+                if count_layouts(&st_opp, ctx) > 0 {
+                    out.push(st_opp);
+                }
+            }
+            cur_pe[s] |= bit;
+        }
+        let mut add_w = s_pw[s] & !cur_pe[s] & !cur_pw[s];
+        while add_w != 0 {
+            let bit = add_w & add_w.wrapping_neg();
+            add_w &= !bit;
+            let mut opp_pe = cur_pe;
+            opp_pe[s] |= bit;
+            if let Some(st_opp) =
+                build_state_with_explicit_pins(root, ctx, overlap_sh, &opp_pe, &cur_pw)
+            {
+                if count_layouts(&st_opp, ctx) > 0 {
+                    out.push(st_opp);
+                }
+            }
+            cur_pw[s] |= bit;
+        }
+    }
+    out
+}
+
+/// Subtract all states in `subs` from `regions`, returning an exact pairwise-disjoint partition
+/// of `(⋃ regions) \ (⋃ subs)`.
+fn subtract_states_from_regions(
+    root: &State,
+    ctx: &RootContext,
+    regions: Vec<State>,
+    subs: &[State],
+) -> Vec<State> {
+    let mut cur = regions;
+    for sub in subs {
+        if cur.is_empty() {
+            break;
+        }
+        let mut next = Vec::with_capacity(cur.len());
+        for r in cur {
+            next.extend(subtract_state_from_region(root, ctx, &r, sub));
+        }
+        cur = next;
+    }
+    cur
+}
+
+/// Compress a slice of states by merging states with identical explicit pins relative to `root`
+/// and coalescing 1-card flipped siblings `(pe | c, pw)` + `(pe, pw | c)` on identical shapes.
+fn compress_states_by_pins(root: &State, ctx: &RootContext, states: &[State]) -> Vec<State> {
+    let mut by_pin: HashMap<([SuitMask; 4], [SuitMask; 4]), State> = HashMap::new();
+    for &st in states {
+        let key = explicit_pins_relative_to_root(&st, root, ctx);
+        by_pin
+            .entry(key)
+            .and_modify(|acc| *acc = merge_same_explicit_pin_states(acc, &st, ctx))
+            .or_insert(st);
+    }
+    let mut out: Vec<State> = by_pin.into_values().collect();
+    out.sort_by_key(|st| {
+        let (pe, pw) = explicit_pins_relative_to_root(st, root, ctx);
+        let pcnt: u32 = (0..4)
+            .map(|s| pe[s].count_ones() + pw[s].count_ones())
+            .sum();
+        (pcnt, std::cmp::Reverse(count_layouts(st, ctx)))
+    });
+    out
+}
+
+/// Insert a proven-disjoint, proven-mergeable `new_st` into `combo`, coalescing identical-pin
+/// states and rebuilding exact `layouts`, `prob_pct`, and `clauses`.
+fn insert_merged_state_into_combo(
+    root: &State,
+    ctx: &RootContext,
+    total_layouts: u128,
+    combo: &mut SingleDummyCombination,
+    new_st: State,
+) {
+    use crate::dominance::{coalesce_flat_clauses, FlatClause};
+    let mut states = combo.states.clone();
+    states.push(new_st);
+    let compressed = compress_states_by_pins(root, ctx, &states);
+    let new_layouts: u128 = compressed.iter().map(|st| count_layouts(st, ctx)).sum();
+    let all_clubs = ((1u32 << (ctx.opp_counts[3] + 1)) - 1) as u16;
+    let mut clauses = Vec::new();
+    for st in &compressed {
+        let (pe, pw) = explicit_pins_relative_to_root(st, root, ctx);
+        for sidx in st.valid_shapes.iter_ones() {
+            let sh = ctx.shapes[sidx];
+            clauses.push(FlatClause {
+                suit_masks: [1u16 << sh[0], 1u16 << sh[1], 1u16 << sh[2], all_clubs],
+                card_east: pe,
+                card_west: pw,
+            });
+        }
+    }
+    combo.states = compressed;
+    combo.layouts = new_layouts;
+    combo.prob_pct = if total_layouts == 0 {
+        0.0
+    } else {
+        (new_layouts as f64 / total_layouts as f64) * 100.0
+    };
+    combo.clauses = coalesce_flat_clauses(clauses);
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct ResidualQueueItem {
+    /// Priority tier:
+    /// 2 = known DD-live witness after `first_lead` (merge/split first!)
+    /// 1 = untested residual region
+    /// 0 = all sampled witnesses failed DD or conflicted (certify unmergeable!)
+    tier: u8,
+    weight: u128,
+    seq: u32,
+    state: State,
+}
+
+impl Ord for ResidualQueueItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.tier
+            .cmp(&other.tier)
+            .then_with(|| self.weight.cmp(&other.weight))
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+impl PartialOrd for ResidualQueueItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Returns `true` iff two explicit-pin specifications `(pe1, pw1)` and `(pe2, pw2)` contradict
 /// on at least one card (i.e., are guaranteed 100% disjoint on concrete layouts even on the same shape).
 #[inline]
@@ -15998,7 +16499,7 @@ where
     F: FnMut(&SymbolicSuitPlayResult, bool, &str),
 {
     use crate::dominance::{
-        can_ever_make_fast, can_ever_make_fast_with_tt, coalesce_flat_clauses,
+        can_ever_make_fast, coalesce_flat_clauses,
         enumerate_concrete_layouts_exact, sample_diverse_witnesses, split_dd_region_guided,
         FlatClause,
     };
@@ -16273,7 +16774,7 @@ where
                     }
                 }
             } else {
-                let (can_ever, ab) = can_ever_make_fast_with_tt(
+                let (can_ever, ab) = crate::dominance::can_ever_make_fast_with_tt(
                     &st,
                     ctx,
                     target,
@@ -17228,6 +17729,11 @@ pub enum AnytimeSuitPlayPhase {
     ParetoDp,
     FailureLeafSplitting,
     UncoveredExtension,
+    /// Exhaustive Residual Closure (`Merge-or-Prove-Unmergeable`): partitions `root \ best_combination`
+    /// so every uncovered layout is either merged into `best_combination` (via full minimax
+    /// `can_make_union`, unlocking fallback-suit lines like `♦K in East`) OR proven DD-dead /
+    /// unmergeable with `best_combination`'s opening lead.
+    ResidualClosure,
     Done,
 }
 
@@ -17296,6 +17802,12 @@ pub struct AnytimeSuitPlaySnapshot {
     pub dd_dead_pct: f64,
     pub dd_unknown_pct: f64,
     pub regions_count: usize,
+    /// Layouts proven DD-dead or unmergeable with `best_combination`'s opening line.
+    pub residual_unmergeable_layouts: u128,
+    /// Layouts still unresolved in `root \ (best_combination ∪ residual_unmergeable)`.
+    pub residual_unknown_layouts: u128,
+    pub residual_unmergeable_pct: f64,
+    pub residual_unknown_pct: f64,
     pub best_combination: SingleDummyCombination,
     pub alt_combinations: Vec<SingleDummyCombination>,
 }
@@ -17357,6 +17869,17 @@ pub struct AnytimeSymbolicSuitPlay<'a> {
     /// `Partitioning` in `U = All \ (Covered_SD ∪ Dead_DD)`, used for causal pin extraction.
     uncovered_live_witnesses: Vec<(usize, [SuitMask; 4], [SuitMask; 4])>,
 
+    // Persistent Residual Closure state (`Merge-or-Prove-Unmergeable` for `best_combination`)
+    res_lead: Option<Card>,
+    res_tracked_layouts: u128,
+    res_heap: std::collections::BinaryHeap<ResidualQueueItem>,
+    res_dead_heap: std::collections::BinaryHeap<ResidualQueueItem>,
+    res_seq: u32,
+    res_unmergeable_layouts: u128,
+    res_unknown_layouts: u128,
+    res_solver: Solver,
+    res_strategy: Option<Strategy>,
+
     // Monotonic best results
     best_combination: SingleDummyCombination,
     alt_combinations: Vec<SingleDummyCombination>,
@@ -17385,6 +17908,12 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
         });
         let dd_solver_concrete = DdSolver::new(cfg.tt_mb.clamp(4, 16));
         let dead_tt = crate::tt::TranspositionTable::new_mb(cfg.tt_mb.clamp(4, 16));
+        let res_solver = Solver::new(SolveConfig {
+            tt_mb: cfg.tt_mb,
+            max_nodes: Some(cfg.initial_leaf_budget.max(300_000)),
+            use_quick_tricks: true,
+            use_dd_upper_bound: true,
+        });
         let phase = if total_layouts == 0 {
             AnytimeSuitPlayPhase::Done
         } else {
@@ -17426,6 +17955,15 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
             last_ext_regions_len: 0,
             last_ext_alt_best: HashMap::new(),
             uncovered_live_witnesses: Vec::new(),
+            res_lead: None,
+            res_tracked_layouts: 0,
+            res_heap: std::collections::BinaryHeap::new(),
+            res_dead_heap: std::collections::BinaryHeap::new(),
+            res_seq: 0,
+            res_unmergeable_layouts: 0,
+            res_unknown_layouts: total_layouts,
+            res_solver,
+            res_strategy: None,
             best_combination: empty_combo,
             alt_combinations: Vec::new(),
         }
@@ -17466,6 +18004,32 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
             dd_dead_pct: pct(self.dd_dead_layouts),
             dd_unknown_pct: pct(eff_dd_unk),
             regions_count: self.regions.len(),
+            residual_unmergeable_layouts: self.res_unmergeable_layouts,
+            residual_unknown_layouts: if self.res_lead.is_some()
+                && self.res_lead == self.best_combination.leads.first().copied()
+            {
+                self.total_layouts.saturating_sub(
+                    self.best_combination
+                        .layouts
+                        .saturating_add(self.res_unmergeable_layouts),
+                )
+            } else {
+                self.total_layouts
+                    .saturating_sub(self.best_combination.layouts)
+            },
+            residual_unmergeable_pct: pct(self.res_unmergeable_layouts),
+            residual_unknown_pct: pct(if self.res_lead.is_some()
+                && self.res_lead == self.best_combination.leads.first().copied()
+            {
+                self.total_layouts.saturating_sub(
+                    self.best_combination
+                        .layouts
+                        .saturating_add(self.res_unmergeable_layouts),
+                )
+            } else {
+                self.total_layouts
+                    .saturating_sub(self.best_combination.layouts)
+            }),
             best_combination: self.best_combination.clone(),
             alt_combinations: self.alt_combinations.clone(),
         }
@@ -17583,7 +18147,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                 // Stage 0b: Root 0% DD-dead early exit (only if no concrete witness won).
                 if !init_win_witness && init_loss_witness {
                     let dead_b = self.cur_dd_dead_budget.max(250_000);
-                    let (can_ever, ab) = can_ever_make_fast_with_tt(
+                    let (can_ever, ab) = crate::dominance::can_ever_make_fast_with_tt(
                         &self.root,
                         self.ctx,
                         self.target,
@@ -17944,7 +18508,7 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                     }
 
                     if win_witness.is_none() && loss_witness.is_some() {
-                        let (can_ever, ab) = can_ever_make_fast_with_tt(
+                        let (can_ever, ab) = crate::dominance::can_ever_make_fast_with_tt(
                             &st,
                             self.ctx,
                             self.target,
@@ -18494,6 +19058,565 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                         }
                         deduped.truncate(4);
                         self.alt_combinations = deduped;
+                    }
+                }
+
+                if self.best_combination.layouts >= self.total_layouts {
+                    self.phase = AnytimeSuitPlayPhase::Done;
+                    return true;
+                }
+                self.phase = AnytimeSuitPlayPhase::ResidualClosure;
+                true
+            }
+
+            AnytimeSuitPlayPhase::ResidualClosure => {
+                // Exhaustive Residual Closure (`Merge-or-Prove-Unmergeable`):
+                // Tracks an exact disjoint partition of `root \ best_combination` so every
+                // uncovered region is either merged into `best_combination` (via full minimax
+                // `can_make_union`, discovering fallback-suit lines like `♦K in East`) OR
+                // proven DD-dead / unmergeable with `best_combination`'s opening lead.
+                let first_lead_opt = if self.root.current_player().is_declarer_side() {
+                    self.best_combination.leads.first().copied()
+                } else {
+                    None
+                };
+                let dd_complete_rc = self.dd_heap.is_empty()
+                    && self.dead_heap.is_empty()
+                    && self.deferred_win_candidates.is_empty();
+                let ready_for_closure = self.best_combination.layouts > 0
+                    && self.best_combination.layouts < self.total_layouts
+                    && first_lead_opt.is_some()
+                    && (dd_complete_rc
+                        || (self.rounds_completed >= 1 && self.best_combination.prob_pct >= 1.0));
+                if ready_for_closure {
+                    let first_lead = first_lead_opt.unwrap();
+                    let root_after_opt = self.root.apply_move(self.ctx, first_lead);
+                    if let Some(root_after) = root_after_opt {
+                        // 1. Sync `res_heap` / `res_dead_heap` with `best_combination` (exact complement `root \ L`).
+                        if self.res_lead != Some(first_lead) {
+                            self.res_lead = Some(first_lead);
+                            self.res_heap.clear();
+                            self.res_dead_heap.clear();
+                            self.res_unmergeable_layouts = 0;
+                            self.res_seq = 0;
+                            self.res_strategy = None;
+                            self.res_solver.clear_move_ordering();
+                            let comp = subtract_states_from_regions(
+                                &self.root,
+                                self.ctx,
+                                vec![self.root],
+                                &self.best_combination.states,
+                            );
+                            let mut unk_sum = 0u128;
+                            for st in comp {
+                                let w = count_layouts(&st, self.ctx);
+                                if w > 0 {
+                                    unk_sum += w;
+                                    self.res_heap.push(ResidualQueueItem {
+                                        tier: 1,
+                                        weight: w,
+                                        seq: self.res_seq,
+                                        state: st,
+                                    });
+                                    self.res_seq += 1;
+                                }
+                            }
+                            self.res_unknown_layouts = unk_sum;
+                            self.res_tracked_layouts = self.best_combination.layouts;
+                            // Fast warm-up of `res_solver.hint_tt` on `state[0]` (~50ms) and extract
+                            // depth-bounded partial `Strategy` `S` (<5ms) for strategy-locked pruning!
+                            if let Some(s0_after) = self
+                                .best_combination
+                                .states
+                                .first()
+                                .and_then(|s| s.apply_move(self.ctx, first_lead))
+                            {
+                                self.res_solver.reset_search_limits(Some(150_000));
+                                let _ = self.res_solver.can_make(&s0_after, self.ctx, self.target);
+                            }
+                            self.res_strategy = Some(extract_partial_strategy_from_hints(
+                                &self.best_combination.states,
+                                self.ctx,
+                                self.target,
+                                &self.res_solver,
+                                Some(first_lead),
+                                10,
+                            ));
+                        } else if self.best_combination.layouts > self.res_tracked_layouts {
+                            let mut old_items: Vec<ResidualQueueItem> =
+                                std::mem::take(&mut self.res_heap).into_vec();
+                            old_items.extend(std::mem::take(&mut self.res_dead_heap).into_vec());
+                            let mut unk_sum = 0u128;
+                            for it in old_items {
+                                let pieces = subtract_states_from_regions(
+                                    &self.root,
+                                    self.ctx,
+                                    vec![it.state],
+                                    &self.best_combination.states,
+                                );
+                                for st in pieces {
+                                    let w = count_layouts(&st, self.ctx);
+                                    if w > 0 {
+                                        unk_sum += w;
+                                        let item = ResidualQueueItem {
+                                            tier: it.tier,
+                                            weight: w,
+                                            seq: self.res_seq,
+                                            state: st,
+                                        };
+                                        self.res_seq += 1;
+                                        if it.tier == 0 {
+                                            self.res_dead_heap.push(item);
+                                        } else {
+                                            self.res_heap.push(item);
+                                        }
+                                    }
+                                }
+                            }
+                            self.res_unknown_layouts = unk_sum;
+                            self.res_tracked_layouts = self.best_combination.layouts;
+                        }
+
+                        // 2. Bounded residual closure step (4s..8s per round; persistent across rounds!).
+                        //    Interleave 1 `res_dead_heap` pop every 3 `res_heap` pops so `Unm`
+                        //    (proven unmergeable) climbs alongside `SD` (merged)!
+                        let closure_secs = (4 + self.rounds_completed as u64).min(8);
+                        let closure_deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(closure_secs);
+                        let filter_b = 40_000u64;
+                        let single_b = 150_000u64;
+                        let merge_b = self.cur_leaf_budget.clamp(250_000, 600_000);
+                        let dead_b = self.cur_dd_dead_budget.clamp(80_000, 250_000);
+                        let mut deferred_res: Vec<ResidualQueueItem> = Vec::new();
+                        let mut pops_cnt = 0u32;
+
+                        while !self.res_heap.is_empty() || !self.res_dead_heap.is_empty() {
+                            if std::time::Instant::now() >= closure_deadline {
+                                break;
+                            }
+                            let pop_dead = (pops_cnt % 4 == 3 && !self.res_dead_heap.is_empty())
+                                || self.res_heap.is_empty();
+                            let Some(it) = (if pop_dead {
+                                self.res_dead_heap.pop()
+                            } else {
+                                self.res_heap.pop()
+                            }) else {
+                                break;
+                            };
+                            pops_cnt += 1;
+                            let r_st = it.state;
+                            let w = it.weight;
+                            let Some(r_after) = r_st.apply_move(self.ctx, first_lead) else {
+                                self.res_unmergeable_layouts += w;
+                                self.res_unknown_layouts =
+                                    self.res_unknown_layouts.saturating_sub(w);
+                                continue;
+                            };
+
+                            // Build compact `trial_after = compress(L_after ∪ {r_after})`.
+                            let mut l_after: Vec<State> = self
+                                .best_combination
+                                .states
+                                .iter()
+                                .filter_map(|s| s.apply_move(self.ctx, first_lead))
+                                .collect();
+                            l_after.push(r_after);
+                            let trial_after =
+                                compress_states_by_pins(&root_after, self.ctx, &l_after);
+
+                            // Step A: Fast merge via warm `res_solver.hint_tt` (microseconds!).
+                            if can_make_union_following_hints(
+                                &trial_after,
+                                self.ctx,
+                                self.target,
+                                &mut self.res_solver,
+                                filter_b,
+                            ) {
+                                insert_merged_state_into_combo(
+                                    &self.root,
+                                    self.ctx,
+                                    self.total_layouts,
+                                    &mut self.best_combination,
+                                    r_st,
+                                );
+                                self.res_unknown_layouts =
+                                    self.res_unknown_layouts.saturating_sub(w);
+                                self.res_tracked_layouts = self.best_combination.layouts;
+                                continue;
+                            }
+
+                            // Atomic concrete layout: exact merge or exact unmergeable!
+                            if r_after.floating == [0; 4] {
+                                match can_make_union(
+                                    &trial_after,
+                                    self.ctx,
+                                    self.target,
+                                    &mut self.res_solver,
+                                    merge_b,
+                                ) {
+                                    Some(true) => {
+                                        insert_merged_state_into_combo(
+                                            &self.root,
+                                            self.ctx,
+                                            self.total_layouts,
+                                            &mut self.best_combination,
+                                            r_st,
+                                        );
+                                        self.res_unknown_layouts =
+                                            self.res_unknown_layouts.saturating_sub(w);
+                                        self.res_tracked_layouts = self.best_combination.layouts;
+                                    }
+                                    Some(false) => {
+                                        self.res_unmergeable_layouts += w;
+                                        self.res_unknown_layouts =
+                                            self.res_unknown_layouts.saturating_sub(w);
+                                    }
+                                    None => {
+                                        deferred_res.push(it);
+                                    }
+                                }
+                                continue;
+                            }
+
+                            // Step B: Sample up to 6 concrete witnesses in `r_after` (~2ms).
+                            let mut win_w: Option<[SuitMask; 4]> = None;
+                            let mut loss_w: Option<[SuitMask; 4]> = None;
+                            let mut win_pair: Option<([SuitMask; 4], [SuitMask; 4])> = None;
+                            let mut w_def_hint: Option<Card> = None;
+                            for (ew, ww) in sample_diverse_witnesses(&r_after, self.ctx, 6) {
+                                let dd = DdState::from_concrete(&r_after, self.ctx, ew, ww);
+                                self.dd_solver_concrete.reset_search_limits(Some(100_000));
+                                let (w_ok, w_mv, _) =
+                                    self.dd_solver_concrete.can_make_full(&dd, self.target);
+                                if !self.dd_solver_concrete.aborted() {
+                                    if w_ok {
+                                        if win_w.is_none() {
+                                            win_w = Some(ew);
+                                            win_pair = Some((ew, ww));
+                                        }
+                                    } else if loss_w.is_none() {
+                                        loss_w = Some(ew);
+                                        if !r_after.current_player().is_declarer_side() {
+                                            w_def_hint = w_mv;
+                                        }
+                                    }
+                                    if win_w.is_some() && loss_w.is_some() {
+                                        break;
+                                    }
+                                }
+                            }
+
+                            // Step C: All sampled witnesses failed DD after `first_lead` → prove unmergeable
+                            // using strategy-locked `can_strategy_extension_ever_win` (falls back to
+                            // `can_ever_make_fast_with_tt` on `Strategy::Unexplored`!).
+                            if win_w.is_none() && loss_w.is_some() {
+                                let n_sh = r_after.valid_shapes.count_ones();
+                                let n_fl: u32 =
+                                    r_after.floating.iter().map(|m| m.count_ones()).sum();
+                                if n_sh <= 16 || n_fl <= 16 {
+                                    let ever_win = if let Some(ref strat) = self.res_strategy {
+                                        can_strategy_extension_ever_win(
+                                            strat,
+                                            &r_st,
+                                            self.ctx,
+                                            self.target,
+                                            dead_b,
+                                            &mut self.dd_solver_concrete,
+                                            &mut self.dead_tt,
+                                        )
+                                    } else {
+                                        let (ce, ab) = can_ever_make_fast_with_tt(
+                                            &r_after,
+                                            self.ctx,
+                                            self.target,
+                                            dead_b,
+                                            &mut self.dd_solver_concrete,
+                                            &mut self.dead_tt,
+                                            w_def_hint,
+                                        );
+                                        ab || ce
+                                    };
+                                    if !ever_win {
+                                        self.res_unmergeable_layouts += w;
+                                        self.res_unknown_layouts =
+                                            self.res_unknown_layouts.saturating_sub(w);
+                                        continue;
+                                    }
+                                }
+                                // Too big or aborted: split cleanly into `res_dead_heap` (tier 0).
+                                if let Some((_, left, right)) =
+                                    split_dd_region_guided(&r_st, self.ctx, None)
+                                {
+                                    let wl = count_layouts(&left, self.ctx);
+                                    let wr = count_layouts(&right, self.ctx);
+                                    if wl > 0 && wr > 0 && wl + wr == w {
+                                        self.res_dead_heap.push(ResidualQueueItem {
+                                            tier: 0,
+                                            weight: wl,
+                                            seq: self.res_seq,
+                                            state: left,
+                                        });
+                                        self.res_seq += 1;
+                                        self.res_dead_heap.push(ResidualQueueItem {
+                                            tier: 0,
+                                            weight: wr,
+                                            seq: self.res_seq,
+                                            state: right,
+                                        });
+                                        self.res_seq += 1;
+                                        continue;
+                                    }
+                                }
+                                deferred_res.push(it);
+                                continue;
+                            }
+
+                            // Step D: All sampled witnesses won DD after `first_lead`.
+                            // First verify `r_after` is individually SD-makeable (1-state, fast!)
+                            // before running multi-state `can_make_union`!
+                            if loss_w.is_none() && win_w.is_some() {
+                                self.res_solver.reset_search_limits(Some(single_b));
+                                let (r_ok, _) =
+                                    self.res_solver.can_make(&r_after, self.ctx, self.target);
+                                if !self.res_solver.aborted() && !r_ok {
+                                    // `r_after` is NOT individually SD-makeable whole → cannot merge
+                                    // whole! Split immediately without wasting `can_make_union`.
+                                    if let Some((_, left, right)) =
+                                        split_dd_region_guided(&r_st, self.ctx, None)
+                                    {
+                                        let wl = count_layouts(&left, self.ctx);
+                                        let wr = count_layouts(&right, self.ctx);
+                                        if wl > 0 && wr > 0 && wl + wr == w {
+                                            self.res_heap.push(ResidualQueueItem {
+                                                tier: 2,
+                                                weight: wl,
+                                                seq: self.res_seq,
+                                                state: left,
+                                            });
+                                            self.res_seq += 1;
+                                            self.res_heap.push(ResidualQueueItem {
+                                                tier: 2,
+                                                weight: wr,
+                                                seq: self.res_seq,
+                                                state: right,
+                                            });
+                                            self.res_seq += 1;
+                                            continue;
+                                        }
+                                    }
+                                    deferred_res.push(it);
+                                    continue;
+                                }
+                                match can_make_union(
+                                    &trial_after,
+                                    self.ctx,
+                                    self.target,
+                                    &mut self.res_solver,
+                                    merge_b,
+                                ) {
+                                    Some(true) => {
+                                        insert_merged_state_into_combo(
+                                            &self.root,
+                                            self.ctx,
+                                            self.total_layouts,
+                                            &mut self.best_combination,
+                                            r_st,
+                                        );
+                                        self.res_unknown_layouts =
+                                            self.res_unknown_layouts.saturating_sub(w);
+                                        self.res_tracked_layouts = self.best_combination.layouts;
+                                        continue;
+                                    }
+                                    Some(false) => {
+                                        // Proven unmergeable whole! First test if `res_strategy` (with
+                                        // DD fallback on `Unexplored`) can handle ANY layout in `r_st`:
+                                        if let Some(ref strat) = self.res_strategy {
+                                            if !can_strategy_extension_ever_win(
+                                                strat,
+                                                &r_st,
+                                                self.ctx,
+                                                self.target,
+                                                dead_b,
+                                                &mut self.dd_solver_concrete,
+                                                &mut self.dead_tt,
+                                            ) {
+                                                self.res_unmergeable_layouts += w;
+                                                self.res_unknown_layouts =
+                                                    self.res_unknown_layouts.saturating_sub(w);
+                                                continue;
+                                            }
+                                        }
+                                        // Otherwise check if 1 concrete witness merges to decide
+                                        // priority tier when splitting.
+                                        let mut child_tier = 0u8;
+                                        if let Some((ew0, ww0)) = win_pair {
+                                            let orig_sh = [
+                                                ew0[0].count_ones() as u8 + r_after.played_e[0],
+                                                ew0[1].count_ones() as u8 + r_after.played_e[1],
+                                                ew0[2].count_ones() as u8 + r_after.played_e[2],
+                                                ew0[3].count_ones() as u8 + r_after.played_e[3],
+                                            ];
+                                            if let Ok(sidx) = self.ctx.shapes.binary_search(&orig_sh)
+                                            {
+                                                let mut one_sh = ShapeSet::EMPTY;
+                                                one_sh.set(sidx);
+                                                let mut c_pe = [0u16; 4];
+                                                let mut c_pw = [0u16; 4];
+                                                for s in 0..4 {
+                                                    c_pe[s] = ew0[s] & root_after.floating[s];
+                                                    c_pw[s] = ww0[s] & root_after.floating[s];
+                                                }
+                                                if let Some(conc_after) =
+                                                    build_state_with_explicit_pins(
+                                                        &root_after,
+                                                        self.ctx,
+                                                        one_sh,
+                                                        &c_pe,
+                                                        &c_pw,
+                                                    )
+                                                {
+                                                    let mut l_conc: Vec<State> = self
+                                                        .best_combination
+                                                        .states
+                                                        .iter()
+                                                        .filter_map(|s| {
+                                                            s.apply_move(self.ctx, first_lead)
+                                                        })
+                                                        .collect();
+                                                    l_conc.push(conc_after);
+                                                    let l_conc_c = compress_states_by_pins(
+                                                        &root_after,
+                                                        self.ctx,
+                                                        &l_conc,
+                                                    );
+                                                    if can_make_union(
+                                                        &l_conc_c,
+                                                        self.ctx,
+                                                        self.target,
+                                                        &mut self.res_solver,
+                                                        merge_b.min(300_000),
+                                                    ) == Some(true)
+                                                    {
+                                                        child_tier = 2;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some((_, left, right)) =
+                                            split_dd_region_guided(&r_st, self.ctx, None)
+                                        {
+                                            let wl = count_layouts(&left, self.ctx);
+                                            let wr = count_layouts(&right, self.ctx);
+                                            if wl > 0 && wr > 0 && wl + wr == w {
+                                                let l_it = ResidualQueueItem {
+                                                    tier: child_tier,
+                                                    weight: wl,
+                                                    seq: self.res_seq,
+                                                    state: left,
+                                                };
+                                                self.res_seq += 1;
+                                                let r_it = ResidualQueueItem {
+                                                    tier: child_tier,
+                                                    weight: wr,
+                                                    seq: self.res_seq,
+                                                    state: right,
+                                                };
+                                                self.res_seq += 1;
+                                                if child_tier == 0 {
+                                                    self.res_dead_heap.push(l_it);
+                                                    self.res_dead_heap.push(r_it);
+                                                } else {
+                                                    self.res_heap.push(l_it);
+                                                    self.res_heap.push(r_it);
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                        deferred_res.push(it);
+                                        continue;
+                                    }
+                                    None => {
+                                        if let Some((_, left, right)) =
+                                            split_dd_region_guided(&r_st, self.ctx, None)
+                                        {
+                                            let wl = count_layouts(&left, self.ctx);
+                                            let wr = count_layouts(&right, self.ctx);
+                                            if wl > 0 && wr > 0 && wl + wr == w {
+                                                self.res_heap.push(ResidualQueueItem {
+                                                    tier: 2,
+                                                    weight: wl,
+                                                    seq: self.res_seq,
+                                                    state: left,
+                                                });
+                                                self.res_seq += 1;
+                                                self.res_heap.push(ResidualQueueItem {
+                                                    tier: 2,
+                                                    weight: wr,
+                                                    seq: self.res_seq,
+                                                    state: right,
+                                                });
+                                                self.res_seq += 1;
+                                                continue;
+                                            }
+                                        }
+                                        deferred_res.push(it);
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            // Step E: Mixed region (`win_w` + `loss_w`) → witness-guided split!
+                            let guided = match (&win_w, &loss_w) {
+                                (Some(we), Some(le)) => Some((we, le)),
+                                _ => None,
+                            };
+                            if let Some((pred, left, right)) =
+                                split_dd_region_guided(&r_st, self.ctx, guided)
+                            {
+                                let wl = count_layouts(&left, self.ctx);
+                                let wr = count_layouts(&right, self.ctx);
+                                if wl > 0 && wr > 0 && wl + wr == w {
+                                    let (l_tier, r_tier) = if let Some(we) = win_w {
+                                        let orig_l = [
+                                            we[0].count_ones() as u8 + r_st.played_e[0],
+                                            we[1].count_ones() as u8 + r_st.played_e[1],
+                                            we[2].count_ones() as u8 + r_st.played_e[2],
+                                            we[3].count_ones() as u8 + r_st.played_e[3],
+                                        ];
+                                        if pred.eval(&orig_l, &we) {
+                                            (2u8, 1u8)
+                                        } else {
+                                            (1u8, 2u8)
+                                        }
+                                    } else {
+                                        (1u8, 1u8)
+                                    };
+                                    self.res_heap.push(ResidualQueueItem {
+                                        tier: l_tier,
+                                        weight: wl,
+                                        seq: self.res_seq,
+                                        state: left,
+                                    });
+                                    self.res_seq += 1;
+                                    self.res_heap.push(ResidualQueueItem {
+                                        tier: r_tier,
+                                        weight: wr,
+                                        seq: self.res_seq,
+                                        state: right,
+                                    });
+                                    self.res_seq += 1;
+                                    continue;
+                                }
+                            }
+                            deferred_res.push(it);
+                        }
+                        for it in deferred_res {
+                            if it.tier == 0 {
+                                self.res_dead_heap.push(it);
+                            } else {
+                                self.res_heap.push(it);
+                            }
+                        }
                     }
                 }
 
@@ -20803,5 +21926,84 @@ mod tests {
             crate::dominance::can_ever_make(&st_sub, &ctx_sub, 2, 100_000),
             "can_ever_make must find the East ♠A endplay layout"
         );
+    }
+
+    #[test]
+    fn test_residual_closure_exact_partition_and_strategy_extension() {
+        // 4-card finesse / combined-chance deal where `best_combination` wins a strict subset
+        // and `ResidualClosure` must maintain exact accounting:
+        // `best_combination.layouts + residual_unmergeable_layouts + residual_unknown_layouts == total_layouts`
+        // AND `best_combination.layouts <= exact V*` (100% sound!).
+        let prob = DealProblem {
+            north: hand("AQ.32.."),
+            south: hand("43.AQ.."),
+            opp_cards: hand("KJ98.KJ98.."),
+            trump: None,
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+        let total = count_layouts(&root, &ctx);
+        let target = 3;
+        let ex = solve_exact_sd(
+            &root,
+            &ctx,
+            target,
+            &ExactSdConfig {
+                max_nodes: Some(250_000),
+                tt_mb: 2,
+            },
+        );
+        assert!(!ex.aborted);
+
+        // 1. Verify `subtract_states_from_regions` exact partition invariant on multi-card pins.
+        let sk = Card::parse("SK").unwrap();
+        let hk = Card::parse("HK").unwrap();
+        let mut pe1 = [0u16; 4];
+        pe1[sk.suit_idx()] |= sk.bit();
+        pe1[hk.suit_idx()] |= hk.bit();
+        let sub1 = build_state_with_explicit_pins(&root, &ctx, root.valid_shapes, &pe1, &[0; 4])
+            .unwrap();
+        let w_sub1 = count_layouts(&sub1, &ctx);
+        let comp = subtract_states_from_regions(&root, &ctx, vec![root], &[sub1]);
+        let w_comp: u128 = comp.iter().map(|s| count_layouts(s, &ctx)).sum();
+        assert_eq!(w_sub1 + w_comp, total, "subtract_states_from_regions must partition exactly");
+
+        // 2. Verify `AnytimeSymbolicSuitPlay` with `ResidualClosure` maintains exact invariant
+        //    and 100% soundness against exact V*.
+        let mut solver = AnytimeSymbolicSuitPlay::new(
+            &root,
+            &ctx,
+            target,
+            AnytimeSuitPlayConfig {
+                tt_mb: 2,
+                ..AnytimeSuitPlayConfig::default()
+            },
+        );
+        let mut steps = 0usize;
+        while !solver.is_done() && steps < 100 {
+            solver.step();
+            steps += 1;
+            let snap = solver.snapshot();
+            assert_eq!(
+                snap.best_combination.layouts
+                    + snap.residual_unmergeable_layouts
+                    + snap.residual_unknown_layouts,
+                total,
+                "step {}: exact residual accounting violated",
+                steps
+            );
+            assert!(
+                snap.best_combination.layouts <= ex.best_win_layouts,
+                "step {}: soundness violated ({} > {})",
+                steps,
+                snap.best_combination.layouts,
+                ex.best_win_layouts
+            );
+        }
+        assert!(solver.is_done());
+        assert_eq!(solver.snapshot().best_combination.layouts, ex.best_win_layouts);
     }
 }
