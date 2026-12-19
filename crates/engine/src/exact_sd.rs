@@ -9893,7 +9893,10 @@ fn can_make_union_inner(
         let mut moves = Vec::with_capacity(16);
         s0.legal_moves_equiv(ctx, &mut moves);
         let hint = solver.probe_strategy_hint(&s0);
-        if follow_hints_only {
+        if let Some(fc) = solver.forced_ply2_card(&s0, ctx) {
+            moves.clear();
+            moves.push(fc);
+        } else if follow_hints_only {
             if let Some(h) = hint {
                 if moves.contains(&h) {
                     moves.clear();
@@ -12209,7 +12212,7 @@ struct SymSuitPlayCtx<'a> {
     max_front: usize,
     nodes: u64,
     solver: &'a mut Solver,
-    memo: HashMap<SymSuitPlayMemoKey, Vec<(WorldBitSet, u128)>>,
+    memo: HashMap<SymSuitPlayMemoKey, (u128, Vec<(WorldBitSet, u128)>)>,
     /// Highest-weight region bitset already proven by an earlier root move.
     /// Any non-subsumed alternative cluster MUST win at least one region outside `best_covered`,
     /// so `sym_suitplay_leaf_front` prioritizes seeding from `!best_covered.contains(id)` first.
@@ -12586,6 +12589,7 @@ fn sym_suitplay_leaf_front(
 fn sym_suitplay_rec(
     active: &[(usize, State)],
     active_mask: &WorldBitSet,
+    alpha: u128,
     sp: &mut SymSuitPlayCtx<'_>,
 ) -> (Vec<(WorldBitSet, u128)>, bool) {
     if active.is_empty() || active_mask.is_empty() {
@@ -12593,6 +12597,10 @@ fn sym_suitplay_rec(
     }
     let s0 = active[0].1;
     let active_w = active_mask.weight(sp.weights);
+    // Exact Branch-and-Bound weight cutoff: even winning 100% of `active_mask` cannot beat `alpha`.
+    if active_w <= alpha {
+        return (Vec::new(), false);
+    }
     if s0.tricks_ns >= sp.target {
         return (vec![(active_mask.clone(), active_w)], false);
     }
@@ -12663,11 +12671,15 @@ fn sym_suitplay_rec(
     let active_slice: &[(usize, State)] = cur_active_owned.as_deref().unwrap_or(active);
     let cur_mask: &WorldBitSet = cur_mask_owned.as_ref().unwrap_or(active_mask);
     if active_slice.len() == 1 {
-        return sym_suitplay_rec(active_slice, cur_mask, sp);
+        return sym_suitplay_rec(active_slice, cur_mask, alpha, sp);
     }
     let cur_w = cur_mask.weight(sp.weights);
+    if cur_w <= alpha {
+        return (Vec::new(), false);
+    }
 
     // 3. Memoization lookup at trick starts (`trick_len == 0`).
+    //    A cached entry computed with threshold `cached_alpha <= alpha` is 100% valid for `alpha`.
     let mut memo_key: Option<SymSuitPlayMemoKey> = None;
     if s0.trick_len == 0 && rem >= 2 {
         let mut parts: Vec<(usize, [SuitMask; 4], [SuitMask; 4], [SuitMask; 4], ShapeSet)> =
@@ -12684,8 +12696,18 @@ fn sym_suitplay_rec(
             active_mask: cur_mask.clone(),
             parts,
         };
-        if let Some(cached) = sp.memo.get(&key) {
-            return (cached.clone(), false);
+        if let Some((cached_alpha, cached_front)) = sp.memo.get(&key) {
+            if *cached_alpha <= alpha {
+                if alpha == 0 {
+                    return (cached_front.clone(), false);
+                }
+                let filtered: Vec<(WorldBitSet, u128)> = cached_front
+                    .iter()
+                    .filter(|&&(_, w)| w > alpha)
+                    .cloned()
+                    .collect();
+                return (filtered, false);
+            }
         }
         memo_key = Some(key);
     }
@@ -12698,11 +12720,20 @@ fn sym_suitplay_rec(
         || (s0.trick_len == 0
             && s0.tricks_played.saturating_sub(sp.root_tricks_played) >= sp.max_dp_tricks)
     {
-        let (front, ab) = sym_suitplay_leaf_front(active_slice, sp);
+        let (mut front, ab) = sym_suitplay_leaf_front(active_slice, sp);
+        if alpha > 0 {
+            front.retain(|&(_, w)| w > alpha);
+        }
         if !ab {
             if let Some(k) = memo_key {
-                if sp.memo.len() < SYM_SUITPLAY_MEMO_LIMIT {
-                    sp.memo.insert(k, front.clone());
+                let should_store = sp
+                    .memo
+                    .get(&k)
+                    .map_or(sp.memo.len() < SYM_SUITPLAY_MEMO_LIMIT, |(old_a, _)| {
+                        alpha < *old_a
+                    });
+                if should_store {
+                    sp.memo.insert(k, (alpha, front.clone()));
                 }
             }
         }
@@ -12738,7 +12769,7 @@ fn sym_suitplay_rec(
             let res = vec![(cur_mask.clone(), cur_w)];
             if let Some(k) = memo_key {
                 if sp.memo.len() < SYM_SUITPLAY_MEMO_LIMIT {
-                    sp.memo.insert(k, res.clone());
+                    sp.memo.insert(k, (0, res.clone()));
                 }
             }
             return (res, false);
@@ -12771,10 +12802,10 @@ fn sym_suitplay_rec(
                     next_mask.set(id);
                 }
             }
-            if next_active.is_empty() {
+            if next_active.is_empty() || next_mask.weight(sp.weights) <= alpha {
                 continue;
             }
-            let (child_front, child_ab) = sym_suitplay_rec(&next_active, &next_mask, sp);
+            let (child_front, child_ab) = sym_suitplay_rec(&next_active, &next_mask, alpha, sp);
             if child_ab {
                 any_aborted = true;
             }
@@ -12876,6 +12907,11 @@ fn sym_suitplay_rec(
         let mut any_aborted = false;
 
         for (_, _, d) in scored_def {
+            let max_acc_w = acc_front.iter().map(|&(_, w)| w).max().unwrap_or(0);
+            if max_acc_w <= alpha {
+                acc_front.clear();
+                break;
+            }
             let mut alive_union = WorldBitSet::empty(sp.n_regions);
             for (m, _) in &acc_front {
                 alive_union.or_assign(m);
@@ -12900,11 +12936,19 @@ fn sym_suitplay_rec(
             if sub_mask.is_empty() {
                 continue;
             }
-            let (child_front, child_ab) = sym_suitplay_rec(&sub_active, &sub_mask, sp);
+            let not_d_mask =
+                WorldBitSet::empty(sp.n_regions).union_complement(&alive_union, &sub_mask);
+            let not_d_w = not_d_mask.weight(sp.weights);
+            let child_alpha = alpha.saturating_sub(not_d_w);
+            if sub_mask.weight(sp.weights) <= child_alpha {
+                acc_front.clear();
+                break;
+            }
+            let (child_front, child_ab) =
+                sym_suitplay_rec(&sub_active, &sub_mask, child_alpha, sp);
             if child_ab {
                 any_aborted = true;
             }
-            let not_d_mask = WorldBitSet::empty(sp.n_regions).union_complement(&alive_union, &sub_mask);
             if child_front.is_empty() && not_d_mask.is_empty() {
                 acc_front.clear();
                 break;
@@ -12912,15 +12956,22 @@ fn sym_suitplay_rec(
             let mut lifted: Vec<(WorldBitSet, u128)> = Vec::with_capacity(child_front.len().max(1));
             if child_front.is_empty() {
                 let nw = not_d_mask.weight(sp.weights);
-                pareto_insert_bs(&mut lifted, not_d_mask, nw);
+                if nw > alpha {
+                    pareto_insert_bs(&mut lifted, not_d_mask, nw);
+                }
             } else {
                 for (u, _) in child_front {
                     let lm = u.or(&not_d_mask);
                     let lw = lm.weight(sp.weights);
-                    pareto_insert_bs(&mut lifted, lm, lw);
+                    if lw > alpha {
+                        pareto_insert_bs(&mut lifted, lm, lw);
+                    }
                 }
             }
             acc_front = pareto_intersect_bs(&acc_front, &lifted, sp.weights, sp.max_front);
+            if alpha > 0 {
+                acc_front.retain(|&(_, w)| w > alpha);
+            }
             if acc_front.is_empty() {
                 break;
             }
@@ -12930,8 +12981,14 @@ fn sym_suitplay_rec(
 
     if !aborted {
         if let Some(k) = memo_key {
-            if sp.memo.len() < SYM_SUITPLAY_MEMO_LIMIT {
-                sp.memo.insert(k, front.clone());
+            let should_store = sp
+                .memo
+                .get(&k)
+                .map_or(sp.memo.len() < SYM_SUITPLAY_MEMO_LIMIT, |(old_a, _)| {
+                    alpha < *old_a
+                });
+            if should_store {
+                sp.memo.insert(k, (alpha, front.clone()));
             }
         }
     }
@@ -13074,7 +13131,26 @@ fn run_symbolic_suitplay_dp_with_seed(
                 if next_active.is_empty() {
                     continue;
                 }
-                let (child_front, child_ab) = sym_suitplay_rec(&next_active, &next_mask, &mut sp);
+                // Exact Branch-and-Bound root threshold: once we have >= 4 distinct opening leads
+                // in `root_front`, prune any branch that cannot even beat the 4th-best lead!
+                let root_alpha = {
+                    let mut by_lead: HashMap<Option<Card>, u128> = HashMap::new();
+                    for &(_, w, lc, _) in &root_front {
+                        let e = by_lead.entry(lc).or_insert(0);
+                        if w > *e {
+                            *e = w;
+                        }
+                    }
+                    if by_lead.len() >= 4 {
+                        let mut ws: Vec<u128> = by_lead.into_values().collect();
+                        ws.sort_unstable_by(|a, b| b.cmp(a));
+                        ws[3]
+                    } else {
+                        0
+                    }
+                };
+                let (child_front, child_ab) =
+                    sym_suitplay_rec(&next_active, &next_mask, root_alpha, &mut sp);
                 if child_ab {
                     any_aborted = true;
                     aborted_moves.push(c);
@@ -13120,7 +13196,7 @@ fn run_symbolic_suitplay_dp_with_seed(
             }
             (stripped, any_aborted)
         } else {
-            let (front, ab) = sym_suitplay_rec(&active, &full_mask, &mut sp);
+            let (front, ab) = sym_suitplay_rec(&active, &full_mask, 0, &mut sp);
             (
                 front.into_iter().map(|(m, w)| (m, w, None)).collect(),
                 ab,
@@ -13692,6 +13768,33 @@ fn extend_combination_over_uncovered_with_dead(
     tt_mb: usize,
     dead_shapes: ShapeSet,
 ) -> Option<SingleDummyCombination> {
+    extend_combination_over_uncovered_inner(
+        root,
+        ctx,
+        target,
+        total_layouts,
+        combo,
+        time_budget,
+        node_budget,
+        tt_mb,
+        dead_shapes,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_combination_over_uncovered_inner(
+    root: &State,
+    ctx: &RootContext,
+    target: u8,
+    total_layouts: u128,
+    combo: &SingleDummyCombination,
+    time_budget: Option<std::time::Duration>,
+    node_budget: u64,
+    tt_mb: usize,
+    dead_shapes: ShapeSet,
+    forced_ply2: Option<(u8, Card, Card, u8)>,
+) -> Option<SingleDummyCombination> {
     use crate::dominance::{coalesce_flat_clauses, FlatClause};
 
     if combo.states.is_empty() || combo.layouts >= total_layouts {
@@ -13758,6 +13861,9 @@ fn extend_combination_over_uncovered_with_dead(
         use_quick_tricks: true,
         use_dd_upper_bound: true,
     });
+    if let Some((f_tp, f_led, f_card, f_max_r)) = forced_ply2 {
+        solver.set_forced_ply2(f_tp, f_led, f_card, f_max_r);
+    }
     solver.reset_search_limits(Some(node_budget));
     let (ok0, _) = solver.can_make(&base_st, ctx, target);
     if solver.aborted() || !ok0 {
@@ -14644,17 +14750,80 @@ fn extend_combination_fixed_lead(
         states: states_after,
         clauses: combo.clauses.clone(),
     };
-    let ext = extend_combination_over_uncovered_with_dead(
+    // Principled 1-trick play-tree branching: when `time_budget >= 6s` (enough time for
+    // Pass 5a + 5b without starving either branch), check if 3rd hand has a genuinely distinct
+    // non-equivalent legal play (`legal_moves_equiv`) strictly beating both `first_lead` and
+    // 2nd hand's lowest follow `d_low` (e.g. `♣9` alongside `♣A` on `AK986 / T7`).
+    let mut ply2_alts: Vec<(Card, u8)> = Vec::new();
+    let enough_time_for_ply2 = time_budget.map_or(true, |d| d >= std::time::Duration::from_secs(6));
+    if enough_time_for_ply2 {
+        let mut d_moves = Vec::new();
+        root_after.legal_moves_equiv(ctx, &mut d_moves);
+        if let Some(d_low) = d_moves
+            .into_iter()
+            .filter(|c| c.suit() == first_lead.suit())
+            .min_by_key(|c| c.rank())
+        {
+            if let Some(st_ply2) = root_after.apply_move(ctx, d_low) {
+                if st_ply2.current_player().is_declarer_side() {
+                    let mut p2_moves = Vec::new();
+                    st_ply2.legal_moves_equiv(ctx, &mut p2_moves);
+                    if p2_moves.len() >= 2 {
+                        p2_moves.sort_unstable_by(|a, b| b.rank().cmp(&a.rank()));
+                        let min_rank = first_lead.rank().max(d_low.rank());
+                        for &c2 in p2_moves.iter().skip(1) {
+                            if c2.suit() == first_lead.suit() && c2.rank() > min_rank {
+                                ply2_alts.push((c2, c2.rank().saturating_sub(1)));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (base_time, alt_p2_time) = if ply2_alts.is_empty() {
+        (time_budget, None)
+    } else {
+        (
+            time_budget.map(|d| d.mul_f64(0.55)),
+            time_budget.map(|d| d.mul_f64(0.45)),
+        )
+    };
+
+    let mut best_ext = extend_combination_over_uncovered_inner(
         &root_after,
         ctx,
         target,
         total_layouts,
         &combo_after,
-        time_budget,
+        base_time,
         node_budget,
         tt_mb,
         dead_shapes,
-    )?;
+        None,
+    );
+    for (c2, max_r) in ply2_alts {
+        if let Some(cand) = extend_combination_over_uncovered_inner(
+            &root_after,
+            ctx,
+            target,
+            total_layouts,
+            &combo_after,
+            alt_p2_time,
+            node_budget,
+            tt_mb,
+            dead_shapes,
+            Some((root.tricks_played, first_lead, c2, max_r)),
+        ) {
+            let take = best_ext.as_ref().map_or(true, |b| cand.layouts > b.layouts);
+            if take {
+                best_ext = Some(cand);
+            }
+        }
+    }
+    let ext = best_ext?;
     let mut pre_states: Vec<State> = Vec::with_capacity(ext.states.len());
     for st_after in &ext.states {
         let (pe, pw) = explicit_pins_relative_to_root(st_after, &root_after, ctx);
@@ -17185,6 +17354,48 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                     let st = item.state;
                     let w = item.weight;
 
+                    // Exact subsumption shortcut: if every concrete layout in `st` is already
+                    // covered by a proven SD state in `best_combination` or `alt_combinations`,
+                    // then `st` is 100%-soundly DD-winning in 0 nodes! Certify immediately so
+                    // `Partitioning` drills straight into UNCOVERED regions instead of re-splitting
+                    // already-proven layouts (e.g. `♣3-3` on 6NT).
+                    if self.best_combination.layouts > 0 {
+                        let (st_pe, st_pw) = explicit_pins_relative_to_root(&st, &self.root, self.ctx);
+                        let mut rem_uncovered = st.valid_shapes;
+                        'cover_check: for combo in std::iter::once(&self.best_combination)
+                            .chain(self.alt_combinations.iter())
+                        {
+                            for cs in &combo.states {
+                                if rem_uncovered.and(cs.valid_shapes).is_empty() {
+                                    continue;
+                                }
+                                let (cs_pe, cs_pw) =
+                                    explicit_pins_relative_to_root(cs, &self.root, self.ctx);
+                                let pins_subsumed = (0..4).all(|s| {
+                                    (cs_pe[s] & !st_pe[s]) == 0 && (cs_pw[s] & !st_pw[s]) == 0
+                                });
+                                if pins_subsumed {
+                                    for sidx in cs.valid_shapes.iter_ones() {
+                                        rem_uncovered.clear(sidx);
+                                    }
+                                    if rem_uncovered.is_empty() {
+                                        break 'cover_check;
+                                    }
+                                }
+                            }
+                        }
+                        if rem_uncovered.is_empty() {
+                            self.dd_unknown_layouts = self.dd_unknown_layouts.saturating_sub(w);
+                            self.dd_win_layouts += w;
+                            self.pending_leaves.push(CoalescedSdBlock {
+                                state: st,
+                                clauses: vec![item.clause],
+                                layouts: w,
+                            });
+                            continue;
+                        }
+                    }
+
                     if st.floating == [0; 4] {
                         let dd = DdState::from_concrete(&st, self.ctx, st.pinned_e, st.pinned_w);
                         self.dd_solver_concrete.reset_search_limits(None);
@@ -17647,6 +17858,24 @@ impl<'a> AnytimeSymbolicSuitPlay<'a> {
                         if ext.layouts > prev_l {
                             self.best_combination = ext;
                             grew = true;
+                        }
+                    }
+                    if !grew && self.rounds_completed >= 1 && self.best_combination.leads.first().is_some() {
+                        if let Some(ext) = extend_combination_fixed_lead(
+                            &self.root,
+                            self.ctx,
+                            self.target,
+                            self.total_layouts,
+                            &self.best_combination,
+                            best_time,
+                            ext_budget,
+                            self.cfg.tt_mb,
+                            self.dead_shapes,
+                        ) {
+                            if ext.layouts > self.best_combination.layouts {
+                                self.best_combination = ext;
+                                grew = true;
+                            }
                         }
                     }
                     if !grew {

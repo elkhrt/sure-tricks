@@ -108,6 +108,11 @@ pub struct Solver {
     /// When true, restricts declarer to the single proven move in `hint_tt` whenever a legal
     /// hint exists (branching factor = 1), and never writes negative bounds to `self.tt`.
     follow_hints_only: bool,
+    /// Optional 100%-sound 1-trick ply-2 declarer restriction `(tricks_played, led_card,
+    /// forced_3rd_hand_card, max_2nd_hand_rank)`: when declarer led `led_card` on trick
+    /// `tricks_played` and 2nd hand followed in suit with rank `<= max_2nd_hand_rank`, restrict
+    /// 3rd hand to `forced_3rd_hand_card`. Used for principled 1-trick play-tree branching.
+    forced_ply2: Option<(u8, Card, Card, u8)>,
 }
 
 impl Solver {
@@ -125,6 +130,7 @@ impl Solver {
             nodes: 0,
             aborted: false,
             follow_hints_only: false,
+            forced_ply2: None,
         }
     }
 
@@ -136,6 +142,47 @@ impl Solver {
         self.killers = [[[None; 2]; 4]; 52];
         self.nodes = 0;
         self.aborted = false;
+        self.forced_ply2 = None;
+    }
+
+    /// Sets a 100%-sound ply-2 declarer move restriction and clears TT/hints so bounds remain exact.
+    pub fn set_forced_ply2(
+        &mut self,
+        tricks_played: u8,
+        led_card: Card,
+        forced_3rd_card: Card,
+        max_2nd_hand_rank: u8,
+    ) {
+        self.tt.clear();
+        self.hint_tt.fill(None);
+        self.pending_hints.clear();
+        self.forced_ply2 = Some((tricks_played, led_card, forced_3rd_card, max_2nd_hand_rank));
+    }
+
+    /// Clears any active ply-2 declarer move restriction and clears TT so bounds remain exact.
+    pub fn clear_forced_ply2(&mut self) {
+        if self.forced_ply2.is_some() {
+            self.tt.clear();
+            self.forced_ply2 = None;
+        }
+    }
+
+    /// Returns the forced ply-2 card if `self.forced_ply2` applies to `state`.
+    #[inline]
+    pub fn forced_ply2_card(&self, state: &State, ctx: &RootContext) -> Option<Card> {
+        let (f_tp, f_led, f_card, f_max_r) = self.forced_ply2?;
+        if state.current_player().is_declarer_side()
+            && state.tricks_played == f_tp
+            && state.trick_len == 2
+            && state.trick_cards[0] == f_led
+            && state.trick_cards[1].suit() == f_led.suit()
+            && state.trick_cards[1].rank() <= f_max_r
+            && state.apply_move(ctx, f_card).is_some()
+        {
+            Some(f_card)
+        } else {
+            None
+        }
     }
 
     /// Probes the shape-independent declarer strategy hint for `state`'s public board position.
@@ -567,6 +614,19 @@ impl Solver {
         let ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
         if tt_best.is_none() && player.is_declarer_side() {
             tt_best = self.hint_tt[public_strategy_hash(state)];
+        }
+        if let Some((f_tp, f_led, f_card, f_max_r)) = self.forced_ply2 {
+            if player.is_declarer_side()
+                && state.tricks_played == f_tp
+                && state.trick_len == 2
+                && state.trick_cards[0] == f_led
+                && state.trick_cards[1].suit() == f_led.suit()
+                && state.trick_cards[1].rank() <= f_max_r
+                && state.apply_move(ctx, f_card).is_some()
+            {
+                moves.clear();
+                moves.push(f_card);
+            }
         }
         if self.follow_hints_only && player.is_declarer_side() {
             if let Some(h) = self.hint_tt[public_strategy_hash(state)] {
