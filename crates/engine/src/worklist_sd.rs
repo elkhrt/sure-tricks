@@ -112,18 +112,26 @@ impl Ord for LineWorkItem {
             .iter()
             .chain(self.state.pinned_w.iter())
             .map(|m| m.count_ones())
-            .sum::<u32>()
-            .min(12);
+            .sum();
         let other_pins: u32 = other
             .state
             .pinned_e
             .iter()
             .chain(other.state.pinned_w.iter())
             .map(|m| m.count_ones())
-            .sum::<u32>()
-            .min(12);
-        let self_score = (self.weight >> self_pins).saturating_mul(self_mult) / self_units;
-        let other_score = (other.weight >> other_pins).saturating_mul(other_mult) / other_units;
+            .sum();
+        let self_score = self
+            .weight
+            .checked_shr(self_pins)
+            .unwrap_or(0)
+            .saturating_mul(self_mult)
+            / self_units;
+        let other_score = other
+            .weight
+            .checked_shr(other_pins)
+            .unwrap_or(0)
+            .saturating_mul(other_mult)
+            / other_units;
         self_score
             .cmp(&other_score)
             .then_with(|| self.tier.cmp(&other.tier))
@@ -598,6 +606,21 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }) {
                 best_fam = Some((deep, prev_b, w, pe, pw));
             }
+        }
+        // Also always include the unpinned family `([0; 4], [0; 4])` as an anytime re-sweep
+        // candidate so any small unpinned shapes (e.g. void-minor shapes) get a fast
+        // `can_make_following_hints` pass regardless of weight!
+        let unpinned_prev_b = self.lines[bi]
+            .swept_pins
+            .get(&([0; 4], [0; 4]))
+            .copied()
+            .unwrap_or(0);
+        if unpinned_prev_b != u64::MAX
+            && best_fam
+                .as_ref()
+                .map_or(true, |bf| (false, unpinned_prev_b) < (bf.0, bf.1))
+        {
+            best_fam = Some((false, unpinned_prev_b, 0, [0; 4], [0; 4]));
         }
         // Also consider any 1-pin honor family `(pe, pw)` already proven on ANY other line that
         // `bi` has not yet swept with `warm_if_miss = true` (`prev_b == 0`): 1-pin honor
