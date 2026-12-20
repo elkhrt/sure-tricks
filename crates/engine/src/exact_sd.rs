@@ -3017,38 +3017,6 @@ fn can_strategy_ever_win_inner(
     }
 }
 
-/// Strategy-extension existential oracle for `ResidualClosure`:
-/// - On committed branches of `strategy`, declarer is locked to `strategy`'s move (branching factor 1).
-/// - On `Strategy::Unexplored { .. }` (e.g. a defense response never visited in `best_combination`,
-///   or past the strategy's depth cap), falls back to the exact double-dummy existential check
-///   `can_ever_make_fast_with_tt` at that deeper post-commitment state!
-///
-/// **100% Soundness:** Returns `false` ONLY when mathematically proven that NO extension of
-/// `strategy` (even with double-dummy play on all `Unexplored` branches) can win ANY concrete
-/// layout in `state`.
-#[allow(clippy::too_many_arguments)]
-pub fn can_strategy_extension_ever_win(
-    strategy: &Strategy,
-    state: &State,
-    ctx: &RootContext,
-    target: u8,
-    node_budget: u64,
-    dd_solver: &mut DdSolver,
-    dead_tt: &mut crate::tt::TranspositionTable,
-) -> bool {
-    let (can_ever, ab, _) = crate::dominance::can_ever_make_fast_with_strategy(
-        state,
-        Some(strategy),
-        ctx,
-        target,
-        node_budget,
-        dd_solver,
-        dead_tt,
-        None,
-    );
-    ab || can_ever
-}
-
 /// Monotone Strategy-Tree Extension (`O(|R|)` — ZERO re-solving of previously proven regions!):
 ///
 /// Given a partial `Strategy` `strat` (proven to win 100% of previously merged regions `L` without
@@ -3112,68 +3080,6 @@ fn strictly_loses_to_trick_lead(state: &State, c: Card, trump: Option<Suit>) -> 
     } else {
         trump != Some(c.suit())
     }
-}
-
-/// Build a single explicit `Strategy` tree covering ALL states in `states` via sequential
-/// monotone extension (starting from `Strategy::Unexplored`, optionally locking `first_lead`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_explicit_strategy_for_states(
-    states: &[State],
-    ctx: &RootContext,
-    target: u8,
-    first_lead: Option<Card>,
-    solver: &mut Solver,
-    node_budget: u64,
-    max_plies: u8,
-) -> Option<Strategy> {
-    if states.is_empty() {
-        return None;
-    }
-    // Warm `solver.hint_tt` with a JOINT winning strategy across all `states` (after `first_lead`
-    // if given, so the search tree is 8× smaller!) so building `states[0]` follows the joint
-    // strategy instead of committing to an arbitrary tie-breaking move that conflicts with `states[1..]`.
-    if states.len() >= 2 {
-        let warm_states: Vec<State> = if let Some(c) = first_lead {
-            states.iter().filter_map(|s| s.apply_move(ctx, c)).collect()
-        } else {
-            states.to_vec()
-        };
-        if warm_states.len() == states.len() {
-            let _ = can_make_union(&warm_states, ctx, target, solver, node_budget.min(200_000));
-        }
-    }
-    // Order most-constrained (most pinned cards) states first so tight states commit the required
-    // tactical moves (e.g. finesse direction) before looser states (e.g. ♥3-3) follow them!
-    let mut order: Vec<usize> = (0..states.len()).collect();
-    order.sort_by_key(|&i| {
-        let pcnt: u32 = (0..4)
-            .map(|s| states[i].pinned_e[s].count_ones() + states[i].pinned_w[s].count_ones())
-            .sum();
-        (std::cmp::Reverse(pcnt), i)
-    });
-    let mut cur = match first_lead {
-        Some(c) if states[0].current_player().is_declarer_side() => Strategy::DeclarerPlay {
-            card: c,
-            next: Box::new(Strategy::Unexplored { reason: "root" }),
-        },
-        _ => Strategy::Unexplored { reason: "root" },
-    };
-    for idx in order {
-        let st = &states[idx];
-        match extend_strategy_for_region_depth(
-            &cur,
-            st,
-            ctx,
-            target,
-            solver,
-            node_budget,
-            max_plies,
-        ) {
-            Ok(Some(next_s)) => cur = next_s,
-            _ => return None,
-        }
-    }
-    Some(cur)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10455,6 +10361,27 @@ fn can_make_union_strict_hints(
     solver: &Solver,
     node_budget: u64,
 ) -> (bool, u64) {
+    let mut union_shapes = ShapeSet::EMPTY;
+    for s in states {
+        for w in 0..5 {
+            union_shapes.0[w] |= s.valid_shapes.0[w];
+        }
+    }
+    can_make_union_strict_hints_with_hull(states, union_shapes, ctx, target, solver, node_budget)
+}
+
+/// Decomposable O(|states|) strict fixed-strategy verifier using an explicit public `hull_shapes`
+/// (e.g. `root.valid_shapes`). Because `solver.hint_tt` is immutable and `hull_shapes` is fixed,
+/// `strict_verify(B ∪ C, hull_shapes) ⇔ strict_verify(B, hull_shapes) ∧ strict_verify(C, hull_shapes)`,
+/// allowing Phase B binary splits to verify `B` ONCE and check only `C` on each split!
+pub(crate) fn can_make_union_strict_hints_with_hull(
+    states: &[State],
+    union_shapes: ShapeSet,
+    ctx: &RootContext,
+    target: u8,
+    solver: &Solver,
+    node_budget: u64,
+) -> (bool, u64) {
     #[derive(Clone, Eq, PartialEq, Hash)]
     struct StrictKey {
         lead: Player,
@@ -10583,12 +10510,6 @@ fn can_make_union_strict_hints(
         res
     }
 
-    let mut union_shapes = ShapeSet::EMPTY;
-    for s in states {
-        for w in 0..5 {
-            union_shapes.0[w] |= s.valid_shapes.0[w];
-        }
-    }
     let mut nodes = 0u64;
     let mut memo: HashMap<StrictKey, bool> = HashMap::new();
     for st in states {

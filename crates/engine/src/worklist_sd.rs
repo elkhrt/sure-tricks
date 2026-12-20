@@ -13,21 +13,22 @@
 //!   root line `A` is proven to win all layouts `B` wins or could still win
 //!   (`Covered(B) ∪ Pending(B) ⊆ Covered(A)` and `LB(A) > LB(B)`).
 
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::count::count_layouts;
 use crate::dd::DdSolver;
-use crate::dominance::{can_ever_make_fast_with_tt_nodes, split_dd_region_guided};
+use crate::dominance::{
+    can_ever_make_fast_with_tt_nodes, can_ever_make_fast_with_vc, split_dd_region_guided,
+};
 use crate::exact_sd::{
-    build_explicit_strategy_for_states, build_state_with_explicit_pins, can_make_union,
-    can_make_union_following_hints, can_make_union_following_hints_nodes,
-    can_strategy_extension_ever_win, compress_states_by_pins,
-    explicit_pins_relative_to_root, extend_strategy_for_region, extract_line_leads,
+    build_state_with_explicit_pins, can_make_union, can_make_union_following_hints,
+    can_make_union_following_hints_nodes, can_make_union_strict_hints_with_hull,
+    compress_states_by_pins, explicit_pins_relative_to_root, extract_line_leads,
     extract_up_to_two_witnesses, generalize_merged_state, insert_merged_state_into_combo,
     subtract_combo_from_state, subtract_state_from_region, uncovered_weight_vs_combo,
     AnytimeSuitPlayConfig, AnytimeSuitPlayPhase, AnytimeSuitPlaySnapshot, SharedState,
-    SingleDummyCombination, Strategy,
+    SingleDummyCombination,
 };
 use crate::solver::{SolveConfig, Solver};
 use crate::state::{RootContext, State};
@@ -124,9 +125,6 @@ impl PartialOrd for LineWorkItem {
 struct CandidateLine {
     id: usize,
     combo: SingleDummyCombination,
-    strategy: Option<Strategy>,
-    strategy_complete: bool,
-    strategy_tried_layouts: u128,
     pending_live: BinaryHeap<LineWorkItem>,
     pending_dead: BinaryHeap<LineWorkItem>,
     pending_layouts: u128,
@@ -137,6 +135,9 @@ struct CandidateLine {
     /// Per-line strategy hint overlay: preserves this line's own proven Trick 2–12 hints across
     /// interleaved steps of other lines without wiping shared endgame hints in `solver.hint_tt`.
     hint_overlay: HashMap<usize, Card>,
+    /// Monotonic cache of `(public_path_after_first_lead, move)` proven non-viable for this
+    /// line's covered set `C` (used by anytime Lazy Viable-Move Pruning `V_C`).
+    vc_pruned_moves: HashSet<(Vec<Card>, Card)>,
 }
 
 impl CandidateLine {
@@ -240,6 +241,10 @@ pub struct WorklistSymbolicSuitPlay<'a> {
     /// Tracks `(line_a_id, pe, pw)` pairs already attempted by `try_fuse_same_lead_peer` at a
     /// given budget so we never repeat the same peer fusion at the same budget.
     fused_peer_pins: HashMap<(usize, [u16; 4], [u16; 4]), u64>,
+    /// Sound concrete DD-loss witness cache keyed by `(first_lead, shape_idx)`: a concrete
+    /// losing layout `(ew, ww)` consistent with any `(pe, pw)` proves `(first_lead, sidx, pe, pw)`
+    /// is NOT 100% SD-winnable in O(1) bitwise ops (~1ns), skipping Phase A symbolic search!
+    lead_shape_dd_losses: HashMap<(Option<Card>, usize), Vec<([SuitMask; 4], [SuitMask; 4])>>,
     strictly_pruned_count: usize,
 }
 
@@ -283,6 +288,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             lines: Vec::new(),
             next_line_id: 0,
             fused_peer_pins: HashMap::new(),
+            lead_shape_dd_losses: HashMap::new(),
             strictly_pruned_count: 0,
         }
     }
@@ -803,6 +809,22 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 .map(|l| l.steps_taken as u128)
                 .sum()
         };
+        let best_combo = best_idx.map(|bi| &self.lines[bi].combo);
+        let best_lead = best_idx.and_then(|bi| self.lines[bi].combo.leads.first().copied());
+        let novelty_bonus = |l: &CandidateLine| -> u128 {
+            let Some(bc) = best_combo else {
+                return 1;
+            };
+            if l.combo.leads.first().copied() != best_lead {
+                return 2;
+            }
+            let has_novel = l
+                .combo
+                .states
+                .iter()
+                .any(|st| uncovered_weight_vs_combo(&self.root, self.ctx, st, bc) > 0);
+            if has_novel { 2 } else { 1 }
+        };
         self.lines
             .iter()
             .enumerate()
@@ -816,8 +838,18 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     .saturating_mul(3)
                     .saturating_add(lead_steps(b.combo.leads.first().copied()))
                     .saturating_add(4);
-                let sa = a.lb().saturating_mul(10).saturating_add(a.ub()) / da;
-                let sb = b.lb().saturating_mul(10).saturating_add(b.ub()) / db;
+                let sa = a
+                    .lb()
+                    .saturating_mul(10)
+                    .saturating_add(a.ub())
+                    .saturating_mul(novelty_bonus(a))
+                    / da;
+                let sb = b
+                    .lb()
+                    .saturating_mul(10)
+                    .saturating_add(b.ub())
+                    .saturating_mul(novelty_bonus(b))
+                    / db;
                 sa.cmp(&sb)
                     .then_with(|| b.steps_taken.cmp(&a.steps_taken))
                     .then_with(|| a.ub().cmp(&b.ub()))
@@ -1548,6 +1580,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             first_lead,
             self.cfg.initial_leaf_budget.max(300_000),
         );
+        // Suppress duplicate same-lead clones: if `unpin_seed` generalized a tiny sliver back
+        // into a region already 100% covered by an existing line with the same opening lead,
+        // skip spawning a redundant copy!
+        if first_lead.is_some()
+            && self.lines.iter().any(|l| {
+                l.combo.leads.first().copied() == first_lead
+                    && uncovered_weight_vs_combo(&self.root, self.ctx, &clean_seed, &l.combo) == 0
+            })
+        {
+            return;
+        }
         let (pe, pw) = explicit_pins_relative_to_root(&clean_seed, &self.root, self.ctx);
 
         // Core-Pair Joint Hint Warming: if a sibling line sharing `first_lead` already has a
@@ -1688,9 +1731,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let mut line = CandidateLine {
             id,
             combo,
-            strategy: None,
-            strategy_complete: false,
-            strategy_tried_layouts: 0,
             pending_live: BinaryHeap::new(),
             pending_dead: BinaryHeap::new(),
             pending_layouts: 0,
@@ -1699,6 +1739,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             steps_taken: 0,
             seq: 0,
             hint_overlay: HashMap::new(),
+            vc_pruned_moves: HashSet::new(),
         };
         // Initialize exact per-shape disjoint partition of `root \ combo` (excluding known
         // `dead_shapes`) so residual steps operate on clean single-shape regions immediately!
@@ -1903,15 +1944,67 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let max_spawn_pins = 1u32.saturating_add((budget / 1_000_000) as u32);
         let allow_spawn = allow_spawn && swept_n_pins <= max_spawn_pins;
 
-        // Phase A: fast 1-shape hint filter across all uncovered shapes (~0.5ms/shape),
-        // scaling smoothly anytime when `budget` escalates past 600K.
+        // Phase A: fast concrete DD pre-filter (with O(1) cached loss lookup across all pin
+        // families!) BEFORE running 1-shape `can_make_following_hints`. Any shape with a proven
+        // concrete DD-losing layout can NEVER be 100% SD-winnable, saving millions of wasted
+        // symbolic nodes on dead/mixed shapes!
         let phase_a_b = 60_000u64.saturating_add(budget.saturating_sub(600_000) / 8);
         let mut winners: Vec<State> = Vec::new();
         let mut non_winners: Vec<(u32, u128, State, State)> = Vec::new();
+        let mut mixed_1pin_for_2pin: Vec<(u128, State, State)> = Vec::new();
         let mut win_weight = 0u128;
         let mut total_cand_weight = 0u128;
         for &(n_fl, uncov, sh_st, probe) in &cands {
             total_cand_weight = total_cand_weight.saturating_add(uncov);
+            let sidx = sh_st.valid_shapes.iter_ones().next().unwrap_or(0);
+            // 1. O(1) cached concrete DD-loss check (~1ns): does any previously discovered
+            //    DD-losing layout for `(first_lead, sidx)` satisfy `(pe, pw)`?
+            let cached_loss = self
+                .lead_shape_dd_losses
+                .get(&(first_lead, sidx))
+                .and_then(|losses| {
+                    losses.iter().copied().find(|&(ew, ww)| {
+                        (0..4).all(|s| {
+                            (ew[s] & probe.pinned_e[s]) == probe.pinned_e[s]
+                                && (ww[s] & probe.pinned_w[s]) == probe.pinned_w[s]
+                        })
+                    })
+                });
+            if cached_loss.is_some() {
+                if swept_n_pins == 1 {
+                    mixed_1pin_for_2pin.push((uncov, sh_st, probe));
+                }
+                continue;
+            }
+            // 2. Fast 2-witness concrete DD pre-filter (~0.3ms): skip symbolic Phase A on
+            //    any shape where a concrete layout loses DD, and cache the loss in O(1) across
+            //    all pin families and lines sharing `first_lead`!
+            let shared = SharedState::from_state(&probe, self.ctx);
+            let ws = extract_up_to_two_witnesses(&probe, self.ctx);
+            let mut dd_loss: Option<([SuitMask; 4], [SuitMask; 4])> = None;
+            for &(ew, ww) in &ws {
+                self.dd_concrete.reset_search_limits(Some(60_000));
+                let (ok, _) = self
+                    .dd_concrete
+                    .can_make(&shared.to_dd_state(ew, ww), self.target);
+                if !self.dd_concrete.aborted() && !ok {
+                    dd_loss = Some((ew, ww));
+                    break;
+                }
+            }
+            if let Some(lw) = dd_loss {
+                let entry = self
+                    .lead_shape_dd_losses
+                    .entry((first_lead, sidx))
+                    .or_default();
+                if entry.len() < 16 && !entry.contains(&lw) {
+                    entry.push(lw);
+                }
+                if swept_n_pins == 1 {
+                    mixed_1pin_for_2pin.push((uncov, sh_st, probe));
+                }
+                continue;
+            }
             self.solver.reset_search_limits(Some(phase_a_b));
             if self.solver.can_make_following_hints(&probe, self.ctx, self.target) {
                 winners.push(sh_st);
@@ -1941,10 +2034,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let mut found_new_warm = false;
         let mut discovered_2pins: Vec<([u16; 4], [u16; 4])> = Vec::new();
         let mut non_winners_copy_for_2pin: Vec<(u128, State, State)> = if swept_n_pins == 1 {
-            non_winners
+            let mut v: Vec<(u128, State, State)> = non_winners
                 .iter()
                 .map(|&(_, u, s, p)| (u, s, p))
-                .collect()
+                .collect();
+            v.extend(mixed_1pin_for_2pin);
+            v
         } else {
             Vec::new()
         };
@@ -2088,6 +2183,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         }
                     }
                     if let Some(lw) = dd_loss_w {
+                        if let Some(sidx) = sh_st.valid_shapes.iter_ones().next() {
+                            let entry = self
+                                .lead_shape_dd_losses
+                                .entry((first_lead, sidx))
+                                .or_default();
+                            if entry.len() < 16 && !entry.contains(&lw) {
+                                entry.push(lw);
+                            }
+                        }
                         if swept_n_pins == 1 && discovered_2pins.len() < 4 {
                             if let Some(ww0) = dd_win_w {
                                 for p2 in self.discover_causal_pins(
@@ -2234,12 +2338,30 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         }
 
         // Phase B: exact joint verification with `combo`, binary-splitting on conflict,
-        // bounded by an anytime exact-node budget `6 * budget` so fast binary splits isolate
-        // all compatible shapes while slow aborts can never hang!
+        // bounded by an anytime exact-node budget `12 * budget`.
+        // Decomposable O(|chunk|) fast path: verify `base_eff` ONCE under immutable `hint_tt`
+        // (with public `root_eff.valid_shapes` hull); while `hint_tt` is unmodified, every
+        // subsequent chunk only needs `strict_hints(&chunk_eff)` instead of re-verifying all
+        // existing states in `base_eff`!
         let mut newly_merged: Vec<State> = Vec::new();
         let mut rejected_winners: Vec<State> = Vec::new();
         let phase_b_total = budget.saturating_mul(12);
         let mut phase_b_spent = 0u64;
+        let mut base_strict_ok = if base_eff.len() >= 2 {
+            let base_c = compress_states_by_pins(&root_eff, self.ctx, &base_eff);
+            let (b_ok, b_nodes) = can_make_union_strict_hints_with_hull(
+                &base_c,
+                root_eff.valid_shapes,
+                self.ctx,
+                self.target,
+                &self.solver,
+                (budget / 2).max(50_000),
+            );
+            phase_b_spent = phase_b_spent.saturating_add(b_nodes.max(1));
+            b_ok
+        } else {
+            false
+        };
         let mut stack: Vec<Vec<State>> = vec![winners];
         while let Some(chunk) = stack.pop() {
             if phase_b_spent >= phase_b_total {
@@ -2260,41 +2382,64 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
                 continue;
             }
-            let mut trial = base_eff.clone();
-            trial.extend_from_slice(&chunk_eff);
-            let trial_c = compress_states_by_pins(&root_eff, self.ctx, &trial);
             let call_b = budget.min(phase_b_total.saturating_sub(phase_b_spent)).max(1);
-            let (hint_ok, hint_nodes) = can_make_union_following_hints_nodes(
-                &trial_c,
-                self.ctx,
-                self.target,
-                &mut self.solver,
-                call_b,
-            );
-            phase_b_spent = phase_b_spent.saturating_add(hint_nodes.max(1));
-            let ok = hint_ok
-                || (chunk.len() == 1
-                    && phase_b_spent < phase_b_total
-                    && {
-                        let rem_b = (budget / 2)
-                            .min(phase_b_total.saturating_sub(phase_b_spent))
-                            .max(1);
-                        let res = can_make_union(
-                            &trial_c,
-                            self.ctx,
-                            self.target,
-                            &mut self.solver,
-                            rem_b,
-                        );
-                        phase_b_spent = phase_b_spent.saturating_add(if res == Some(true) {
-                            (rem_b / 4).max(10_000)
-                        } else if res == Some(false) {
-                            (rem_b / 6).max(10_000)
-                        } else {
-                            rem_b
-                        });
-                        res == Some(true)
+            let mut ok = false;
+            if base_strict_ok {
+                let chunk_c = compress_states_by_pins(&root_eff, self.ctx, &chunk_eff);
+                let (c_ok, c_nodes) = can_make_union_strict_hints_with_hull(
+                    &chunk_c,
+                    root_eff.valid_shapes,
+                    self.ctx,
+                    self.target,
+                    &self.solver,
+                    call_b,
+                );
+                phase_b_spent = phase_b_spent.saturating_add(c_nodes.max(1));
+                if c_ok {
+                    ok = true;
+                }
+            }
+            if !ok && phase_b_spent < phase_b_total {
+                let mut trial = base_eff.clone();
+                trial.extend_from_slice(&chunk_eff);
+                let trial_c = compress_states_by_pins(&root_eff, self.ctx, &trial);
+                let call_b2 = budget.min(phase_b_total.saturating_sub(phase_b_spent)).max(1);
+                let (hint_ok, hint_nodes) = can_make_union_following_hints_nodes(
+                    &trial_c,
+                    self.ctx,
+                    self.target,
+                    &mut self.solver,
+                    call_b2,
+                );
+                phase_b_spent = phase_b_spent.saturating_add(hint_nodes.max(1));
+                if hint_ok {
+                    ok = true;
+                    // `can_make_union_following_hints_nodes` may have committed new hints.
+                    base_strict_ok = false;
+                } else if chunk.len() == 1 && phase_b_spent < phase_b_total {
+                    let rem_b = (budget / 2)
+                        .min(phase_b_total.saturating_sub(phase_b_spent))
+                        .max(1);
+                    let res = can_make_union(
+                        &trial_c,
+                        self.ctx,
+                        self.target,
+                        &mut self.solver,
+                        rem_b,
+                    );
+                    phase_b_spent = phase_b_spent.saturating_add(if res == Some(true) {
+                        (rem_b / 4).max(10_000)
+                    } else if res == Some(false) {
+                        (rem_b / 6).max(10_000)
+                    } else {
+                        rem_b
                     });
+                    if res == Some(true) {
+                        ok = true;
+                        base_strict_ok = false;
+                    }
+                }
+            }
             if ok {
                 base_eff.extend_from_slice(&chunk_eff);
                 for st in chunk {
@@ -2327,8 +2472,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let rejected_w: u128 = rejected_winners.iter().map(|s| count_layouts(s, self.ctx)).sum();
         if !newly_merged.is_empty() {
             self.solver.drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
-            self.lines[idx].strategy = None;
-            self.lines[idx].strategy_complete = false;
             for st in &newly_merged {
                 self.lines[idx].subtract_from_pending(&self.root, self.ctx, st);
             }
@@ -2420,54 +2563,36 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         }
     }
 
-    fn ensure_line_strategy(&mut self, idx: usize) {
-        if self.lines[idx].strategy.is_some()
-            || self.lines[idx].strategy_tried_layouts == self.lines[idx].combo.layouts
-        {
-            return;
-        }
-        self.lines[idx].strategy_tried_layouts = self.lines[idx].combo.layouts;
-        let Some(first_lead) = self.lines[idx].combo.leads.first().copied() else {
-            return;
-        };
-        let states_root = self.lines[idx].combo.states.clone();
-        if states_root.is_empty() {
-            return;
-        }
-        let comp = compress_states_by_pins(&self.root, self.ctx, &states_root);
-        let stage = (self.lines[idx].steps_taken / 16).min(20) as i32;
-        let scale = 1.25_f64.powi(stage);
-        let full_cap = (800_000.0 * scale) as u64;
-        if let Some(strat) = build_explicit_strategy_for_states(
-            &comp,
+    /// Existential (any-strategy) unmergeability oracle via Lazy Viable-Move Pruning (`V_C`):
+    /// returns `false` ONLY when mathematically proven that NO strategy winning `lines[idx].combo`
+    /// can win ANY concrete layout in `r_after`. Zero fixed depth or budget caps!
+    fn can_line_existentially_win(
+        &mut self,
+        idx: usize,
+        first_lead: Card,
+        root_after: &State,
+        r_after: &State,
+        budget: u64,
+    ) -> bool {
+        let c_after: Vec<State> = self.lines[idx]
+            .combo
+            .states
+            .iter()
+            .filter_map(|s| s.apply_move(self.ctx, first_lead))
+            .collect();
+        let c_comp = compress_states_by_pins(root_after, self.ctx, &c_after);
+        let (ce, ab, _) = can_ever_make_fast_with_vc(
+            r_after,
+            &c_comp,
             self.ctx,
             self.target,
-            Some(first_lead),
+            budget,
             &mut self.solver,
-            full_cap,
-            u8::MAX,
-        ) {
-            self.lines[idx].strategy = Some(strat);
-            self.lines[idx].strategy_complete = true;
-            return;
-        }
-        let partial_cap = (400_000.0 * scale) as u64;
-        let base_plies = 16u8.saturating_add(stage.min(8) as u8 * 2);
-        for cap_plies in [base_plies, 12, 8, 4] {
-            if let Some(strat) = build_explicit_strategy_for_states(
-                &comp[..1],
-                self.ctx,
-                self.target,
-                Some(first_lead),
-                &mut self.solver,
-                partial_cap,
-                cap_plies,
-            ) {
-                self.lines[idx].strategy = Some(strat);
-                self.lines[idx].strategy_complete = false;
-                return;
-            }
-        }
+            &mut self.dd_concrete,
+            &mut self.dead_tt,
+            &mut self.lines[idx].vc_pruned_moves,
+        );
+        ab || ce
     }
 
     fn do_line_residual_step(&mut self, idx: usize) {
@@ -2486,8 +2611,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             self.lines[idx].pending_layouts = 0;
             return;
         };
-
-        self.ensure_line_strategy(idx);
 
         // Interleave 1 dead_pending pop every 3 live pops so both LB and UB tighten.
         let use_dead = !self.lines[idx].pending_dead.is_empty()
@@ -2561,28 +2684,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             } else {
                 item.budget
             };
-            let ever_win = if let Some(ref strat) = self.lines[idx].strategy {
-                can_strategy_extension_ever_win(
-                    strat,
-                    &r_st,
-                    self.ctx,
-                    self.target,
-                    eff_dead_b,
-                    &mut self.dd_concrete,
-                    &mut self.dead_tt,
-                )
-            } else {
-                let (ce, ab, _) = can_ever_make_fast_with_tt_nodes(
-                    &r_after,
-                    self.ctx,
-                    self.target,
-                    eff_dead_b,
-                    &mut self.dd_concrete,
-                    &mut self.dead_tt,
-                    None,
-                );
-                ab || ce
-            };
+            let ever_win =
+                self.can_line_existentially_win(idx, first_lead, &root_after, &r_after, eff_dead_b);
             if !ever_win {
                 self.lines[idx].unmergeable_layouts =
                     self.lines[idx].unmergeable_layouts.saturating_add(w);
@@ -2603,45 +2706,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
 
         // Case B: All sampled witnesses won DD after `first_lead` -> try merging!
         if loss_w.is_none() && win_w.is_some() {
-            // Fast O(|R|) path if explicit Strategy tree is complete!
-            if self.lines[idx].strategy_complete {
-                if let Some(ref strat) = self.lines[idx].strategy {
-                    if let Ok(Some(ext_strat)) = extend_strategy_for_region(
-                        strat,
-                        &r_st,
-                        self.ctx,
-                        self.target,
-                        &mut self.solver,
-                        item.budget,
-                    ) {
-                        self.lines[idx].strategy = Some(ext_strat);
-                        let gen_st = generalize_merged_state(
-                            &self.root,
-                            &root_after,
-                            self.ctx,
-                            self.target,
-                            first_lead,
-                            &self.lines[idx].combo,
-                            r_st,
-                            &mut self.solver,
-                            item.budget.min(300_000),
-                        );
-                        insert_merged_state_into_combo(
-                            &self.root,
-                            self.ctx,
-                            self.total_layouts,
-                            &mut self.lines[idx].combo,
-                            gen_st,
-                        );
-                        self.lines[idx].subtract_from_pending(&self.root, self.ctx, &gen_st);
-                        let (pe, pw) =
-                            explicit_pins_relative_to_root(&gen_st, &self.root, self.ctx);
-                        self.sweep_pin_with_hints(idx, pe, pw, item.budget.max(400_000), true, true, true);
-                        return;
-                    }
-                }
-            }
-
             // Fast hint-guided union check first (~1ms when `r_after` already follows `line`'s
             // warm `hint_tt` strategy!).
             let mut trial_after: Vec<State> = self.lines[idx]
@@ -2678,8 +2742,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     &mut self.lines[idx].combo,
                     gen_st,
                 );
-                self.lines[idx].strategy = None;
-                self.lines[idx].strategy_complete = false;
+                self.solver.drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
                 self.lines[idx].subtract_from_pending(&self.root, self.ctx, &gen_st);
                 let (pe, pw) = explicit_pins_relative_to_root(&gen_st, &self.root, self.ctx);
                 self.sweep_pin_with_hints(idx, pe, pw, item.budget.max(400_000), true, true, true);
@@ -2848,8 +2911,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         &mut self.lines[idx].combo,
                         gen_st,
                     );
-                    self.lines[idx].strategy = None;
-                    self.lines[idx].strategy_complete = false;
+                    self.solver.drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
                     self.lines[idx].subtract_from_pending(&self.root, self.ctx, &gen_st);
                     let (pe, pw) = explicit_pins_relative_to_root(&gen_st, &self.root, self.ctx);
                     self.sweep_pin_with_hints(idx, pe, pw, item.budget.max(400_000), true, true, true);
@@ -2868,20 +2930,16 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             self.lines[idx].unmergeable_layouts.saturating_add(1);
                         return;
                     }
-                    if let Some(ref strat) = self.lines[idx].strategy {
-                        if !can_strategy_extension_ever_win(
-                            strat,
-                            &r_st,
-                            self.ctx,
-                            self.target,
-                            item.budget,
-                            &mut self.dd_concrete,
-                            &mut self.dead_tt,
-                        ) {
-                            self.lines[idx].unmergeable_layouts =
-                                self.lines[idx].unmergeable_layouts.saturating_add(w);
-                            return;
-                        }
+                    if !self.can_line_existentially_win(
+                        idx,
+                        first_lead,
+                        &root_after,
+                        &r_after,
+                        item.budget,
+                    ) {
+                        self.lines[idx].unmergeable_layouts =
+                            self.lines[idx].unmergeable_layouts.saturating_add(w);
+                        return;
                     }
                     let child_tier = self.probe_witness_merge_tier(idx, first_lead, &root_after, &r_after, win_w, item.budget);
                     if let Some((left, right, _)) = self.split_region_causal(&r_st, Some(first_lead), &win_ws, loss_w) {
@@ -2902,23 +2960,19 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     return;
                 }
                 None => {
-                    if let Some(ref strat) = self.lines[idx].strategy {
-                        if !can_strategy_extension_ever_win(
-                            strat,
-                            &r_st,
-                            self.ctx,
-                            self.target,
-                            item.budget,
-                            &mut self.dd_concrete,
-                            &mut self.dead_tt,
-                        ) {
-                            if r_individually_ok {
-                                self.offer_incompatible_seed(idx, r_st, vec![first_lead]);
-                            }
-                            self.lines[idx].unmergeable_layouts =
-                                self.lines[idx].unmergeable_layouts.saturating_add(w);
-                            return;
+                    if !self.can_line_existentially_win(
+                        idx,
+                        first_lead,
+                        &root_after,
+                        &r_after,
+                        item.budget,
+                    ) {
+                        if r_individually_ok {
+                            self.offer_incompatible_seed(idx, r_st, vec![first_lead]);
                         }
+                        self.lines[idx].unmergeable_layouts =
+                            self.lines[idx].unmergeable_layouts.saturating_add(w);
+                        return;
                     }
                     // If `r_st` (0 or 1 explicit pin) is proven individually SD-winnable after
                     // `first_lead` yet failed `line`'s `hint_tt` strategy and aborted full union,
