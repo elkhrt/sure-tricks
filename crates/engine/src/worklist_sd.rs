@@ -106,8 +106,24 @@ impl Ord for LineWorkItem {
         let other_units = (other.budget / 100_000).max(1) as u128;
         let self_mult = if self.tier >= 2 { 16u128 } else { 1u128 };
         let other_mult = if other.tier >= 2 { 16u128 } else { 1u128 };
-        let self_score = self.weight.saturating_mul(self_mult) / self_units;
-        let other_score = other.weight.saturating_mul(other_mult) / other_units;
+        let self_pins: u32 = self
+            .state
+            .pinned_e
+            .iter()
+            .chain(self.state.pinned_w.iter())
+            .map(|m| m.count_ones())
+            .sum::<u32>()
+            .min(12);
+        let other_pins: u32 = other
+            .state
+            .pinned_e
+            .iter()
+            .chain(other.state.pinned_w.iter())
+            .map(|m| m.count_ones())
+            .sum::<u32>()
+            .min(12);
+        let self_score = (self.weight >> self_pins).saturating_mul(self_mult) / self_units;
+        let other_score = (other.weight >> other_pins).saturating_mul(other_mult) / other_units;
         self_score
             .cmp(&other_score)
             .then_with(|| self.tier.cmp(&other.tier))
@@ -2792,7 +2808,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         }
         let win_w = win_ws.first().copied();
 
-        // Case A: All sampled witnesses failed DD after `first_lead` -> try certifying Unm, else split.
+        // Case A: All sampled witnesses failed DD after `first_lead` -> try fast unconstrained
+        // DD-dead first (full `dead_tt` + defender equivalence collapsing!). If DD-dead after
+        // `first_lead`, broadcast-exclude from EVERY line sharing `first_lead`! Only invoke `V_C`
+        // if unconstrained DD proved the region is actually DD-live (`!ab && ce`).
         if win_w.is_none() && loss_w.is_some() {
             let n_fl: u32 = r_after.floating.iter().map(|m| m.count_ones()).sum();
             let eff_dead_b = if n_fl > 18 {
@@ -2800,9 +2819,33 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             } else {
                 item.budget
             };
-            let ever_win =
-                self.can_line_existentially_win(idx, first_lead, &root_after, &r_after, eff_dead_b);
-            if !ever_win {
+            let (ce, ab, _) = can_ever_make_fast_with_tt_nodes(
+                &r_after,
+                self.ctx,
+                self.target,
+                eff_dead_b,
+                &mut self.dd_concrete,
+                &mut self.dead_tt,
+                None,
+            );
+            if !ab && !ce {
+                self.lines[idx].unmergeable_layouts =
+                    self.lines[idx].unmergeable_layouts.saturating_add(w);
+                for oi in 0..self.lines.len() {
+                    if oi != idx && self.lines[oi].combo.leads.first().copied() == Some(first_lead) {
+                        let prev_pend = self.lines[oi].pending_layouts;
+                        self.lines[oi].subtract_from_pending(&self.root, self.ctx, &r_st);
+                        let removed = prev_pend.saturating_sub(self.lines[oi].pending_layouts);
+                        self.lines[oi].unmergeable_layouts =
+                            self.lines[oi].unmergeable_layouts.saturating_add(removed);
+                    }
+                }
+                return;
+            }
+            if !ab
+                && ce
+                && !self.can_line_existentially_win(idx, first_lead, &root_after, &r_after, eff_dead_b)
+            {
                 self.lines[idx].unmergeable_layouts =
                     self.lines[idx].unmergeable_layouts.saturating_add(w);
                 return;
