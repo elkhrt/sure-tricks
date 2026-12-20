@@ -208,33 +208,32 @@ impl Solver {
     /// Fast sound DD-witness upper-bound check on a symbolic state: extracts one concrete layout
     /// consistent with `state` and checks if declarer cannot even make `target_total_ns` tricks
     /// double-dummy within `node_budget` DD nodes. Returns `(definitely_dead, nodes_used)`.
-    /// Extracts a concrete `(east, west)` witness from `state.cond_shapes` (with `cond_card`
-    /// pinned to `cond_east`), if `state` is a native conditional union (`!cond_shapes.is_empty()`).
+    /// Extracts a concrete `(east, west)` witness from `state.cond_shapes` (with `cond_e`/`cond_w`
+    /// pinned to East/West), if `state` is a native conditional union (`!cond_shapes.is_empty()`).
     fn extract_cond_witness(
         state: &State,
         ctx: &RootContext,
     ) -> Option<([u16; 4], [u16; 4])> {
-        if state.cond_shapes.is_empty() {
+        if !state.has_cond() {
             return None;
         }
-        let (card, cond_east) = state.cond_card?;
         let sidx = state.cond_shapes.iter_ones().next()?;
         let mut cs = *state;
         cs.valid_shapes = crate::types::ShapeSet::EMPTY;
         cs.valid_shapes.set(sidx);
         cs.cond_shapes = crate::types::ShapeSet::EMPTY;
-        cs.cond_card = None;
-        let s = card.suit_idx();
-        let bit = card.bit();
-        if (cs.floating[s] & bit) != 0 {
-            cs.floating[s] &= !bit;
-            if cond_east {
-                cs.pinned_e[s] |= bit;
-            } else {
-                cs.pinned_w[s] |= bit;
-            }
-            cs.propagate_forced_pins(ctx);
+        let ce = cs.cond_e;
+        let cw = cs.cond_w;
+        cs.cond_e = [0; 4];
+        cs.cond_w = [0; 4];
+        for s in 0..4 {
+            let m_e = ce[s] & cs.floating[s];
+            let m_w = cw[s] & cs.floating[s];
+            cs.floating[s] &= !(m_e | m_w);
+            cs.pinned_e[s] |= m_e;
+            cs.pinned_w[s] |= m_w;
         }
+        cs.propagate_forced_pins(ctx);
         cs.extract_witness_for_shape(ctx, sidx)
     }
 
@@ -606,7 +605,7 @@ impl Solver {
                     &state.played_e,
                     &state.valid_shapes,
                 );
-                if state.cond_card.is_some() {
+                if state.has_cond() {
                     key ^= hash_shape_set(&state.cond_shapes).rotate_left(17);
                     if key == 0 {
                         key = 1;
@@ -617,7 +616,9 @@ impl Solver {
                     &state.pinned_e,
                     &state.pinned_w,
                     &state.floating,
-                    state.cond_card,
+                    state.has_cond(),
+                    &state.cond_e,
+                    &state.cond_w,
                 );
 
                 let probe = self.tt.probe(key, &rel_owners, need_rem);
@@ -639,11 +640,12 @@ impl Solver {
 
             if self.config.use_quick_tricks && rem >= 2 {
                 if state.lead.is_declarer_side() {
-                    let (qt, mr) = if state.cond_card.is_some() {
+                    let (qt, mr) = if state.has_cond() {
                         let mut hull = *state;
                         hull.valid_shapes = state.valid_shapes.or(state.cond_shapes);
                         hull.cond_shapes = crate::types::ShapeSet::EMPTY;
-                        hull.cond_card = None;
+                        hull.cond_e = [0; 4];
+                        hull.cond_w = [0; 4];
                         quick_tricks::quick_tricks_ns_with_ranks(&hull, ctx)
                     } else {
                         quick_tricks::quick_tricks_ns_with_ranks(state, ctx)

@@ -10149,23 +10149,25 @@ fn push_refined_def_moves_suit(
 
 /// Returns `Some(false)` if no single strategy wins all of them, or `None` if `node_budget`
 /// is exceeded.
-/// If `states` has exactly 2 shape-disjoint states that differ only by 1 floating card
-/// being pinned to East or West in one of them, returns the exact equivalent native
+/// If `states` has exactly 2 shape-disjoint states where one is a pin-extension of the other
+/// (1, 2, or more extra pinned cards in `base.floating`), returns the exact equivalent native
 /// conditional-pin `State` so `Solver::can_make` can solve `S_1 ∪ S_2` with full Partition TT!
 fn try_build_native_cond_union(states: &[State], ctx: &RootContext) -> Option<State> {
     if states.len() != 2 {
         return None;
     }
     let (a, b) = (&states[0], &states[1]);
-    if a.cond_card.is_some() || b.cond_card.is_some() {
+    if a.has_cond() || b.has_cond() {
         return None;
     }
     if !a.valid_shapes.and(b.valid_shapes).is_empty() {
         return None;
     }
-    // Check if `b` is `a` plus 1 extra pinned card (or vice versa).
+    // Check if `extra` is `base` plus 1+ extra pinned cards from `base.floating`.
     for (base, extra) in [(a, b), (b, a)] {
-        let mut diff_card: Option<(Card, bool)> = None;
+        let mut cond_e = [0u16; 4];
+        let mut cond_w = [0u16; 4];
+        let mut any_diff = false;
         let mut ok = true;
         for s in 0..4 {
             // Every pin in `base` must be in `extra`.
@@ -10181,25 +10183,14 @@ fn try_build_native_cond_union(states: &[State], ctx: &RootContext) -> Option<St
                 ok = false;
                 break;
             }
-            let cnt = add_e.count_ones() + add_w.count_ones();
-            if cnt > 1 {
-                ok = false;
-                break;
-            }
-            if cnt == 1 {
-                if diff_card.is_some() {
-                    ok = false;
-                    break;
-                }
-                let (mask, is_e) = if add_e != 0 { (add_e, true) } else { (add_w, false) };
-                let r = mask.trailing_zeros() as u8;
-                diff_card = Some((Card::new(Suit::from_usize(s), r), is_e));
+            if (add_e | add_w) != 0 {
+                cond_e[s] = add_e;
+                cond_w[s] = add_w;
+                any_diff = true;
             }
         }
-        if ok {
-            if let Some((cc, cc_east)) = diff_card {
-                return State::with_cond_union(base, extra.valid_shapes, cc, cc_east, ctx);
-            }
+        if ok && any_diff {
+            return State::with_cond_union(base, extra.valid_shapes, cond_e, cond_w, ctx);
         }
     }
     None
@@ -12818,8 +12809,14 @@ pub fn solve_top_down_sd_coalesce(
                     if count_layouts(&trial_cond, ctx) != expected_cond {
                         continue;
                     }
+                    let (mut ce, mut cw) = ([0u16; 4], [0u16; 4]);
+                    if is_east {
+                        ce[card.suit_idx()] |= card.bit();
+                    } else {
+                        cw[card.suit_idx()] |= card.bit();
+                    }
                     let Some(cond_union) =
-                        State::with_cond_union(&base.state, trial_shapes, card, is_east, ctx)
+                        State::with_cond_union(&base.state, trial_shapes, ce, cw, ctx)
                     else {
                         continue;
                     };
@@ -14509,8 +14506,14 @@ fn capture_failure_leaves_by_splitting(
                 continue;
             };
             base_u.valid_shapes = base_st.valid_shapes;
+            let (mut ce, mut cw) = ([0u16; 4], [0u16; 4]);
+            if is_east {
+                ce[card.suit_idx()] |= card.bit();
+            } else {
+                cw[card.suit_idx()] |= card.bit();
+            }
             let Some(cond_union) =
-                State::with_cond_union(&base_u, trial_sh, card, is_east, ctx)
+                State::with_cond_union(&base_u, trial_sh, ce, cw, ctx)
             else {
                 continue;
             };
@@ -15286,17 +15289,14 @@ pub fn extract_strategy_tree(
             }
         }
         if !st.cond_shapes.is_empty() {
-            if let Some((cc, is_e)) = st.cond_card {
-                let mut pe2 = pe;
-                let mut pw2 = pw;
-                if is_e {
-                    pe2[cc.suit_idx()] |= cc.bit();
-                } else {
-                    pw2[cc.suit_idx()] |= cc.bit();
-                }
-                if let Some(s2) = build_state_with_explicit_pins(root, ctx, st.cond_shapes, &pe2, &pw2) {
-                    clean_states.push(s2);
-                }
+            let mut pe2 = pe;
+            let mut pw2 = pw;
+            for su in 0..4 {
+                pe2[su] |= st.cond_e[su];
+                pw2[su] |= st.cond_w[su];
+            }
+            if let Some(s2) = build_state_with_explicit_pins(root, ctx, st.cond_shapes, &pe2, &pw2) {
+                clean_states.push(s2);
             }
         }
     }
@@ -15520,16 +15520,8 @@ pub fn compute_fail_clauses(
             } else if b.cond_shapes.contains(s_idx) {
                 applies = true;
                 for i in 0..4 {
-                    pe_diff[i] = b.pinned_e[i] & !root.pinned_e[i];
-                    pw_diff[i] = b.pinned_w[i] & !root.pinned_w[i];
-                }
-                if let Some((cc, is_e)) = b.cond_card {
-                    let bit = 1u16 << cc.rank();
-                    if is_e {
-                        pe_diff[cc.suit().index()] |= bit & !root.pinned_e[cc.suit().index()];
-                    } else {
-                        pw_diff[cc.suit().index()] |= bit & !root.pinned_w[cc.suit().index()];
-                    }
+                    pe_diff[i] = (b.pinned_e[i] | b.cond_e[i]) & !root.pinned_e[i];
+                    pw_diff[i] = (b.pinned_w[i] | b.cond_w[i]) & !root.pinned_w[i];
                 }
             }
             if !applies {

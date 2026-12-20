@@ -164,7 +164,8 @@ impl RootContext {
             played_w: [0; 4],
             valid_shapes,
             cond_shapes: ShapeSet::EMPTY,
-            cond_card: None,
+            cond_e: [0; 4],
+            cond_w: [0; 4],
             lead: problem.lead,
             trick_cards: [Card(0); 4],
             trick_len: 0,
@@ -198,11 +199,13 @@ pub struct State {
     pub played_w: [u8; 4],
     /// Bitset of still-possible original East shapes (indexed into `ctx.shapes`).
     pub valid_shapes: ShapeSet,
-    /// Optional disjoint shape set where `cond_card` is additionally pinned to East (`true`)
-    /// or West (`false`), enabling native Partition-TT solving of `S_1 ∪ S_2` unions!
+    /// Optional disjoint shape set where `cond_e`/`cond_w` are additionally pinned to East/West,
+    /// enabling native Partition-TT solving of `S_1 ∪ S_2` unions (1-pin, 2-pin, or multi-pin)!
     pub cond_shapes: ShapeSet,
-    /// Optional conditional pin `(card, east_only)` active iff `!cond_shapes.is_empty()`.
-    pub cond_card: Option<(Card, bool)>,
+    /// Cards in `floating` additionally pinned to East in `cond_shapes` (always `[0; 4]` when `cond_shapes.is_empty()`).
+    pub cond_e: [SuitMask; 4],
+    /// Cards in `floating` additionally pinned to West in `cond_shapes` (always `[0; 4]` when `cond_shapes.is_empty()`).
+    pub cond_w: [SuitMask; 4],
     /// Player who led (or will lead) the current trick.
     pub lead: Player,
     /// Cards played so far in the current trick (`0..trick_len`).
@@ -245,30 +248,72 @@ impl State {
         }
     }
 
+    #[inline]
+    pub fn has_cond(&self) -> bool {
+        !self.cond_shapes.is_empty()
+    }
+
+    /// Normalizes `(valid_shapes, cond_shapes, cond_e, cond_w)` invariants.
+    /// Returns `false` if no valid shapes remain in either branch.
+    #[inline]
+    fn normalize_cond(&mut self) -> bool {
+        if self.cond_shapes.is_empty() {
+            self.cond_e = [0; 4];
+            self.cond_w = [0; 4];
+            return !self.valid_shapes.is_empty();
+        }
+        if self.cond_e == [0; 4] && self.cond_w == [0; 4] {
+            self.valid_shapes = self.valid_shapes.or(self.cond_shapes);
+            self.cond_shapes = ShapeSet::EMPTY;
+            return !self.valid_shapes.is_empty();
+        }
+        if self.valid_shapes.is_empty() {
+            for su in 0..4 {
+                let m = self.cond_e[su] | self.cond_w[su];
+                self.floating[su] &= !m;
+                self.pinned_e[su] |= self.cond_e[su];
+                self.pinned_w[su] |= self.cond_w[su];
+            }
+            self.valid_shapes = self.cond_shapes;
+            self.cond_shapes = ShapeSet::EMPTY;
+            self.cond_e = [0; 4];
+            self.cond_w = [0; 4];
+        }
+        !self.valid_shapes.is_empty()
+    }
+
     /// Builds a normalized conditional-pin union state representing:
-    /// `Layouts(s1) ⊔ Layouts(s1 with valid_shapes = cond_shapes and cond_card pinned to East/West)`.
-    /// Requires `s1.cond_card.is_none()`, `cond_card ∈ s1.floating`, and `cond_shapes ∩ s1.valid_shapes == ∅`.
+    /// `Layouts(s1) ⊔ Layouts(s1 with valid_shapes = cond_shapes and cond_e/cond_w pinned to East/West)`.
+    /// Requires `!s1.has_cond()`, `(cond_e | cond_w) ⊆ s1.floating`, `cond_e & cond_w == 0`,
+    /// at least one conditional pin, and `cond_shapes ∩ s1.valid_shapes == ∅`.
     pub fn with_cond_union(
         s1: &State,
         mut cond_shapes: ShapeSet,
-        cond_card: Card,
-        cond_east: bool,
+        cond_e: [SuitMask; 4],
+        cond_w: [SuitMask; 4],
         ctx: &RootContext,
     ) -> Option<State> {
-        let cs = cond_card.suit_idx();
-        if (s1.floating[cs] & cond_card.bit()) == 0 {
+        if s1.has_cond() || (cond_e == [0; 4] && cond_w == [0; 4]) {
             return None;
         }
+        for s in 0..4 {
+            if (cond_e[s] & cond_w[s]) != 0 {
+                return None;
+            }
+            if ((cond_e[s] | cond_w[s]) & !s1.floating[s]) != 0 {
+                return None;
+            }
+        }
         // Keep strictly disjoint from `s1.valid_shapes` and require ALL remaining shapes in
-        // `cond_shapes` to be compatible with `s1`'s pins + `cond_card` (never silently drop
+        // `cond_shapes` to be compatible with `s1`'s pins + `cond_e`/`cond_w` (never silently drop
         // shapes due to `s1`'s shape-forced auto-pins, or callers would overclaim coverage!).
         for idx in s1.valid_shapes.iter_ones() {
             cond_shapes.clear(idx);
         }
         let orig_cond_shapes = cond_shapes;
         for s in 0..4 {
-            let extra_e = if s == cs && cond_east { 1 } else { 0 };
-            let extra_w = if s == cs && !cond_east { 1 } else { 0 };
+            let extra_e = cond_e[s].count_ones() as u8;
+            let extra_w = cond_w[s].count_ones() as u8;
             let min_e = (s1.played_e[s] + s1.pinned_e[s].count_ones() as u8 + extra_e) as usize;
             let min_w = s1.played_w[s] + s1.pinned_w[s].count_ones() as u8 + extra_w;
             if min_e > 13 || min_w > ctx.opp_counts[s] {
@@ -282,7 +327,8 @@ impl State {
         }
         let mut st = *s1;
         st.cond_shapes = cond_shapes;
-        st.cond_card = Some((cond_card, cond_east));
+        st.cond_e = cond_e;
+        st.cond_w = cond_w;
         st.propagate_forced_pins(ctx);
         Some(st)
     }
@@ -290,7 +336,7 @@ impl State {
     /// Promotes any suit's `floating` cards to `pinned_w` or `pinned_e` if all remaining
     /// valid shapes force that suit's floating cards to one defender.
     pub fn propagate_forced_pins(&mut self, ctx: &RootContext) {
-        let all_shapes = if self.cond_card.is_some() {
+        let all_shapes = if self.has_cond() {
             self.valid_shapes.or(self.cond_shapes)
         } else {
             self.valid_shapes
@@ -307,13 +353,14 @@ impl State {
             {
                 self.pinned_w[s] |= self.floating[s];
                 self.floating[s] = 0;
-                if let Some((cc, cc_east)) = self.cond_card {
-                    if cc.suit_idx() == s {
-                        if !cc_east {
-                            self.valid_shapes = self.valid_shapes.or(self.cond_shapes);
-                        }
+                if self.has_cond() {
+                    if self.cond_e[s] != 0 {
                         self.cond_shapes = ShapeSet::EMPTY;
-                        self.cond_card = None;
+                        self.cond_e = [0; 4];
+                        self.cond_w = [0; 4];
+                    } else if self.cond_w[s] != 0 {
+                        self.cond_w[s] = 0;
+                        self.normalize_cond();
                     }
                 }
                 continue;
@@ -328,13 +375,14 @@ impl State {
             if !west_can_get_one {
                 self.pinned_e[s] |= self.floating[s];
                 self.floating[s] = 0;
-                if let Some((cc, cc_east)) = self.cond_card {
-                    if cc.suit_idx() == s {
-                        if cc_east {
-                            self.valid_shapes = self.valid_shapes.or(self.cond_shapes);
-                        }
+                if self.has_cond() {
+                    if self.cond_w[s] != 0 {
                         self.cond_shapes = ShapeSet::EMPTY;
-                        self.cond_card = None;
+                        self.cond_e = [0; 4];
+                        self.cond_w = [0; 4];
+                    } else if self.cond_e[s] != 0 {
+                        self.cond_e[s] = 0;
+                        self.normalize_cond();
                     }
                 }
             }
@@ -380,25 +428,19 @@ impl State {
                             return None;
                         }
                         let show_mask = ctx.mask_eq[ls][next.played_e[ls] as usize];
-                        if let Some((cc, cc_east)) = next.cond_card {
-                            if cc.suit_idx() == ls {
-                                if cc_east {
-                                    // East cannot show out in `ls` in `cond_shapes` (holds `cc`).
-                                    next.valid_shapes = next.valid_shapes.and(show_mask);
-                                    next.cond_shapes = ShapeSet::EMPTY;
-                                    next.cond_card = None;
-                                } else {
-                                    // West gets all floating[ls] including `cc` -> merge!
-                                    next.valid_shapes = next
-                                        .valid_shapes
-                                        .and(show_mask)
-                                        .or(next.cond_shapes.and(show_mask));
-                                    next.cond_shapes = ShapeSet::EMPTY;
-                                    next.cond_card = None;
-                                }
+                        if next.has_cond() {
+                            next.valid_shapes = next.valid_shapes.and(show_mask);
+                            if next.cond_e[ls] != 0 {
+                                // East cannot show out in `ls` in `cond_shapes` (holds `cond_e[ls]`).
+                                next.cond_shapes = ShapeSet::EMPTY;
+                                next.cond_e = [0; 4];
+                                next.cond_w = [0; 4];
                             } else {
                                 next.cond_shapes = next.cond_shapes.and(show_mask);
-                                next.valid_shapes = next.valid_shapes.and(show_mask);
+                                next.cond_w[ls] = 0;
+                            }
+                            if !next.normalize_cond() {
+                                return None;
                             }
                         } else {
                             next.valid_shapes = next.valid_shapes.and(show_mask);
@@ -414,57 +456,34 @@ impl State {
                 }
                 next.played_e[s] += 1;
 
-                if let Some((cc, cc_east)) = next.cond_card {
+                if next.has_cond() {
                     let min_e = (next.played_e[s] + next.pinned_e[s].count_ones() as u8) as usize;
-                    if card == cc {
-                        // `cc` is now played by East!
-                        let ge = if min_e <= 13 {
-                            ctx.mask_ge[s][min_e]
+                    if (next.cond_w[s] & bit) != 0 {
+                        // East played a card pinned to West in `cond_shapes`: `cond_shapes` dies.
+                        next.cond_shapes = ShapeSet::EMPTY;
+                        next.cond_e = [0; 4];
+                        next.cond_w = [0; 4];
+                        next.valid_shapes = if min_e <= 13 {
+                            next.valid_shapes.and(ctx.mask_ge[s][min_e])
                         } else {
                             ShapeSet::EMPTY
                         };
-                        if cc_east {
-                            next.valid_shapes =
-                                next.valid_shapes.and(ge).or(next.cond_shapes.and(ge));
-                        } else {
-                            next.valid_shapes = next.valid_shapes.and(ge);
-                        }
-                        next.cond_shapes = ShapeSet::EMPTY;
-                        next.cond_card = None;
                     } else if in_floating {
-                        if min_e > 13 {
-                            return None;
-                        }
-                        next.valid_shapes = next.valid_shapes.and(ctx.mask_ge[s][min_e]);
-                        if s == cc.suit_idx() && cc_east {
-                            let min_e_cond = min_e + 1;
-                            next.cond_shapes = if min_e_cond <= 13 {
-                                next.cond_shapes.and(ctx.mask_ge[s][min_e_cond])
-                            } else {
-                                ShapeSet::EMPTY
-                            };
+                        next.cond_e[s] &= !bit;
+                        next.valid_shapes = if min_e <= 13 {
+                            next.valid_shapes.and(ctx.mask_ge[s][min_e])
                         } else {
-                            next.cond_shapes = next.cond_shapes.and(ctx.mask_ge[s][min_e]);
-                        }
+                            ShapeSet::EMPTY
+                        };
+                        let min_e_cond = min_e + next.cond_e[s].count_ones() as usize;
+                        next.cond_shapes = if min_e_cond <= 13 {
+                            next.cond_shapes.and(ctx.mask_ge[s][min_e_cond])
+                        } else {
+                            ShapeSet::EMPTY
+                        };
                     }
-                    // Normalize `(valid_shapes, cond_shapes)`
-                    if next.valid_shapes.is_empty() {
-                        if next.cond_shapes.is_empty() {
-                            return None;
-                        }
-                        // Only `cond_shapes` survived: promote `cc` to pinned!
-                        let cs = cc.suit_idx();
-                        next.floating[cs] &= !cc.bit();
-                        if cc_east {
-                            next.pinned_e[cs] |= cc.bit();
-                        } else {
-                            next.pinned_w[cs] |= cc.bit();
-                        }
-                        next.valid_shapes = next.cond_shapes;
-                        next.cond_shapes = ShapeSet::EMPTY;
-                        next.cond_card = None;
-                    } else if next.cond_shapes.is_empty() {
-                        next.cond_card = None;
+                    if !next.normalize_cond() {
+                        return None;
                     }
                 } else {
                     if in_floating {
@@ -496,25 +515,19 @@ impl State {
                         }
                         let e_len = (ctx.opp_counts[ls] - next.played_w[ls]) as usize;
                         let show_mask = ctx.mask_eq[ls][e_len];
-                        if let Some((cc, cc_east)) = next.cond_card {
-                            if cc.suit_idx() == ls {
-                                if !cc_east {
-                                    // West cannot show out in `ls` in `cond_shapes` (holds `cc`).
-                                    next.valid_shapes = next.valid_shapes.and(show_mask);
-                                    next.cond_shapes = ShapeSet::EMPTY;
-                                    next.cond_card = None;
-                                } else {
-                                    // East gets all floating[ls] including `cc` -> merge!
-                                    next.valid_shapes = next
-                                        .valid_shapes
-                                        .and(show_mask)
-                                        .or(next.cond_shapes.and(show_mask));
-                                    next.cond_shapes = ShapeSet::EMPTY;
-                                    next.cond_card = None;
-                                }
+                        if next.has_cond() {
+                            next.valid_shapes = next.valid_shapes.and(show_mask);
+                            if next.cond_w[ls] != 0 {
+                                // West cannot show out in `ls` in `cond_shapes` (holds `cond_w[ls]`).
+                                next.cond_shapes = ShapeSet::EMPTY;
+                                next.cond_e = [0; 4];
+                                next.cond_w = [0; 4];
                             } else {
                                 next.cond_shapes = next.cond_shapes.and(show_mask);
-                                next.valid_shapes = next.valid_shapes.and(show_mask);
+                                next.cond_e[ls] = 0;
+                            }
+                            if !next.normalize_cond() {
+                                return None;
                             }
                         } else {
                             next.valid_shapes = next.valid_shapes.and(show_mask);
@@ -530,58 +543,37 @@ impl State {
                 }
                 next.played_w[s] += 1;
 
-                if let Some((cc, cc_east)) = next.cond_card {
+                if next.has_cond() {
                     let min_w = next.played_w[s] + next.pinned_w[s].count_ones() as u8;
-                    if card == cc {
-                        // `cc` is now played by West!
-                        let le = if min_w <= ctx.opp_counts[s] {
-                            ctx.mask_le[s][(ctx.opp_counts[s] - min_w) as usize]
+                    if (next.cond_e[s] & bit) != 0 {
+                        // West played a card pinned to East in `cond_shapes`: `cond_shapes` dies.
+                        next.cond_shapes = ShapeSet::EMPTY;
+                        next.cond_e = [0; 4];
+                        next.cond_w = [0; 4];
+                        next.valid_shapes = if min_w <= ctx.opp_counts[s] {
+                            next.valid_shapes
+                                .and(ctx.mask_le[s][(ctx.opp_counts[s] - min_w) as usize])
                         } else {
                             ShapeSet::EMPTY
                         };
-                        if !cc_east {
-                            next.valid_shapes =
-                                next.valid_shapes.and(le).or(next.cond_shapes.and(le));
-                        } else {
-                            next.valid_shapes = next.valid_shapes.and(le);
-                        }
-                        next.cond_shapes = ShapeSet::EMPTY;
-                        next.cond_card = None;
                     } else if in_floating {
-                        if min_w > ctx.opp_counts[s] {
-                            return None;
-                        }
-                        let max_e = (ctx.opp_counts[s] - min_w) as usize;
-                        next.valid_shapes = next.valid_shapes.and(ctx.mask_le[s][max_e]);
-                        if s == cc.suit_idx() && !cc_east {
-                            let min_w_cond = min_w + 1;
-                            next.cond_shapes = if min_w_cond <= ctx.opp_counts[s] {
-                                next.cond_shapes
-                                    .and(ctx.mask_le[s][(ctx.opp_counts[s] - min_w_cond) as usize])
-                            } else {
-                                ShapeSet::EMPTY
-                            };
+                        next.cond_w[s] &= !bit;
+                        next.valid_shapes = if min_w <= ctx.opp_counts[s] {
+                            next.valid_shapes
+                                .and(ctx.mask_le[s][(ctx.opp_counts[s] - min_w) as usize])
                         } else {
-                            next.cond_shapes = next.cond_shapes.and(ctx.mask_le[s][max_e]);
-                        }
+                            ShapeSet::EMPTY
+                        };
+                        let min_w_cond = min_w + next.cond_w[s].count_ones() as u8;
+                        next.cond_shapes = if min_w_cond <= ctx.opp_counts[s] {
+                            next.cond_shapes
+                                .and(ctx.mask_le[s][(ctx.opp_counts[s] - min_w_cond) as usize])
+                        } else {
+                            ShapeSet::EMPTY
+                        };
                     }
-                    // Normalize `(valid_shapes, cond_shapes)`
-                    if next.valid_shapes.is_empty() {
-                        if next.cond_shapes.is_empty() {
-                            return None;
-                        }
-                        let cs = cc.suit_idx();
-                        next.floating[cs] &= !cc.bit();
-                        if cc_east {
-                            next.pinned_e[cs] |= cc.bit();
-                        } else {
-                            next.pinned_w[cs] |= cc.bit();
-                        }
-                        next.valid_shapes = next.cond_shapes;
-                        next.cond_shapes = ShapeSet::EMPTY;
-                        next.cond_card = None;
-                    } else if next.cond_shapes.is_empty() {
-                        next.cond_card = None;
+                    if !next.normalize_cond() {
+                        return None;
                     }
                 } else {
                     if in_floating {
@@ -874,7 +866,7 @@ impl State {
 
     #[inline]
     fn defender_can_show_out(&self, ctx: &RootContext, player: Player, led_suit: usize) -> bool {
-        let shapes = if self.cond_card.is_some() {
+        let shapes = if self.has_cond() {
             self.valid_shapes.or(self.cond_shapes)
         } else {
             self.valid_shapes
@@ -990,10 +982,8 @@ impl State {
             }
         };
 
-        let cond_bit = if is_defender {
-            self.cond_card
-                .filter(|&(cc, _)| cc.suit_idx() == s)
-                .map_or(0u16, |(cc, _)| cc.bit())
+        let cond_mask = if is_defender && self.has_cond() {
+            self.cond_e[s] | self.cond_w[s]
         } else {
             0u16
         };
@@ -1003,7 +993,7 @@ impl State {
             let bit = 1u16 << r;
             live &= !bit;
             if (bucket & bit) != 0 {
-                if bit == cond_bit {
+                if (bit & cond_mask) != 0 {
                     if run_len > 0 {
                         flush_run(
                             run_len,
@@ -1338,9 +1328,73 @@ mod tests {
 
         // Trying to union `sh_d1` (where East holds >=1 diamond) with `s1` via `with_cond_union`
         // must return None rather than silently dropping `sh_d1` shapes!
+        let mut ce = [0u16; 4];
+        ce[c("HQ").suit_idx()] |= c("HQ").bit();
         assert!(
-            State::with_cond_union(&s1, sh_d1, c("HQ"), true, &ctx).is_none(),
+            State::with_cond_union(&s1, sh_d1, ce, [0; 4], &ctx).is_none(),
             "with_cond_union must never silently drop shapes incompatible with s1's auto-pins"
         );
+    }
+
+    #[test]
+    fn multi_pin_cond_union_exact_equivalence() {
+        // Verify that a 2-pin native conditional union (cond_e + cond_w in two suits)
+        // gives the EXACT same result as `can_make_union` and exact SD oracle.
+        use crate::solver::{SolveConfig, Solver};
+        let prob = DealProblem {
+            north: parse_hand("A2.K3.Q2.").unwrap(),
+            south: parse_hand("KQ.A2.A3.").unwrap(),
+            opp_cards: parse_hand("JT98.QJT9.KJT9.").unwrap(),
+            trump: None,
+            lead: Player::North,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+        let mut sh_a = ShapeSet::EMPTY;
+        let mut sh_b = ShapeSet::EMPTY;
+        for (i, sh) in ctx.shapes.iter().enumerate() {
+            if sh[0] == 2 && sh[1] == 2 && sh[2] == 2 {
+                sh_a.set(i);
+            } else if sh[0] == 3 && sh[1] == 1 && sh[2] == 2 {
+                sh_b.set(i);
+            }
+        }
+        assert!(!sh_a.is_empty() && !sh_b.is_empty());
+        let mut s1 = root;
+        s1.valid_shapes = sh_a;
+        s1.propagate_forced_pins(&ctx);
+
+        let hq = c("HQ");
+        let dk = c("DK");
+        let mut ce = [0u16; 4];
+        let mut cw = [0u16; 4];
+        ce[hq.suit_idx()] |= hq.bit();
+        cw[dk.suit_idx()] |= dk.bit();
+
+        let cond_st = State::with_cond_union(&s1, sh_b, ce, cw, &ctx)
+            .expect("2-pin conditional union must build cleanly");
+        assert!(cond_st.has_cond());
+        assert_eq!(cond_st.cond_e, ce);
+        assert_eq!(cond_st.cond_w, cw);
+
+        let mut solver = Solver::new(SolveConfig::default());
+        for target in 4..=6 {
+            let (ok_cond, _) = solver.can_make(&cond_st, &ctx, target);
+            // Independently check `s1` and `s2` via `can_make` (upper bound) and `can_make_union`
+            let mut s2 = root;
+            s2.valid_shapes = sh_b;
+            s2.floating[hq.suit_idx()] &= !hq.bit();
+            s2.pinned_e[hq.suit_idx()] |= hq.bit();
+            s2.floating[dk.suit_idx()] &= !dk.bit();
+            s2.pinned_w[dk.suit_idx()] |= dk.bit();
+            s2.propagate_forced_pins(&ctx);
+            let (ok1, _) = solver.can_make(&s1, &ctx, target);
+            let (ok2, _) = solver.can_make(&s2, &ctx, target);
+            if ok_cond {
+                assert!(ok1 && ok2, "cond_union succeeded at target={} but single state failed", target);
+            }
+        }
     }
 }

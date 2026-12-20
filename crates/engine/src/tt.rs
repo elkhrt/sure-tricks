@@ -171,7 +171,7 @@ pub fn compute_bucket_hash(
 /// - `4` = Floating
 ///
 /// Returns `(rel_owners, live)` where `live[s]` is the union of all remaining cards in suit `s`.
-/// Same as `encode_rel_owners`, but encodes an optional conditional-pin card `cond_card`
+/// Same as `encode_rel_owners`, but encodes optional conditional-pin cards `cond_e`/`cond_w`
 /// as owner code `5` (East-only in `cond_shapes`) or `6` (West-only in `cond_shapes`)
 /// instead of `4` (floating).
 #[inline]
@@ -180,20 +180,25 @@ pub fn encode_rel_owners_with_cond(
     pinned_e: &[SuitMask; 4],
     pinned_w: &[SuitMask; 4],
     floating: &[SuitMask; 4],
-    cond_card: Option<(Card, bool)>,
+    has_cond: bool,
+    cond_e: &[SuitMask; 4],
+    cond_w: &[SuitMask; 4],
 ) -> ([u64; 4], [SuitMask; 4]) {
     let (mut rel_owners, live) = encode_rel_owners(ns_cards, pinned_e, pinned_w, floating);
-    if let Some((cc, cc_east)) = cond_card {
-        let s = cc.suit_idx();
-        let bit = cc.bit();
-        let live_s = live[s];
-        if (live_s & bit) != 0 {
-            // Count how many live cards in suit `s` have strictly higher rank than `cc`.
-            let higher_mask = !((1u16 << (cc.rank() + 1)) - 1);
-            let idx = (live_s & higher_mask).count_ones();
-            let shift = idx * 3;
-            let code: u64 = if cc_east { 5 } else { 6 };
-            rel_owners[s] = (rel_owners[s] & !(7u64 << shift)) | (code << shift);
+    if has_cond {
+        for s in 0..4 {
+            let live_s = live[s];
+            let mut m = (cond_e[s] | cond_w[s]) & live_s;
+            while m != 0 {
+                let r = m.trailing_zeros() as u8;
+                let bit = 1u16 << r;
+                m &= !bit;
+                let higher_mask = !((1u16 << (r + 1)) - 1);
+                let idx = (live_s & higher_mask).count_ones();
+                let shift = idx * 3;
+                let code: u64 = if (cond_e[s] & bit) != 0 { 5 } else { 6 };
+                rel_owners[s] = (rel_owners[s] & !(7u64 << shift)) | (code << shift);
+            }
         }
     }
     (rel_owners, live)

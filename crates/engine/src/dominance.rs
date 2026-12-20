@@ -1549,7 +1549,7 @@ fn can_ever_make_fast_inner(
 
     if state.trick_len == 0 && rem >= 2 {
         // 1. PartitionTT probe (only when `!vc_active` so TT stays 100% strategy-independent!).
-        if state.cond_card.is_none() && !vc_active {
+        if !state.has_cond() && !vc_active {
             let mut ns_len = [[0u8; 4]; 2];
             let mut pe_len = [0u8; 4];
             let mut pw_len = [0u8; 4];
@@ -1575,7 +1575,9 @@ fn can_ever_make_fast_inner(
                 &state.pinned_e,
                 &state.pinned_w,
                 &state.floating,
-                None,
+                false,
+                &[0; 4],
+                &[0; 4],
             );
             let probe = fctx.tt.probe(key, &rel_owners, need_rem);
             if let Some((can, _, hit_rel_k)) = probe.cutoff {
@@ -1862,7 +1864,7 @@ fn can_ever_make_fast_inner(
             if mask == 0 {
                 return;
             }
-            if state.cond_card.is_none() && !vc_active {
+            if !state.has_cond() && !vc_active {
                 push_pinned_equiv(state, s, mask, out);
             } else {
                 let mut m = mask;
@@ -1878,7 +1880,7 @@ fn can_ever_make_fast_inner(
             if mask == 0 {
                 return;
             }
-            if state.cond_card.is_some() || vc_active {
+            if state.has_cond() || vc_active {
                 let mut m = mask;
                 while m != 0 {
                     let r = m.trailing_zeros() as u8;

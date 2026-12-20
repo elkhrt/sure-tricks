@@ -1778,6 +1778,34 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             let Some(rep_after) = rep_st.apply_move(self.ctx, c0) else {
                                 continue;
                             };
+                            // Fast 2-state incompatibility pre-check before testing the full
+                            // `active_reps_after` union: leverages native 2-state multi-pin
+                            // Partition-TT (`try_build_native_cond_union`) and avoids burning
+                            // k-state union nodes on families already incompatible with `clean_after`!
+                            if active_reps_after.len() >= 2 {
+                                let pair2 = compress_states_by_pins(
+                                    &ra,
+                                    self.ctx,
+                                    &[clean_after, rep_after],
+                                );
+                                match can_make_union(
+                                    &pair2,
+                                    self.ctx,
+                                    self.target,
+                                    &mut self.solver,
+                                    pair_b,
+                                ) {
+                                    Some(false) => {
+                                        saw_false = true;
+                                        failed_shapes.push(rep_sh);
+                                        continue;
+                                    }
+                                    None => {
+                                        break;
+                                    }
+                                    Some(true) => {}
+                                }
+                            }
                             let mut trial = active_reps_after.clone();
                             trial.push(rep_after);
                             let pair = compress_states_by_pins(&ra, self.ctx, &trial);
