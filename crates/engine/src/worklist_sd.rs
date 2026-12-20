@@ -526,9 +526,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
 
         if self.step_count % 8 == 0 {
             self.run_root_strict_dominance_pass();
-            if self.step_count % 16 == 0 {
-                self.try_fuse_same_lead_peer();
-            }
+            self.try_fuse_same_lead_peer();
             if self.step_count % 32 == 0 {
                 if let Some(bi) = self.best_line_idx() {
                     self.try_resweep_line_active_pin(bi);
@@ -630,8 +628,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             .max(600_000)
             .saturating_mul(1u64 << stage.min(3));
 
-        // Pick the unfused same-lead pair `(A, B)` with the MAXIMUM uncovered weight `B \ A`
-        // (highest economic probability gain, breaking ties by `LB(A)` descending)!
+        // Pick the unfused same-lead pair `(A, B)` with the MAXIMUM projected post-fusion LB
+        // `LB(A) + uncov(B \ A)` (breaking ties by `uncov` descending) so the fusion most likely
+        // to produce a new global `#1` line always fires first!
         let mut target_pair: Option<(u128, u128, usize, State, [u16; 4], [u16; 4], Card)> = None;
         for ai in 0..self.lines.len() {
             let Some(c0) = self.lines[ai].combo.leads.first().copied() else {
@@ -664,12 +663,13 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         st,
                         &self.lines[ai].combo,
                     );
+                    let proj = a_lb.saturating_add(uncov);
                     if uncov > 0
                         && target_pair.as_ref().map_or(true, |tp| {
-                            (uncov, a_lb) > (tp.0, tp.1)
+                            (proj, uncov) > (tp.0, tp.1)
                         })
                     {
-                        target_pair = Some((uncov, a_lb, ai, *st, b_pe, b_pw, c0));
+                        target_pair = Some((proj, uncov, ai, *st, b_pe, b_pw, c0));
                     }
                 }
             }
@@ -769,7 +769,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 let pair = compress_states_by_pins(&root_after, self.ctx, &[ra, rb]);
                 match can_make_union(&pair, self.ctx, self.target, &mut self.solver, fuse_b) {
                     Some(true) => {
+                        // Save the freshly-warmed joint `[ra, rb]` hints into `ai`'s overlay so
+                        // `sweep_pin_with_hints` does NOT overwrite them with stale pre-fusion hints!
+                        let mut merged_overlay = self.lines[ai].hint_overlay.clone();
+                        self.solver.drain_hint_writes_into(&mut merged_overlay);
+                        let prev_lb = self.lines[ai].lb();
+                        let saved_overlay = std::mem::replace(&mut self.lines[ai].hint_overlay, merged_overlay);
                         self.sweep_pin_with_hints(ai, b_pe, b_pw, fuse_b, true, false, true);
+                        if self.lines[ai].lb() == prev_lb {
+                            // Restore old overlay if fusion didn't grow `ai`.
+                            self.lines[ai].hint_overlay = saved_overlay;
+                        }
                         break;
                     }
                     Some(false) => {
@@ -2371,6 +2381,22 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         }
                     }
                 }
+                let n_fl_p: u32 = probe.floating.iter().map(|m| m.count_ones()).sum();
+                if dd_loss_w.is_none() && dd_win_w.is_some() && n_fl_p > 16 {
+                    for &(ew, ww) in &self.extract_covering_witnesses(&probe) {
+                        if ws.contains(&(ew, ww)) {
+                            continue;
+                        }
+                        self.dd_concrete.reset_search_limits(Some(60_000));
+                        let (ok, _) = self
+                            .dd_concrete
+                            .can_make(&shared.to_dd_state(ew, ww), self.target);
+                        if !self.dd_concrete.aborted() && !ok {
+                            dd_loss_w = Some((ew, ww));
+                            break;
+                        }
+                    }
+                }
                 if let Some(lw) = dd_loss_w {
                     if let Some(ww0) = dd_win_w {
                         for p2 in self.discover_causal_pins(
@@ -2380,7 +2406,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                 discovered_2pins.push(p2);
                             }
                         }
-                        if !discovered_2pins.is_empty() {
+                        if discovered_2pins.len() >= 4 {
                             break;
                         }
                     }
@@ -2388,8 +2414,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
         }
         let two_pin_b = (budget / 2).max(300_000);
-        for (pe2, pw2) in discovered_2pins.into_iter().take(2) {
-            self.sweep_pin_with_hints(idx, pe2, pw2, two_pin_b, false, false, true);
+        let warm_2pin = !newly_merged.is_empty();
+        for (pe2, pw2) in discovered_2pins {
+            self.sweep_pin_with_hints(idx, pe2, pw2, two_pin_b, false, false, warm_2pin);
         }
     }
 
