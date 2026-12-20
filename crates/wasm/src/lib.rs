@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use sure_tricks_engine::{
     compare_two_plays, compute_fail_clauses, count_layouts,
     exact_sd::{extract_strategy_tree, StrategyTreeNode},
-    format_conditions, parse_hand, solve_symbolic_suitplay_anytime, specify_play_regions,
+    format_conditions, parse_hand, solve_symbolic_suitplay, solve_symbolic_suitplay_anytime,
+    specify_play_regions,
     types::{ShapeSet, SuitMask},
     Card, DealProblem, DominanceConfig, DominanceResult, PlayComparison, Player, RegionSummary,
     RootContext, SolveConfig, Solver, SpecConfig, State, Suit, SymbolicSuitPlayConfig,
@@ -896,6 +897,12 @@ pub fn analyze_by_shape(
     let max_nodes_per_cell = req.max_nodes_per_cell.unwrap_or(2_000_000);
     let rows_count = candidates.len();
     let mut rows = Vec::with_capacity(rows_count);
+    let mut solver = Solver::new(SolveConfig {
+        tt_mb: 8,
+        max_nodes: Some(max_nodes_per_cell),
+        use_quick_tricks: true,
+        use_dd_upper_bound: true,
+    });
 
     for (row_i, (idx, sub_state, w)) in candidates.into_iter().enumerate() {
         if let Some(ref cb) = on_progress {
@@ -906,13 +913,7 @@ pub fn analyze_by_shape(
             );
         }
 
-        let mut solver = Solver::new(SolveConfig {
-            tt_mb: 8,
-            max_nodes: Some(max_nodes_per_cell),
-            use_quick_tricks: true,
-            use_dd_upper_bound: true,
-        });
-
+        solver.clear();
         let mut scores = Vec::with_capacity(move_cards.len());
         for &mv in &move_cards {
             if let Some(next) = sub_state.apply_move(&ctx, mv) {
@@ -1389,10 +1390,11 @@ fn solve_max_prob_inner(
 
         let to_line = |c: &sure_tricks_engine::SingleDummyCombination| -> MaxProbLineJson {
             let mut clauses: Vec<String> = c.clauses.iter().map(|cl| cl.format(&ctx)).collect();
-            if clauses.is_empty() && c.prob_pct >= 99.9999 {
+            if clauses.is_empty() && c.layouts == res.total_layouts && c.layouts > 0 {
                 clauses.push("All valid opponent layouts (100% Sure Tricks)".to_string());
             }
-            let fail_clauses: Vec<String> = if c.prob_pct < 99.99 && c.layouts > 0 {
+            let fail_clauses: Vec<String> =
+                if c.layouts > 0 && c.layouts < res.total_layouts {
                 compute_fail_clauses(&state, &ctx, c)
                     .iter()
                     .map(|cl| cl.format(&ctx))
@@ -1522,7 +1524,17 @@ fn solve_max_prob_inner(
         };
 
         for c in &res.alt_combinations {
-            let mut ln = to_line(c);
+            let rounded_pct = (c.prob_pct * 100.0).round() / 100.0;
+            if let Some(&raw_first) = c.leads.first() {
+                let fm = format_card(canonicalize_first(raw_first));
+                let entry = move_probs.entry(fm).or_insert(0.0);
+                if rounded_pct > *entry {
+                    *entry = rounded_pct;
+                }
+            }
+            if alt_lines.len() >= 3 || rounded_pct < 2.0 {
+                continue;
+            }
             // Compute exact symmetric difference vs Best line (gains & gives-up %) via symbolic state intersection
             let mut overlap: u128 = 0;
             for sa in &c.states {
@@ -1532,20 +1544,14 @@ fn solve_max_prob_inner(
             }
             let overlap = overlap.min(c.layouts).min(res.best_combination.layouts);
             let gains_layouts = c.layouts.saturating_sub(overlap);
+            if gains_layouts == 0 {
+                continue;
+            }
+            let mut ln = to_line(c);
             let gives_up_layouts = res.best_combination.layouts.saturating_sub(overlap);
             ln.gains_over_best_pct = Some(((gains_layouts as f64 / total) * 1000.0).round() / 10.0);
             ln.gives_up_vs_best_pct =
                 Some(((gives_up_layouts as f64 / total) * 1000.0).round() / 10.0);
-
-            if let Some(ref fm) = ln.first_move {
-                let entry = move_probs.entry(fm.clone()).or_insert(0.0);
-                if ln.prob_pct > *entry {
-                    *entry = ln.prob_pct;
-                }
-            }
-            if gains_layouts == 0 {
-                continue;
-            }
             if let Some(ref fm) = ln.first_move {
                 let key = (fm.clone(), ln.leads.get(1).cloned().unwrap_or_default());
                 if seen_prefixes.contains(&key) {
@@ -1553,15 +1559,13 @@ fn solve_max_prob_inner(
                 }
                 seen_prefixes.insert(key);
             }
-            if alt_lines.len() < 3 && ln.prob_pct >= 2.0 {
-                if !is_refining {
-                    if let Some(t) = extract_strategy_tree(&state, c, &ctx, req.target, 3, tree_budget) {
-                        let canon_root = c.leads.first().map(|&card| canonicalize_first(card));
-                        ln.tree = Some(convert_tree_node(&t, canon_root));
-                    }
+            if !is_refining {
+                if let Some(t) = extract_strategy_tree(&state, c, &ctx, req.target, 3, tree_budget) {
+                    let canon_root = c.leads.first().map(|&card| canonicalize_first(card));
+                    ln.tree = Some(convert_tree_node(&t, canon_root));
                 }
-                alt_lines.push(ln);
             }
+            alt_lines.push(ln);
         }
 
         MaxProbResponse {
@@ -1583,14 +1587,25 @@ fn solve_max_prob_inner(
         }
     };
 
-    let res = solve_symbolic_suitplay_anytime(&state, &ctx, req.target, &cfg, |snap, is_ref, label| {
-        if let Some(ref cb) = on_progress {
+    let res = if let Some(ref cb) = on_progress {
+        let mut last_emit_ms = start_ms;
+        let mut last_emit_layouts = 0u128;
+        solve_symbolic_suitplay_anytime(&state, &ctx, req.target, &cfg, |snap, is_ref, label| {
+            let now_ms = Date::now();
+            let improved = snap.best_combination.layouts > last_emit_layouts;
+            if is_ref && !improved && now_ms - last_emit_ms < 450.0 {
+                return;
+            }
+            last_emit_ms = now_ms;
+            last_emit_layouts = snap.best_combination.layouts;
             let snap_resp = build_response(snap, is_ref, Some(label.to_string()));
             if let Ok(js_snap) = to_js_value(&snap_resp) {
                 let _ = cb.call1(&JsValue::NULL, &js_snap);
             }
-        }
-    });
+        })
+    } else {
+        solve_symbolic_suitplay(&state, &ctx, req.target, &cfg)
+    };
 
     let resp = build_response(&res, false, None);
     to_js_value(&resp)

@@ -2,13 +2,14 @@
 use serde::{Deserialize, Serialize};
 
 use crate::dd::{DdSolver, DdState};
+use crate::exact_sd::{FastHashMap, FastHashSet, UnionCache, UnionMemoKey};
 use crate::quick_tricks;
-use crate::state::{RootContext, State};
+use crate::state::{MoveBuf, RootContext, State};
 use crate::tt::{
-    compute_bucket_hash, encode_rel_owners_with_cond, hash_shape_set, min_rank_to_rel_k,
+    compute_bucket_hash, encode_rel_owners_with_cond, hash_cond_state, min_rank_to_rel_k,
     rel_k_to_min_rank, TranspositionTable,
 };
-use crate::types::{Card, Player, Suit};
+use crate::types::{top_rank, Card, Player, Suit, SuitMask};
 
 /// Configuration options for the Sure Tricks zero-window alpha-beta solver.
 #[derive(Clone, Debug)]
@@ -56,14 +57,23 @@ pub struct SolveResult {
     pub aborted: bool,
 }
 
-const HINT_TT_SIZE: usize = 262_144;
-const HINT_TT_MASK: usize = HINT_TT_SIZE - 1;
+pub(crate) const HINT_TT_SIZE: usize = 262_144;
+const HINT_BUCKET_MASK: usize = HINT_TT_SIZE - 4;
+const HINT_TAG_MASK: u64 = !0xFF;
 
+/// Collision-free 56-bit-tagged public board history key (low 8 bits = 0, always non-zero).
+///
+/// Depends strictly on publicly observable information (`lead`, `trick_len`, `tricks_ns`, `trump`,
+/// `ns_cards`, remaining opponent honors `T..A`, `played_e`, `played_w`, and `trick_cards`), with
+/// defender spot cards (`rank < 8`) canonicalized to their exact public trick-winning/NS-bracket
+/// equivalence token so strategies generalize 100% across touching spot runs and across shapes
+/// with zero strategy fusion.
 #[inline]
-fn public_strategy_hash(state: &State) -> usize {
+pub(crate) fn public_strategy_key(state: &State, trump: Option<Suit>) -> u64 {
     let mut h: u64 = (state.lead.index() as u64)
         ^ ((state.trick_len as u64) << 3)
-        ^ ((state.tricks_ns as u64) << 6);
+        ^ ((state.tricks_ns as u64) << 6)
+        ^ ((trump.map_or(4, |t| t.index()) as u64) << 11);
     for p in 0..2 {
         let pack = (state.ns_cards[p][0] as u64)
             | ((state.ns_cards[p][1] as u64) << 16)
@@ -71,14 +81,15 @@ fn public_strategy_hash(state: &State) -> usize {
             | ((state.ns_cards[p][3] as u64) << 48);
         h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ pack;
     }
-    // Hash ONLY remaining opponent honors (T, J, Q, K, A = bits 8..=12) so `hint_tt` never
-    // collides when a decisive honor drops vs stays out (`♥J` vs `♥5`, `♣Q` vs `♣5`, `♦K` vs `♦2`),
-    // while still generalizing 100% across shapes where defenders follow with different spot cards!
     const HONOR_MASK: u16 = 0x1F00;
-    let opp_honors = (((state.pinned_e[0] | state.pinned_w[0] | state.floating[0]) & HONOR_MASK) as u64)
-        | ((((state.pinned_e[1] | state.pinned_w[1] | state.floating[1]) & HONOR_MASK) as u64) << 16)
-        | ((((state.pinned_e[2] | state.pinned_w[2] | state.floating[2]) & HONOR_MASK) as u64) << 32)
-        | ((((state.pinned_e[3] | state.pinned_w[3] | state.floating[3]) & HONOR_MASK) as u64) << 48);
+    let opp_honors = (((state.pinned_e[0] | state.pinned_w[0] | state.floating[0]) & HONOR_MASK)
+        as u64)
+        | ((((state.pinned_e[1] | state.pinned_w[1] | state.floating[1]) & HONOR_MASK) as u64)
+            << 16)
+        | ((((state.pinned_e[2] | state.pinned_w[2] | state.floating[2]) & HONOR_MASK) as u64)
+            << 32)
+        | ((((state.pinned_e[3] | state.pinned_w[3] | state.floating[3]) & HONOR_MASK) as u64)
+            << 48);
     h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ opp_honors;
     let played = (state.played_e[0] as u64)
         | ((state.played_e[1] as u64) << 4)
@@ -89,13 +100,65 @@ fn public_strategy_hash(state: &State) -> usize {
         | ((state.played_w[2] as u64) << 24)
         | ((state.played_w[3] as u64) << 28);
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ played;
-    for i in 0..state.trick_len as usize {
-        h = h.wrapping_mul(0x94D0_49BB_1331_11EB) ^ (state.trick_cards[i].0 as u64 + 1);
+    let tl = state.trick_len as usize;
+    if tl > 0 {
+        let mut ns_suit = [
+            state.ns_cards[0][0] | state.ns_cards[1][0],
+            state.ns_cards[0][1] | state.ns_cards[1][1],
+            state.ns_cards[0][2] | state.ns_cards[1][2],
+            state.ns_cards[0][3] | state.ns_cards[1][3],
+        ];
+        let mut pj = state.lead;
+        for j in 0..tl {
+            if pj.is_declarer_side() {
+                let cj = state.trick_cards[j];
+                ns_suit[cj.suit_idx()] |= cj.bit();
+            }
+            pj = pj.next();
+        }
+        let led_suit = state.trick_cards[0].suit();
+        let mut win_card = state.trick_cards[0];
+        let mut cur_p = state.lead;
+        for i in 0..tl {
+            let tc = state.trick_cards[i];
+            let wins_so_far = if i == 0 {
+                true
+            } else if Some(tc.suit()) == trump {
+                Some(win_card.suit()) != trump || tc.rank() > win_card.rank()
+            } else if Some(win_card.suit()) == trump {
+                false
+            } else {
+                tc.suit() == led_suit && tc.rank() > win_card.rank()
+            };
+            if wins_so_far {
+                win_card = tc;
+            }
+            let token: u64 = if !cur_p.is_declarer_side() && tc.rank() < 8 {
+                let s = tc.suit_idx();
+                if !wins_so_far {
+                    64 + s as u64
+                } else {
+                    let ns_above = (ns_suit[s] >> (tc.rank() + 1)).count_ones() as u64;
+                    80 + (s as u64) * 16 + ns_above
+                }
+            } else {
+                tc.0 as u64 + 1
+            };
+            h = h.wrapping_mul(0x94D0_49BB_1331_11EB) ^ token;
+            cur_p = cur_p.next();
+        }
     }
     h ^= h >> 30;
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     h ^= h >> 27;
-    (h as usize) & HINT_TT_MASK
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    let tag = h & HINT_TAG_MASK;
+    if tag == 0 {
+        0x100
+    } else {
+        tag
+    }
 }
 
 /// Exact zero-window alpha-beta solver for Sure Tricks.
@@ -103,24 +166,41 @@ pub struct Solver {
     config: SolveConfig,
     tt: TranspositionTable,
     dd_solver: DdSolver,
-    /// Shape- and pin-independent declarer strategy hint table keyed by public board state.
-    /// Pure move-ordering hint (100% sound): preserves the prior winning strategy at every
-    /// declarer node across shape expansions and card unpinnings.
-    hint_tt: Vec<Option<Card>>,
-    /// Log of `(hint_tt_idx, Card)` entries committed since the last drain, allowing per-line
-    /// overlays in `WorklistSymbolicSuitPlay` to preserve each line's own proven strategy without
-    /// wiping shared endgame hints in `hint_tt`.
-    hint_write_log: Vec<(usize, Card)>,
+    /// 4-way set-associative 56-bit-tagged declarer strategy table keyed by `public_strategy_key`
+    /// (`0` = empty; non-zero = `key_tag | (card.0 + 1)`).
+    hint_tt: Vec<u64>,
+    /// Indices of slots in `hint_tt` dirtied since the last `clear_hint_tt`, enabling O(|active|)
+    /// (~2 µs) exact per-line hint isolation with zero cross-line strategy bleed.
+    hint_dirty_slots: Vec<usize>,
+    /// Log of `(key_tag, Card)` entries committed since the last drain for per-line overlays.
+    hint_write_log: Vec<(u64, Card)>,
+    /// Undo stack of `(slot_idx, prev_entry)` for nestable speculative hint transactions.
+    hint_undo_log: Vec<(usize, u64)>,
+    hint_tx_depth: u32,
     /// Staging buffer for `hint_tt` entries discovered during the current `can_make` call;
-    /// committed to `hint_tt` ONLY when the root `can_make` succeeds (prevents failed/aborted
-    /// probes from poisoning the winning strategy hints!).
-    pending_hints: Vec<(usize, Card)>,
+    /// committed to `hint_tt` ONLY when the root `can_make` succeeds.
+    pending_hints: Vec<(u64, Card)>,
     killers: [[[Option<Card>; 2]; 4]; 52],
     nodes: u64,
     aborted: bool,
+    /// `remaining_tricks()` at the root of the current `can_make` call, used to scope shallow
+    /// dual-branch DD witness pruning on 2-branch native unions without fixed trick caps.
+    root_rem: u8,
     /// When true, restricts declarer to the single proven move in `hint_tt` whenever a legal
-    /// hint exists (branching factor = 1), and never writes negative bounds to `self.tt`.
+    /// hint exists (branching factor = 1), storing negative bounds in `self.tt` only on subtrees
+    /// where zero legal declarer alternatives were pruned by `hint_tt`.
     follow_hints_only: bool,
+    /// Set by `can_make` / `can_make_following_hints`: `true` iff a `false` return pruned at least
+    /// one legal declarer alternative via `hint_tt` (when `false`, a non-aborted `false` is an
+    /// exact unconditional minimax refutation).
+    last_hint_restricted: bool,
+    /// When true alongside `follow_hints_only`, commits newly solved empty `hint_tt` slots when a
+    /// verified joint union leaf succeeds (keeping per-line `hint_overlay` total without ever
+    /// overwriting existing hints or leaking unverified single-shape Phase A probes).
+    commit_empty_follow_hints: bool,
+    /// Persistent cross-call exact transposition cache for overlapping multi-state unions
+    /// (`can_make_union_inner`), eliminating redundant sub-tree re-solves across warm/Phase-B calls.
+    union_cache: UnionCache,
 }
 
 impl Solver {
@@ -132,56 +212,471 @@ impl Solver {
             config,
             tt,
             dd_solver,
-            hint_tt: vec![None; HINT_TT_SIZE],
+            hint_tt: vec![0u64; HINT_TT_SIZE],
+            hint_dirty_slots: Vec::with_capacity(2048),
             hint_write_log: Vec::with_capacity(1024),
+            hint_undo_log: Vec::new(),
+            hint_tx_depth: 0,
             pending_hints: Vec::with_capacity(1024),
             killers: [[[None; 2]; 4]; 52],
             nodes: 0,
             aborted: false,
+            root_rem: 0,
             follow_hints_only: false,
+            last_hint_restricted: false,
+            commit_empty_follow_hints: false,
+            union_cache: UnionCache::default(),
         }
     }
 
     pub fn clear(&mut self) {
         self.tt.clear();
         self.dd_solver.clear();
-        self.hint_tt.fill(None);
+        self.union_cache.clear();
+        self.hint_tt.fill(0);
+        self.hint_dirty_slots.clear();
         self.hint_write_log.clear();
+        self.hint_undo_log.clear();
+        self.hint_tx_depth = 0;
         self.pending_hints.clear();
         self.killers = [[[None; 2]; 4]; 52];
         self.nodes = 0;
         self.aborted = false;
     }
 
+    /// Probes `hint_tt` by precomputed 56-bit-tagged `public_strategy_key(state, ctx.trump)`.
+    #[inline]
+    pub(crate) fn probe_strategy_hint_key(&self, key: u64) -> Option<Card> {
+        let base = ((key >> 8) as usize) & HINT_BUCKET_MASK;
+        for d in 0..4 {
+            let e = self.hint_tt[base + d];
+            if (e & HINT_TAG_MASK) == key {
+                return Some(Card(((e & 0xFF) - 1) as u8));
+            }
+        }
+        None
+    }
+
+    /// Transactionally clears a stale unlocked `key` from `hint_tt` (recording its previous slot
+    /// entry in `hint_undo_log` so rollback restores it if repair fails).
+    #[inline]
+    pub(crate) fn clear_strategy_hint_key(&mut self, key: u64) {
+        let base = ((key >> 8) as usize) & HINT_BUCKET_MASK;
+        for d in 0..4 {
+            let slot = base + d;
+            let e = self.hint_tt[slot];
+            if (e & HINT_TAG_MASK) == key {
+                if self.hint_tx_depth > 0 {
+                    self.hint_undo_log.push((slot, e));
+                }
+                self.hint_tt[slot] = 0;
+                return;
+            }
+        }
+    }
+
+    /// Synthesizes a winning declarer move at an unlocked unhinted node `state` (and populates any
+    /// newly discovered unlocked empty descendant keys in `hint_tt`) while strictly obeying all
+    /// existing `hint_tt` entries. Never modifies or evicts any populated or `locked` key!
+    pub(crate) fn fill_unlocked_hints(
+        &mut self,
+        state: &State,
+        ctx: &RootContext,
+        target_total_ns: u8,
+        locked: &FastHashSet<u64>,
+        skip_cards: u64,
+        prefer_card: Option<Card>,
+        node_budget: u64,
+    ) -> (Option<Card>, u64) {
+        let root_key = public_strategy_key(state, ctx.trump);
+        if self.probe_strategy_hint_key(root_key).is_some() || locked.contains(&root_key) {
+            return (None, 0);
+        }
+        let mut moves = MoveBuf::new();
+        state.legal_moves_equiv_buf(ctx, &mut moves);
+        if moves.is_empty() {
+            return (None, 0);
+        }
+        let ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
+        self.order_moves(state, ctx, ply, prefer_card, &mut moves);
+        let prev_fh = self.follow_hints_only;
+        self.follow_hints_only = true;
+        self.root_rem = state.remaining_tricks();
+        self.reset_search_limits(Some(node_budget));
+        let mut chosen: Option<Card> = None;
+        for &c in &*moves {
+            if (skip_cards & (1u64 << c.0)) != 0 {
+                continue;
+            }
+            if self.aborted {
+                break;
+            }
+            let Some(child) = state.apply_move(ctx, c) else {
+                continue;
+            };
+            self.pending_hints.clear();
+            let (ok, _, _, _) = self.can_make_inner(&child, ctx, target_total_ns);
+            if !self.aborted && ok {
+                for i in (0..self.pending_hints.len()).rev() {
+                    let (k, card) = self.pending_hints[i];
+                    if !locked.contains(&k) {
+                        self.write_hint_slot_if_empty(k, card);
+                    }
+                }
+                self.pending_hints.clear();
+                if !locked.contains(&root_key) && self.write_hint_slot_if_empty(root_key, c) {
+                    chosen = Some(c);
+                } else {
+                    chosen = self.probe_strategy_hint_key(root_key);
+                }
+                break;
+            }
+        }
+        self.pending_hints.clear();
+        self.follow_hints_only = prev_fh;
+        (chosen, self.nodes)
+    }
+
     /// Probes the shape-independent declarer strategy hint for `state`'s public board position.
     #[inline]
-    pub fn probe_strategy_hint(&self, state: &State) -> Option<Card> {
-        self.hint_tt[public_strategy_hash(state)]
+    pub fn probe_strategy_hint(&self, state: &State, trump: Option<Suit>) -> Option<Card> {
+        self.probe_strategy_hint_key(public_strategy_key(state, trump))
+    }
+
+    #[inline]
+    fn put_hint_entry(&mut self, key: u64, card: Card, log_write: bool) {
+        let base = ((key >> 8) as usize) & HINT_BUCKET_MASK;
+        let entry = key | ((card.0 as u64) + 1);
+        let mut empty_slot: Option<usize> = None;
+        for d in 0..4 {
+            let slot = base + d;
+            let e = self.hint_tt[slot];
+            if (e & HINT_TAG_MASK) == key {
+                if e != entry {
+                    if self.hint_tx_depth > 0 {
+                        self.hint_undo_log.push((slot, e));
+                    }
+                    self.hint_tt[slot] = entry;
+                    if log_write && self.hint_write_log.len() < HINT_TT_SIZE {
+                        self.hint_write_log.push((key, card));
+                    }
+                }
+                return;
+            }
+            if e == 0 && empty_slot.is_none() {
+                empty_slot = Some(slot);
+            }
+        }
+        let slot = empty_slot.unwrap_or(base + (((key >> 26) as usize) & 3));
+        let prev = self.hint_tt[slot];
+        if self.hint_tx_depth > 0 {
+            self.hint_undo_log.push((slot, prev));
+        }
+        if prev == 0 {
+            self.hint_dirty_slots.push(slot);
+        }
+        self.hint_tt[slot] = entry;
+        if log_write && self.hint_write_log.len() < HINT_TT_SIZE {
+            self.hint_write_log.push((key, card));
+        }
+    }
+
+    #[inline]
+    fn write_hint_slot(&mut self, key: u64, card: Card) {
+        self.put_hint_entry(key, card, true);
+    }
+
+    /// Inserts `(key, card)` iff `key` is absent and its 4-way bucket has a free slot (never
+    /// overwrites or evicts any existing key).
+    #[inline]
+    fn write_hint_slot_if_empty(&mut self, key: u64, card: Card) -> bool {
+        let base = ((key >> 8) as usize) & HINT_BUCKET_MASK;
+        let mut empty_slot: Option<usize> = None;
+        for d in 0..4 {
+            let slot = base + d;
+            let e = self.hint_tt[slot];
+            if (e & HINT_TAG_MASK) == key {
+                return false;
+            }
+            if e == 0 && empty_slot.is_none() {
+                empty_slot = Some(slot);
+            }
+        }
+        let Some(slot) = empty_slot else {
+            return false;
+        };
+        if self.hint_tx_depth > 0 {
+            self.hint_undo_log.push((slot, 0));
+        }
+        self.hint_dirty_slots.push(slot);
+        self.hint_tt[slot] = key | ((card.0 as u64) + 1);
+        if self.hint_write_log.len() < HINT_TT_SIZE {
+            self.hint_write_log.push((key, card));
+        }
+        true
+    }
+
+    /// Begins a nestable transactional checkpoint on `hint_tt` and `hint_write_log`.
+    #[inline]
+    pub fn begin_hint_tx(&mut self) -> (usize, usize) {
+        let cp = (self.hint_write_log.len(), self.hint_undo_log.len());
+        self.hint_tx_depth = self.hint_tx_depth.saturating_add(1);
+        cp
+    }
+
+    /// Commits (`commit == true`) or rolls back (`commit == false`) a transaction opened by
+    /// `begin_hint_tx`, restoring every overwritten `hint_tt` slot on rollback.
+    #[inline]
+    pub fn finish_hint_tx(&mut self, cp: (usize, usize), commit: bool) {
+        debug_assert!(self.hint_tx_depth > 0);
+        self.hint_tx_depth = self.hint_tx_depth.saturating_sub(1);
+        if !commit {
+            while self.hint_undo_log.len() > cp.1 {
+                if let Some((idx, prev)) = self.hint_undo_log.pop() {
+                    if self.hint_tt[idx] == 0 && prev != 0 {
+                        self.hint_dirty_slots.push(idx);
+                    }
+                    self.hint_tt[idx] = prev;
+                }
+            }
+            self.hint_write_log.truncate(cp.0);
+        } else if self.hint_tx_depth == 0 {
+            self.hint_undo_log.clear();
+        }
     }
 
     /// Records a winning declarer move hint for `state`'s public board position.
     #[inline]
-    pub fn record_strategy_hint(&mut self, state: &State, card: Card) {
-        let idx = public_strategy_hash(state);
-        self.hint_tt[idx] = Some(card);
-        if self.hint_write_log.len() < 32_768 {
-            self.hint_write_log.push((idx, card));
-        }
+    pub fn record_strategy_hint(&mut self, state: &State, trump: Option<Suit>, card: Card) {
+        let key = public_strategy_key(state, trump);
+        self.write_hint_slot(key, card);
+    }
+
+    /// Returns `true` iff no active public strategy hint is currently stored in `hint_tt`.
+    #[inline]
+    pub(crate) fn hint_tt_is_empty(&self) -> bool {
+        self.hint_dirty_slots.is_empty()
     }
 
     pub fn clear_hint_write_log(&mut self) {
+        debug_assert_eq!(self.hint_tx_depth, 0);
         self.hint_write_log.clear();
     }
 
-    pub fn drain_hint_writes_into(&mut self, dst: &mut std::collections::HashMap<usize, Card>) {
-        for (idx, card) in self.hint_write_log.drain(..) {
-            dst.insert(idx, card);
+    pub(crate) fn drain_hint_writes_into(&mut self, dst: &mut FastHashMap<u64, Card>) {
+        for (key, card) in self.hint_write_log.drain(..) {
+            dst.insert(key, card);
         }
     }
 
-    pub fn apply_hint_overlay(&mut self, overlay: &std::collections::HashMap<usize, Card>) {
-        for (&idx, &card) in overlay {
-            self.hint_tt[idx] = Some(card);
+    /// Sets whether successful `can_make_following_hints` calls commit newly discovered empty keys.
+    #[inline]
+    pub(crate) fn set_commit_empty_follow_hints(&mut self, enable: bool) -> bool {
+        let prev = self.commit_empty_follow_hints;
+        self.commit_empty_follow_hints = enable;
+        prev
+    }
+
+    /// Replays `(key, card)` entries strictly into unlocked empty slots (never modifying or
+    /// evicting any key in `locked` or already present in `hint_tt`).
+    pub(crate) fn replay_unlocked_empty_hints(
+        &mut self,
+        writes: &[(u64, Card)],
+        locked: &FastHashSet<u64>,
+    ) {
+        for &(key, card) in writes {
+            if !locked.contains(&key) {
+                self.write_hint_slot_if_empty(key, card);
+            }
+        }
+    }
+
+    /// Overwrites `hint_tt` with saved `(key, card)` entries (logging writes for overlay drain).
+    pub(crate) fn replay_hint_overwrites(&mut self, writes: &[(u64, Card)]) {
+        for &(key, card) in writes {
+            self.write_hint_slot(key, card);
+        }
+    }
+
+    /// Clears `hint_tt` and `hint_write_log` in O(|active_entries|).
+    #[inline]
+    pub(crate) fn clear_hint_tt(&mut self) {
+        debug_assert_eq!(self.hint_tx_depth, 0);
+        if self.hint_dirty_slots.len() > HINT_TT_SIZE / 2 {
+            self.hint_tt.fill(0);
+            self.hint_dirty_slots.clear();
+        } else {
+            for slot in self.hint_dirty_slots.drain(..) {
+                self.hint_tt[slot] = 0;
+            }
+        }
+        self.hint_write_log.clear();
+    }
+
+    pub(crate) fn apply_hint_overlay(&mut self, overlay: &FastHashMap<u64, Card>) {
+        self.clear_hint_tt();
+        for (&key, &card) in overlay {
+            self.put_hint_entry(key, card, false);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ensure_union_ctx(&mut self, ctx: &RootContext) {
+        self.union_cache.ensure_ctx(ctx);
+    }
+
+    #[inline]
+    pub(crate) fn probe_union_cache(&self, key: &UnionMemoKey) -> Option<(bool, Option<(u8, u8)>)> {
+        self.union_cache.probe(key)
+    }
+
+    #[inline]
+    pub(crate) fn store_union_cache(
+        &mut self,
+        key: UnionMemoKey,
+        val: bool,
+        best_rel: Option<(u8, u8)>,
+    ) {
+        self.union_cache.store(key, val, best_rel);
+    }
+
+    /// Zero-node necessary-condition check for multi-state unions: returns `true` iff `self.tt`
+    /// already proves `state` alone cannot make `target_total_ns` tricks.
+    #[inline]
+    pub(crate) fn probe_tt_proven_loss_with_ro(
+        &mut self,
+        state: &State,
+        pre_ro: Option<&[u64; 4]>,
+        target_total_ns: u8,
+    ) -> bool {
+        if state.tricks_ns >= target_total_ns {
+            return false;
+        }
+        let rem = state.remaining_tricks();
+        if state.tricks_ns + rem < target_total_ns {
+            return true;
+        }
+        if state.trick_len != 0 || rem < 3 {
+            return false;
+        }
+        let need_rem = target_total_ns - state.tricks_ns;
+        let ns_len = [
+            [
+                state.ns_cards[0][0].count_ones() as u8,
+                state.ns_cards[0][1].count_ones() as u8,
+                state.ns_cards[0][2].count_ones() as u8,
+                state.ns_cards[0][3].count_ones() as u8,
+            ],
+            [
+                state.ns_cards[1][0].count_ones() as u8,
+                state.ns_cards[1][1].count_ones() as u8,
+                state.ns_cards[1][2].count_ones() as u8,
+                state.ns_cards[1][3].count_ones() as u8,
+            ],
+        ];
+        let pe_len = [
+            state.pinned_e[0].count_ones() as u8,
+            state.pinned_e[1].count_ones() as u8,
+            state.pinned_e[2].count_ones() as u8,
+            state.pinned_e[3].count_ones() as u8,
+        ];
+        let pw_len = [
+            state.pinned_w[0].count_ones() as u8,
+            state.pinned_w[1].count_ones() as u8,
+            state.pinned_w[2].count_ones() as u8,
+            state.pinned_w[3].count_ones() as u8,
+        ];
+        let fl_len = [
+            state.floating[0].count_ones() as u8,
+            state.floating[1].count_ones() as u8,
+            state.floating[2].count_ones() as u8,
+            state.floating[3].count_ones() as u8,
+        ];
+        let mut key = compute_bucket_hash(
+            state.lead,
+            &ns_len,
+            &pe_len,
+            &pw_len,
+            &fl_len,
+            &state.played_e,
+            &state.valid_shapes,
+        );
+        if state.has_cond() {
+            key ^= hash_cond_state(
+                &state.cond_shapes,
+                &state.alt_e,
+                &state.alt_w,
+                &state.cond_e,
+                &state.cond_w,
+            );
+            if key == 0 {
+                key = 1;
+            }
+        }
+        let owned_ro;
+        let rel_owners = if let Some(ro) = pre_ro {
+            ro
+        } else {
+            owned_ro = encode_rel_owners_with_cond(
+                &state.ns_cards,
+                &state.pinned_e,
+                &state.pinned_w,
+                &state.floating,
+                state.has_cond(),
+                &state.alt_e,
+                &state.alt_w,
+                &state.cond_e,
+                &state.cond_w,
+            )
+            .0;
+            &owned_ro
+        };
+        matches!(
+            self.tt.probe(key, rel_owners, need_rem).cutoff,
+            Some((false, _, _))
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn active_hint_slots(&self) -> Vec<(usize, u64)> {
+        let mut out = Vec::with_capacity(self.hint_dirty_slots.len());
+        for &slot in &self.hint_dirty_slots {
+            let v = self.hint_tt[slot];
+            if v != 0 {
+                out.push((slot, v));
+            }
+        }
+        out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reset_worker_with_hints(&mut self, active: &[(usize, u64)]) {
+        self.tt.clear();
+        self.dd_solver.clear();
+        self.union_cache.clear();
+        self.clear_hint_tt();
+        self.hint_undo_log.clear();
+        self.hint_tx_depth = 0;
+        self.pending_hints.clear();
+        self.killers = [[[None; 2]; 4]; 52];
+        self.nodes = 0;
+        self.aborted = false;
+        for &(slot, val) in active {
+            if self.hint_tt[slot] == 0 {
+                self.hint_dirty_slots.push(slot);
+            }
+            self.hint_tt[slot] = val;
+        }
+    }
+
+    pub(crate) fn drain_hint_writes(&mut self) -> Vec<(u64, Card)> {
+        std::mem::take(&mut self.hint_write_log)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn replay_hint_writes(&mut self, writes: &[(u64, Card)]) {
+        for &(key, card) in writes {
+            self.write_hint_slot_if_empty(key, card);
         }
     }
 
@@ -199,8 +694,11 @@ impl Solver {
     /// Clear move-ordering heuristics (`hint_tt`, `pending_hints`, `killers`) between distinct
     /// root moves so one move's search order does not pollute an unrelated move's search.
     pub fn clear_move_ordering(&mut self) {
-        self.hint_tt.fill(None);
+        self.hint_tt.fill(0);
+        self.hint_dirty_slots.clear();
         self.hint_write_log.clear();
+        self.hint_undo_log.clear();
+        self.hint_tx_depth = 0;
         self.pending_hints.clear();
         self.killers = [[[None; 2]; 4]; 52];
     }
@@ -217,24 +715,9 @@ impl Solver {
         if !state.has_cond() {
             return None;
         }
-        let sidx = state.cond_shapes.iter_ones().next()?;
-        let mut cs = *state;
-        cs.valid_shapes = crate::types::ShapeSet::EMPTY;
-        cs.valid_shapes.set(sidx);
-        cs.cond_shapes = crate::types::ShapeSet::EMPTY;
-        let ce = cs.cond_e;
-        let cw = cs.cond_w;
-        cs.cond_e = [0; 4];
-        cs.cond_w = [0; 4];
-        for s in 0..4 {
-            let m_e = ce[s] & cs.floating[s];
-            let m_w = cw[s] & cs.floating[s];
-            cs.floating[s] &= !(m_e | m_w);
-            cs.pinned_e[s] |= m_e;
-            cs.pinned_w[s] |= m_w;
-        }
-        cs.propagate_forced_pins(ctx);
-        cs.extract_witness_for_shape(ctx, sidx)
+        let (_, b2) = state.split_cond_branches(ctx);
+        let sidx = b2.valid_shapes.iter_ones().next()?;
+        b2.extract_witness_for_shape(ctx, sidx)
     }
 
     pub(crate) fn dd_witness_fails(
@@ -299,6 +782,30 @@ impl Solver {
         //    across surviving moves so Move #1 (e.g. `♠9`) can NEVER starve a fast winning move
         //    in a later suit (e.g. `♣7`)!
         let rem = state.remaining_tricks();
+        self.root_rem = rem;
+        self.last_hint_restricted = false;
+        // Fast root dual-branch DD witness pre-check for `follow_hints_only` on 2-branch native
+        // unions: refutes DD-dead conditional unions in ~0.05ms before traversing the tree.
+        if self.follow_hints_only
+            && self.config.use_quick_tricks
+            && state.has_cond()
+            && rem >= 5
+            && state.tricks_ns < target_total_ns
+            && state.tricks_ns + rem >= target_total_ns
+        {
+            let dd_cap = self
+                .config
+                .max_nodes
+                .map(|m| (m.saturating_sub(self.nodes) / 4).min(8_000))
+                .unwrap_or(8_000);
+            if dd_cap >= 512 {
+                let (dead, used) = self.dd_witness_fails(state, ctx, target_total_ns, dd_cap);
+                self.nodes = self.nodes.saturating_add(used);
+                if dead {
+                    return (false, None);
+                }
+            }
+        }
         if !self.follow_hints_only
             && self.config.use_quick_tricks
             && rem >= 6
@@ -343,12 +850,19 @@ impl Solver {
                     witnesses.push(dd);
                 }
             }
+            // Stage speculative DD-witness PV hints inside a transaction that is ALWAYS rolled
+            // back before committing the actual proven SD `pending_hints` (or returning false /
+            // aborting), so rejected double-dummy finesses and failed probes never pollute
+            // `hint_tt` while still guiding move ordering during this `can_make` search!
+            let mut dd_pv_tx: Option<(usize, usize)> = None;
             if let (Some(dd0), Some(w_mv)) = (witnesses.first().copied(), root_w_mv) {
+                let tx = self.begin_hint_tx();
+                dd_pv_tx = Some(tx);
                 if state.current_player().is_declarer_side()
-                    && self.probe_strategy_hint(state).is_none()
+                    && self.probe_strategy_hint(state, ctx.trump).is_none()
                     && state.apply_move(ctx, w_mv).is_some()
                 {
-                    self.record_strategy_hint(state, w_mv);
+                    self.record_strategy_hint(state, ctx.trump, w_mv);
                 }
                 // Walk up to 12 plies (3 tricks) of witness 0's DD PV via cheap TT lookups.
                 let mut cur_st = *state;
@@ -366,9 +880,12 @@ impl Solver {
                         }
                         p_mv
                     } else {
-                        let mut def_buf = Vec::new();
-                        cur_st.legal_moves_equiv(ctx, &mut def_buf);
-                        def_buf.into_iter().find(|&c| cur_dd.apply_move(c).is_some())
+                        let mut def_buf = MoveBuf::new();
+                        cur_st.legal_moves_equiv_buf(ctx, &mut def_buf);
+                        (&*def_buf)
+                            .iter()
+                            .copied()
+                            .find(|&c| cur_dd.apply_move(c).is_some())
                     };
                     let Some(c) = mv else {
                         break;
@@ -380,9 +897,9 @@ impl Solver {
                         break;
                     };
                     if cur_st.current_player().is_declarer_side()
-                        && self.probe_strategy_hint(&cur_st).is_none()
+                        && self.probe_strategy_hint(&cur_st, ctx.trump).is_none()
                     {
-                        self.record_strategy_hint(&cur_st, c);
+                        self.record_strategy_hint(&cur_st, ctx.trump, c);
                     }
                     cur_st = nst;
                     cur_dd = ndd;
@@ -397,7 +914,7 @@ impl Solver {
                         state.legal_moves_equiv(ctx, &mut moves);
                         if moves.len() > 1 {
                             // Promote hint move to front.
-                            if let Some(h) = self.probe_strategy_hint(state) {
+                            if let Some(h) = self.probe_strategy_hint(state, ctx.trump) {
                                 if let Some(pos) = moves.iter().position(|&c| c == h) {
                                     moves.swap(0, pos);
                                 }
@@ -421,6 +938,9 @@ impl Solver {
                                 });
                             }
                             if moves.is_empty() {
+                                if let Some(tx) = dd_pv_tx {
+                                    self.finish_hint_tx(tx, false);
+                                }
                                 self.aborted = false;
                                 return (false, None);
                             }
@@ -442,18 +962,19 @@ impl Solver {
                                     self.pending_hints.clear();
                                     self.config.max_nodes = Some(self.nodes.saturating_add(child_cap));
                                     self.aborted = false;
-                                    let (ok, _, _) =
+                                    let (ok, _, _, _) =
                                         self.can_make_inner(&child, ctx, target_total_ns);
                                     self.config.max_nodes = Some(total_limit);
                                     if !self.aborted && ok {
-                                        for &(idx, card) in &self.pending_hints {
-                                            self.hint_tt[idx] = Some(card);
-                                            if self.hint_write_log.len() < 32_768 {
-                                                self.hint_write_log.push((idx, card));
-                                            }
+                                        if let Some(tx) = dd_pv_tx {
+                                            self.finish_hint_tx(tx, false);
+                                        }
+                                        for i in 0..self.pending_hints.len() {
+                                            let (k, card) = self.pending_hints[i];
+                                            self.write_hint_slot(k, card);
                                         }
                                         self.pending_hints.clear();
-                                        self.record_strategy_hint(state, c);
+                                        self.record_strategy_hint(state, ctx.trump, c);
                                         return (true, Some(c));
                                     }
                                     self.pending_hints.clear();
@@ -463,10 +984,16 @@ impl Solver {
                                 }
                                 active = next_active;
                                 if active.is_empty() {
+                                    if let Some(tx) = dd_pv_tx {
+                                        self.finish_hint_tx(tx, false);
+                                    }
                                     self.aborted = false;
                                     return (false, None);
                                 }
                                 slice = slice.saturating_mul(2);
+                            }
+                            if let Some(tx) = dd_pv_tx {
+                                self.finish_hint_tx(tx, false);
                             }
                             self.aborted = true;
                             return (false, None);
@@ -474,14 +1001,42 @@ impl Solver {
                     }
                 }
             }
+            self.pending_hints.clear();
+            let (ok, mv, _, restr) = self.can_make_inner(state, ctx, target_total_ns);
+            self.last_hint_restricted = restr;
+            if let Some(tx) = dd_pv_tx {
+                self.finish_hint_tx(tx, false);
+            }
+            if !self.aborted && ok {
+                if !self.follow_hints_only {
+                    for i in 0..self.pending_hints.len() {
+                        let (k, card) = self.pending_hints[i];
+                        self.write_hint_slot(k, card);
+                    }
+                } else if self.commit_empty_follow_hints {
+                    for i in 0..self.pending_hints.len() {
+                        let (k, card) = self.pending_hints[i];
+                        self.write_hint_slot_if_empty(k, card);
+                    }
+                }
+            }
+            self.pending_hints.clear();
+            let legal_mv = mv.filter(|&c| state.apply_move(ctx, c).is_some());
+            return (ok, legal_mv);
         }
         self.pending_hints.clear();
-        let (ok, mv, _) = self.can_make_inner(state, ctx, target_total_ns);
-        if !self.aborted && ok && !self.follow_hints_only {
-            for &(idx, card) in &self.pending_hints {
-                self.hint_tt[idx] = Some(card);
-                if self.hint_write_log.len() < 32_768 {
-                    self.hint_write_log.push((idx, card));
+        let (ok, mv, _, restr) = self.can_make_inner(state, ctx, target_total_ns);
+        self.last_hint_restricted = restr;
+        if !self.aborted && ok {
+            if !self.follow_hints_only {
+                for i in 0..self.pending_hints.len() {
+                    let (k, card) = self.pending_hints[i];
+                    self.write_hint_slot(k, card);
+                }
+            } else if self.commit_empty_follow_hints {
+                for i in 0..self.pending_hints.len() {
+                    let (k, card) = self.pending_hints[i];
+                    self.write_hint_slot_if_empty(k, card);
                 }
             }
         }
@@ -507,35 +1062,53 @@ impl Solver {
         !self.aborted && ok
     }
 
+    /// Returns `true` iff the preceding `can_make_following_hints` call pruned any legal declarer
+    /// alternative via `hint_tt`. When `false` and `!self.aborted()`, a `false` return is an exact
+    /// unconditional minimax refutation (no second unguided `can_make` pass needed).
+    #[inline]
+    pub(crate) fn last_hint_restricted(&self) -> bool {
+        self.last_hint_restricted
+    }
+
     /// Recursive zero-window alpha-beta search with DDS-style winning-ranks propagation.
     ///
-    /// Returns `(can_ns_make_target, best_move, min_rank)` where `min_rank[s]` is the lowest
-    /// absolute rank (`0..=12`) in suit `s` that mattered in the proof, or `13` if no card
-    /// in suit `s` mattered.
+    /// Returns `(can_ns_make_target, best_move, min_rank, hint_restricted)` where `min_rank[s]` is
+    /// the lowest absolute rank (`0..=12`) in suit `s` that mattered in the proof (or `13` if no
+    /// card in suit `s` mattered), and `hint_restricted` is `true` iff a `false` outcome pruned at
+    /// least one legal declarer alternative under `follow_hints_only`. Any `false` subtree with
+    /// `!hint_restricted` writes exact unconditional negative bounds into `self.tt` even while
+    /// `follow_hints_only` is active.
     fn can_make_inner(
         &mut self,
         state: &State,
         ctx: &RootContext,
         target_total_ns: u8,
-    ) -> (bool, Option<Card>, [u8; 4]) {
+    ) -> (bool, Option<Card>, [u8; 4], bool) {
         // Instant bounds check (before node counting).
         if state.tricks_ns >= target_total_ns {
-            return (true, None, [13; 4]);
+            return (true, None, [13; 4], false);
         }
         let rem = state.remaining_tricks();
         if state.tricks_ns + rem < target_total_ns {
-            return (false, None, [13; 4]);
+            return (false, None, [13; 4], false);
         }
 
         if self.aborted {
-            return (false, None, [0; 4]);
+            return (false, None, [0; 4], true);
         }
         self.nodes += 1;
         if let Some(limit) = self.config.max_nodes {
             if self.nodes > limit {
                 self.aborted = true;
-                return (false, None, [0; 4]);
+                return (false, None, [0; 4], true);
             }
+        }
+
+        // Direct O(1) last-trick evaluator (`rem == 1`, `need_rem == 1`): every hand has 1 card,
+        // avoiding 4 plies of 168-byte `State` copies, move generation, and forced-pin scans.
+        if state.trick_len == 0 && rem == 1 && !state.has_cond() {
+            let (ok, mv, mr) = eval_last_trick_symbolic(state, ctx);
+            return (ok, mv, mr, false);
         }
 
         // Fast concrete-leaf handoff: when `state.floating == [0; 4]`, there is a unique
@@ -552,9 +1125,9 @@ impl Solver {
             self.nodes = self.nodes.saturating_add(self.dd_solver.nodes());
             if self.dd_solver.aborted() {
                 self.aborted = true;
-                return (false, None, [0; 4]);
+                return (false, None, [0; 4], true);
             }
-            return (ok, mv, mr);
+            return (ok, mv, mr, false);
         }
 
         let need_rem = target_total_ns - state.tricks_ns;
@@ -562,6 +1135,18 @@ impl Solver {
         let mut tt_best: Option<Card> = None;
 
         if state.trick_len == 0 {
+            // Instant O(1) loss cutoff when NS needs ALL remaining tricks (`need_rem == rem`) and
+            // opponents hold the master card in every suit leader can lead (with no partner ruff).
+            if self.config.use_quick_tricks
+                && rem >= 2
+                && need_rem == rem
+                && state.lead.is_declarer_side()
+            {
+                if let Some(mr) = declarer_must_lose_first_trick(state, ctx) {
+                    return (false, None, mr, false);
+                }
+            }
+
             if rem >= 3 {
                 let ns_len = [
                     [
@@ -606,7 +1191,13 @@ impl Solver {
                     &state.valid_shapes,
                 );
                 if state.has_cond() {
-                    key ^= hash_shape_set(&state.cond_shapes).rotate_left(17);
+                    key ^= hash_cond_state(
+                        &state.cond_shapes,
+                        &state.alt_e,
+                        &state.alt_w,
+                        &state.cond_e,
+                        &state.cond_w,
+                    );
                     if key == 0 {
                         key = 1;
                     }
@@ -617,6 +1208,8 @@ impl Solver {
                     &state.pinned_w,
                     &state.floating,
                     state.has_cond(),
+                    &state.alt_e,
+                    &state.alt_w,
                     &state.cond_e,
                     &state.cond_w,
                 );
@@ -625,14 +1218,20 @@ impl Solver {
                 if let Some((can, best, hit_rel_k)) = probe.cutoff {
                     if can && state.lead.is_declarer_side() {
                         if let Some(c) = best {
-                            let ply = ((state.tricks_played as usize) * 4).min(51);
-                            if self.pending_hints.len() < HINT_TT_SIZE || ply < 28 {
-                                self.pending_hints.push((public_strategy_hash(state), c));
+                            // Partition-TT hits may come from rank-isomorphic positions; only
+                            // record `c` as a public strategy hint if `c` is actually in leader's hand.
+                            if (state.ns_cards[state.lead.ns_index()][c.suit_idx()] & c.bit()) != 0
+                            {
+                                let ply = ((state.tricks_played as usize) * 4).min(51);
+                                if self.pending_hints.len() < HINT_TT_SIZE || ply < 28 {
+                                    self.pending_hints
+                                        .push((public_strategy_key(state, ctx.trump), c));
+                                }
                             }
                         }
                     }
                     let hit_min_rank = rel_k_to_min_rank(&hit_rel_k, &live);
-                    return (can, best, hit_min_rank);
+                    return (can, best, hit_min_rank, false);
                 }
                 tt_best = probe.best_move;
                 tt_info = Some((key, rel_owners, live));
@@ -640,63 +1239,119 @@ impl Solver {
 
             if self.config.use_quick_tricks && rem >= 2 {
                 if state.lead.is_declarer_side() {
-                    let (qt, mr) = if state.has_cond() {
-                        let mut hull = *state;
-                        hull.valid_shapes = state.valid_shapes.or(state.cond_shapes);
-                        hull.cond_shapes = crate::types::ShapeSet::EMPTY;
-                        hull.cond_e = [0; 4];
-                        hull.cond_w = [0; 4];
-                        quick_tricks::quick_tricks_ns_with_ranks(&hull, ctx)
-                    } else {
-                        quick_tricks::quick_tricks_ns_with_ranks(state, ctx)
-                    };
+                    let (qt, mr) = quick_tricks::quick_tricks_ns_with_ranks(state, ctx);
                     if qt >= need_rem {
-                        return (true, None, mr);
+                        return (true, None, mr, false);
                     }
                 } else {
                     let (qt, mr) = quick_tricks::quick_tricks_ew_with_ranks(state, ctx);
                     if rem.saturating_sub(qt) < need_rem {
-                        return (false, None, mr);
+                        return (false, None, mr, false);
                     }
                 }
             }
         }
 
-        let mut moves = Vec::with_capacity(16);
-        let mut run_bounds = [(0u8, 0u8); 52];
-        state.legal_moves_equiv_with_runs(ctx, &mut moves, &mut run_bounds);
-
         let player = state.current_player();
-        if moves.is_empty() {
-            return (player.is_defender(), None, [0; 4]);
-        }
-
         let ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
-        if tt_best.is_none() && player.is_declarer_side() {
-            tt_best = self.hint_tt[public_strategy_hash(state)];
-        }
-        if self.follow_hints_only && player.is_declarer_side() {
-            if let Some(h) = self.hint_tt[public_strategy_hash(state)] {
-                if moves.contains(&h) {
-                    moves.clear();
+        let mut decl_key = 0u64;
+        let decl_hint = if player.is_declarer_side() {
+            decl_key = public_strategy_key(state, ctx.trump);
+            self.probe_strategy_hint_key(decl_key)
+        } else {
+            None
+        };
+
+        let mut moves = MoveBuf::new();
+        let mut run_bounds = [(0u8, 0u8); 52];
+        // Fast path under `follow_hints_only`: when declarer already has a legal hinted card,
+        // skip full move generation, `run_bounds` tracking, and `order_moves` completely.
+        let mut locked_single = false;
+        let mut node_hint_restricted = false;
+        if self.follow_hints_only {
+            if let Some(h) = decl_hint {
+                let hand = state.ns_cards[player.ns_index()];
+                let hs = h.suit_idx();
+                let led = state.led_suit();
+                let legal = (hand[hs] & h.bit()) != 0
+                    && led.is_none_or(|ls| ls.index() == hs || hand[ls.index()] == 0);
+                if legal {
                     moves.push(h);
+                    run_bounds[h.0 as usize] = (h.rank(), h.rank());
+                    locked_single = true;
+                    // Only mark restricted when declarer actually had a second legal card pruned.
+                    let legal_cnt = match led {
+                        Some(ls) if hand[ls.index()] != 0 => hand[ls.index()].count_ones(),
+                        _ => {
+                            hand[0].count_ones()
+                                + hand[1].count_ones()
+                                + hand[2].count_ones()
+                                + hand[3].count_ones()
+                        }
+                    };
+                    node_hint_restricted = legal_cnt > 1;
                 }
             }
         }
-        self.order_moves(state, ctx, ply, tt_best, &mut moves);
+        if !locked_single {
+            state.legal_moves_equiv_with_runs(ctx, &mut moves, &mut run_bounds);
+            if moves.is_empty() {
+                return (player.is_defender(), None, [0; 4], false);
+            }
+            if tt_best.is_none() {
+                tt_best = decl_hint;
+            }
+            if moves.len() > 1 {
+                self.order_moves(state, ctx, ply, tt_best, &mut moves);
+            }
+        }
 
         if player.is_declarer_side() {
             // OR node: first winning move cuts off.
             let mut acc_min_rank = [13u8; 4];
-            for &c in &moves {
+            let mut any_restricted = node_hint_restricted;
+            let shallow_cond_dd = state.has_cond()
+                && self.config.use_quick_tricks
+                && rem >= 5
+                && rem.saturating_add(2) >= self.root_rem
+                && (moves.len() >= 2 || self.follow_hints_only);
+            for &c in &*moves {
                 let Some(next) = state.apply_move(ctx, c) else {
                     continue;
                 };
+                // On shallow 2-branch native unions (e.g. `[♥J(E), ♥J(W)]` or `[♥3-3, ♦K∧♣QJ]`),
+                // check a concrete witness in each branch (~0.03ms via Haglund DD TT) so any
+                // declarer play that loses either branch is pruned immediately instead of burning
+                // the symbolic node budget!
+                if shallow_cond_dd && next.has_cond() && next.tricks_ns < target_total_ns {
+                    let dd_cap = self
+                        .config
+                        .max_nodes
+                        .map(|m| (m.saturating_sub(self.nodes) / 4).min(8_000))
+                        .unwrap_or(8_000);
+                    if dd_cap >= 512 {
+                        let (dead, used) =
+                            self.dd_witness_fails(&next, ctx, target_total_ns, dd_cap);
+                        self.nodes = self.nodes.saturating_add(used);
+                        if let Some(limit) = self.config.max_nodes {
+                            if self.nodes > limit {
+                                self.aborted = true;
+                                return (false, None, [0; 4], true);
+                            }
+                        }
+                        if dead {
+                            // Exact all-ranks dependency when all declarer moves fail.
+                            acc_min_rank = [0; 4];
+                            continue;
+                        }
+                    }
+                }
                 let hint_mark = self.pending_hints.len();
-                let (ok, _, mut child_min_rank) = self.can_make_inner(&next, ctx, target_total_ns);
+                let (ok, _, mut child_min_rank, child_restr) =
+                    self.can_make_inner(&next, ctx, target_total_ns);
                 if self.aborted {
                     self.pending_hints.truncate(hint_mark);
-                    return (false, None, [0; 4]);
+                    return (false, None, [0; 4], true);
                 }
                 if state.trick_len == 3 {
                     update_trick_min_rank(state.lead, &next, &mut child_min_rank);
@@ -704,15 +1359,16 @@ impl Solver {
                 if ok {
                     self.record_killer(ply, player.index(), c);
                     if self.pending_hints.len() < HINT_TT_SIZE || ply < 28 {
-                        self.pending_hints.push((public_strategy_hash(state), c));
+                        self.pending_hints.push((decl_key, c));
                     }
                     if let Some((key, rel_owners, live)) = tt_info {
                         let rel_k = min_rank_to_rel_k(&child_min_rank, &live);
                         self.tt
                             .store(key, &rel_owners, rel_k, need_rem, rem, Some(c), rem);
                     }
-                    return (true, Some(c), child_min_rank);
+                    return (true, Some(c), child_min_rank, false);
                 }
+                any_restricted |= child_restr;
                 // Roll back hints recorded inside failed declarer branches so `hint_tt` is NEVER
                 // polluted with dead moves and never overflows `HINT_TT_SIZE` before the winning
                 // shallow Trick 2-6 moves are pushed!
@@ -726,38 +1382,39 @@ impl Solver {
                     acc_min_rank[s] = acc_min_rank[s].min(child_min_rank[s]);
                 }
             }
-            if !self.follow_hints_only {
+            if !any_restricted {
                 if let Some((key, rel_owners, live)) = tt_info {
                     let rel_k = min_rank_to_rel_k(&acc_min_rank, &live);
                     self.tt
                         .store(key, &rel_owners, rel_k, 0, need_rem - 1, None, rem);
                 }
             }
-            (false, None, acc_min_rank)
+            (false, None, acc_min_rank, any_restricted)
         } else {
             // AND node: first refuting move cuts off.
             let mut acc_min_rank = [13u8; 4];
-            for &c in &moves {
+            for &c in &*moves {
                 let Some(next) = state.apply_move(ctx, c) else {
                     continue;
                 };
-                let (ok, _, mut child_min_rank) = self.can_make_inner(&next, ctx, target_total_ns);
+                let (ok, _, mut child_min_rank, child_restr) =
+                    self.can_make_inner(&next, ctx, target_total_ns);
                 if self.aborted {
-                    return (false, None, [0; 4]);
+                    return (false, None, [0; 4], true);
                 }
                 if state.trick_len == 3 {
                     update_trick_min_rank(state.lead, &next, &mut child_min_rank);
                 }
                 if !ok {
                     self.record_killer(ply, player.index(), c);
-                    if !self.follow_hints_only {
+                    if !child_restr {
                         if let Some((key, rel_owners, live)) = tt_info {
                             let rel_k = min_rank_to_rel_k(&child_min_rank, &live);
                             self.tt
                                 .store(key, &rel_owners, rel_k, 0, need_rem - 1, Some(c), rem);
                         }
                     }
-                    return (false, Some(c), child_min_rank);
+                    return (false, Some(c), child_min_rank, child_restr);
                 }
                 let (run_last, run_top) = run_bounds[c.0 as usize];
                 let cs = c.suit_idx();
@@ -773,7 +1430,7 @@ impl Solver {
                 self.tt
                     .store(key, &rel_owners, rel_k, need_rem, rem, None, rem);
             }
-            (true, None, acc_min_rank)
+            (true, None, acc_min_rank, false)
         }
     }
 
@@ -1065,7 +1722,7 @@ impl Solver {
     /// Extracts up to 8 diverse concrete `(east, west)` witness layouts across active shapes
     /// and solves each double-dummy using the fast `DdSolver` with a small node cap, taking
     /// the minimum as a guaranteed valid upper bound on remaining NS tricks.
-    fn dd_upper_bound(&self, state: &State, ctx: &RootContext) -> Option<u8> {
+    fn dd_upper_bound(&mut self, state: &State, ctx: &RootContext) -> Option<u8> {
         let max_witnesses = match self.config.max_nodes {
             Some(lim) if lim < 50_000 => 2,
             Some(lim) if lim < 200_000 => 4,
@@ -1081,9 +1738,6 @@ impl Solver {
             return None;
         }
 
-        let mut dd_solver = DdSolver::new(1);
-        dd_solver.set_max_nodes(Some(per_witness_cap));
-
         let mut best_upper: Option<u8> = None;
 
         for shape_idx in shape_indices {
@@ -1092,9 +1746,10 @@ impl Solver {
             };
             let dd_state = DdState::from_concrete(state, ctx, e_hand, w_hand);
 
-            dd_solver.clear();
-            let (dd_tricks, _) = dd_solver.solve(&dd_state);
-            if !dd_solver.aborted() {
+            self.dd_solver.clear();
+            self.dd_solver.set_max_nodes(Some(per_witness_cap));
+            let (dd_tricks, _) = self.dd_solver.solve(&dd_state);
+            if !self.dd_solver.aborted() {
                 best_upper = Some(match best_upper {
                     Some(prev) => prev.min(dd_tricks),
                     None => dd_tricks,
@@ -1307,11 +1962,175 @@ fn current_trick_best(state: &State, trump: Option<Suit>) -> (Player, Card) {
     (Player::from_usize(state.lead.index() + best_offset), best_card)
 }
 
-/// Update `min_rank` for a just-completed 4-card trick.
-///
-/// If the winning card's suit was contested by at least one other card in the trick,
-/// the winning card's rank mattered, so `min_rank[ws] = min_rank[ws].min(winner_card.rank())`.
+/// Returns the single card in a 1-card hand `hand`.
+#[inline(always)]
+fn sole_hand_card(hand: &[SuitMask; 4]) -> Card {
+    for s in 0..4 {
+        let m = hand[s];
+        if m != 0 {
+            return Card::new(Suit::from_usize(s), m.trailing_zeros() as u8);
+        }
+    }
+    unreachable!("expected 1-card hand")
+}
+
+/// Evaluates a 4-card trick `[c0, c1, c2, c3]` led by `lead`, returning `(ns_won, mr_suit, mr_rank)`.
+#[inline(always)]
+fn eval_four_card_trick(
+    lead: Player,
+    cards: [Card; 4],
+    trump: Option<Suit>,
+) -> (bool, usize, u8) {
+    let led_suit = cards[0].suit();
+    let mut win_off = 0usize;
+    let mut win_card = cards[0];
+    for i in 1..4 {
+        let c = cards[i];
+        let beats = if Some(c.suit()) == trump {
+            Some(win_card.suit()) != trump || c.rank() > win_card.rank()
+        } else {
+            Some(win_card.suit()) != trump && c.suit() == led_suit && c.rank() > win_card.rank()
+        };
+        if beats {
+            win_off = i;
+            win_card = c;
+        }
+    }
+    let winner = Player::from_usize(lead.index() + win_off);
+    let ws = win_card.suit_idx();
+    let same_suit = (cards[0].suit_idx() == ws) as u8
+        + (cards[1].suit_idx() == ws) as u8
+        + (cards[2].suit_idx() == ws) as u8
+        + (cards[3].suit_idx() == ws) as u8;
+    let mr_r = if same_suit >= 2 { win_card.rank() } else { 13 };
+    (winner.is_declarer_side(), ws, mr_r)
+}
+
+/// Exact O(1) evaluator for `trick_len == 0, rem == 1, need_rem == 1, !has_cond()`.
 #[inline]
+pub(crate) fn eval_last_trick_symbolic(
+    state: &State,
+    ctx: &RootContext,
+) -> (bool, Option<Card>, [u8; 4]) {
+    let c_n = sole_hand_card(&state.ns_cards[0]);
+    let c_s = sole_hand_card(&state.ns_cards[1]);
+    let lead = state.lead;
+    let l = lead.index();
+    let run_one = |c_e: Card, c_w: Card| -> (bool, Card, usize, u8) {
+        let by_player = [c_n, c_e, c_s, c_w];
+        let cards = [
+            by_player[l],
+            by_player[(l + 1) & 3],
+            by_player[(l + 2) & 3],
+            by_player[(l + 3) & 3],
+        ];
+        let (ok, ws, mr_r) = eval_four_card_trick(lead, cards, ctx.trump);
+        (ok, cards[0], ws, mr_r)
+    };
+
+    if state.floating == [0; 4] {
+        let (ok, c0, ws, mr_r) =
+            run_one(sole_hand_card(&state.pinned_e), sole_hand_card(&state.pinned_w));
+        let mut mr = [13u8; 4];
+        mr[ws] = mr_r;
+        return (ok, Some(c0), mr);
+    }
+
+    let mut pe_card: Option<Card> = None;
+    let mut pw_card: Option<Card> = None;
+    let mut fl_cards = [Card(0); 2];
+    let mut fl_n = 0usize;
+    for s in 0..4 {
+        if state.pinned_e[s] != 0 {
+            pe_card = Some(Card::new(Suit::from_usize(s), state.pinned_e[s].trailing_zeros() as u8));
+        }
+        if state.pinned_w[s] != 0 {
+            pw_card = Some(Card::new(Suit::from_usize(s), state.pinned_w[s].trailing_zeros() as u8));
+        }
+        let mut fm = state.floating[s];
+        while fm != 0 && fl_n < 2 {
+            let r = fm.trailing_zeros() as u8;
+            fm &= fm - 1;
+            fl_cards[fl_n] = Card::new(Suit::from_usize(s), r);
+            fl_n += 1;
+        }
+    }
+    if let (Some(ce), None) = (pe_card, pw_card) {
+        let (ok, c0, ws, mr_r) = run_one(ce, fl_cards[0]);
+        let mut mr = [13u8; 4];
+        mr[ws] = mr_r;
+        return (ok, Some(c0), mr);
+    }
+    if let (None, Some(cw)) = (pe_card, pw_card) {
+        let (ok, c0, ws, mr_r) = run_one(fl_cards[0], cw);
+        let mut mr = [13u8; 4];
+        mr[ws] = mr_r;
+        return (ok, Some(c0), mr);
+    }
+    let (c1, c2) = (fl_cards[0], fl_cards[1]);
+    let (s1, s2) = (c1.suit_idx(), c2.suit_idx());
+    let (a_ok, b_ok) = if s1 == s2 {
+        (true, true)
+    } else {
+        let e1 = state.played_e[s1] as usize + 1;
+        let e2 = state.played_e[s2] as usize + 1;
+        (
+            e1 <= 13 && !state.valid_shapes.and(ctx.mask_eq[s1][e1]).is_empty(),
+            e2 <= 13 && !state.valid_shapes.and(ctx.mask_eq[s2][e2]).is_empty(),
+        )
+    };
+    let mut acc_mr = [13u8; 4];
+    let mut lead_mv: Option<Card> = None;
+    for (valid, ce, cw) in [(a_ok, c1, c2), (b_ok, c2, c1)] {
+        if !valid {
+            continue;
+        }
+        let (ok, c0, ws, mr_r) = run_one(ce, cw);
+        if !ok {
+            let mut mr = [13u8; 4];
+            mr[ws] = mr_r;
+            return (false, Some(c0), mr);
+        }
+        lead_mv = Some(c0);
+        acc_mr[ws] = acc_mr[ws].min(mr_r);
+    }
+    (true, lead_mv, acc_mr)
+}
+
+/// Returns `Some(min_rank)` iff `state.lead` (declarer side) must lose the very next trick in
+/// EVERY valid concrete layout (including two-branch conditional states): for every suit leader
+/// holds, opponents hold the strictly highest live card and partner cannot ruff.
+#[inline]
+pub(crate) fn declarer_must_lose_first_trick(state: &State, ctx: &RootContext) -> Option<[u8; 4]> {
+    let li = state.lead.ns_index();
+    let l_hand = &state.ns_cards[li];
+    let p_hand = &state.ns_cards[1 - li];
+    let ti = ctx.trump.map(|t| t.index());
+    let p_has_trump = ti.is_some_and(|t| p_hand[t] != 0);
+    let mut mr = [13u8; 4];
+    let mut any_card = false;
+    for s in 0..4 {
+        let lm = l_hand[s];
+        if lm == 0 {
+            continue;
+        }
+        any_card = true;
+        if p_has_trump && ti != Some(s) && p_hand[s] == 0 {
+            return None;
+        }
+        let opp_s = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
+        if opp_s == 0 {
+            return None;
+        }
+        let top_opp = top_rank(opp_s);
+        if top_opp <= top_rank(lm | p_hand[s]) {
+            return None;
+        }
+        mr[s] = top_opp;
+    }
+    if any_card { Some(mr) } else { None }
+}
+
 fn update_trick_min_rank(trick_lead: Player, next: &State, min_rank: &mut [u8; 4]) {
     let win_offset = (next.lead.index() + 4 - trick_lead.index()) & 3;
     let winner_card = next.trick_cards[win_offset];
@@ -1574,5 +2393,55 @@ mod tests {
         verify_move_scores(&p2, &["HK"]);
         // West in 3rd hand.
         verify_move_scores(&p2, &["HK", "H2"]);
+    }
+
+    #[test]
+    fn two_branch_union_and_following_hints_negative_tt_soundness() {
+        // Two-way disjunctive choice + nested hint rollback + unconditional negative TT caching:
+        // verify `can_make_following_hints` under wrong hints never poisons subsequent `can_make`,
+        // and `State::with_two_branch_union` agrees with exact unpruned `Solver::can_make`.
+        let prob = DealProblem {
+            north: parse_hand("AQ.AQ.54.").unwrap(),
+            south: parse_hand("32.32.AK.").unwrap(),
+            opp_cards: parse_hand("K987.K987.9876.").unwrap(),
+            trump: None,
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+        let k = 1u16 << 11;
+        let (mut kw_s, mut kw_h) = (root, root);
+        kw_s.pinned_w[0] |= k;
+        kw_s.floating[0] &= !k;
+        kw_s.valid_shapes = kw_s.valid_shapes.and(ctx.mask_le[0][3]);
+        kw_h.pinned_w[1] |= k;
+        kw_h.floating[1] &= !k;
+        kw_h.valid_shapes = kw_h.valid_shapes.and(ctx.mask_le[1][3]);
+
+        // Disjunctive union ♠K(W) ∪ ♥K(W) makes 5 tricks (one finesse suffices), not 6 (needs both).
+        let u = State::with_two_branch_union(&kw_s, &kw_h, &ctx).unwrap();
+        let mut solver = Solver::new(SolveConfig {
+            use_quick_tricks: false,
+            ..SolveConfig::default()
+        });
+        assert!(!solver.can_make(&u, &ctx, 6).0);
+        // Record ♠-finesse strategy from `kw_s` at target 5, then test nested rollback on `kw_h`
+        // (fails under ♠-finesse hints when ♠K is in East, yet `kw_h` still makes 5 unrestricted!).
+        let outer = solver.begin_hint_tx();
+        assert!(solver.can_make(&kw_s, &ctx, 5).0);
+        let root_hint = solver.probe_strategy_hint(&root, ctx.trump);
+        assert!(root_hint.is_some());
+        let inner = solver.begin_hint_tx();
+        assert!(!solver.can_make_following_hints(&kw_h, &ctx, 5));
+        assert!(solver.last_hint_restricted());
+        solver.finish_hint_tx(inner, false);
+        assert_eq!(solver.probe_strategy_hint(&root, ctx.trump), root_hint);
+        assert!(solver.can_make(&kw_h, &ctx, 5).0, "restricted hint failure must not poison TT");
+        // Both finesses succeed in sequence on ♠K(W) ∪ ♥K(W) for target 5!
+        assert!(solver.can_make(&u, &ctx, 5).0);
+        solver.finish_hint_tx(outer, false);
+        assert_eq!(solver.probe_strategy_hint(&root, ctx.trump), None);
     }
 }

@@ -281,7 +281,9 @@ struct DdTTProbe {
 
 struct DdTranspositionTable {
     buckets: Vec<u32>,
+    bucket_epoch: Vec<u16>,
     mask: usize,
+    epoch: u16,
     pool: Vec<DdTTNode>,
     len: usize,
 }
@@ -291,29 +293,41 @@ impl DdTranspositionTable {
         let max_bytes = mb.max(1).saturating_mul(1024 * 1024);
         let node_size = std::mem::size_of::<DdTTNode>();
 
-        // Reserve ~1/16 of budget for the power-of-two bucket directory (4 bytes/entry).
+        // Reserve ~1/16 of budget for the power-of-two bucket directory.
         let target_buckets = (max_bytes / 16 / std::mem::size_of::<u32>()).max(1024);
         let num_buckets = 1usize << (usize::BITS - 1 - target_buckets.leading_zeros());
-        let dir_bytes = num_buckets * std::mem::size_of::<u32>();
+        let dir_bytes = num_buckets * (std::mem::size_of::<u32>() + std::mem::size_of::<u16>());
         let pool_cap = ((max_bytes.saturating_sub(dir_bytes)) / node_size).max(4096);
 
         Self {
             buckets: vec![TT_EMPTY; num_buckets],
+            bucket_epoch: vec![0; num_buckets],
             mask: num_buckets - 1,
+            epoch: 1,
             pool: vec![DdTTNode::EMPTY; pool_cap],
             len: 0,
         }
     }
 
+    #[inline]
     fn clear(&mut self) {
-        self.buckets.fill(TT_EMPTY);
+        if self.epoch == u16::MAX {
+            self.bucket_epoch.fill(0);
+            self.epoch = 1;
+        } else {
+            self.epoch += 1;
+        }
         self.len = 0;
     }
 
     #[inline]
     fn probe(&self, bucket_key: u64, cur_rel_owners: &[u32; 4], need_rem: u8) -> DdTTProbe {
         let b_idx = (bucket_key as usize) & self.mask;
-        let mut cur = self.buckets[b_idx];
+        let mut cur = if self.bucket_epoch[b_idx] == self.epoch {
+            self.buckets[b_idx]
+        } else {
+            TT_EMPTY
+        };
         let mut best_move: Option<Card> = None;
 
         while cur != TT_EMPTY {
@@ -359,7 +373,11 @@ impl DdTranspositionTable {
         rem_tricks: u8,
     ) {
         let b_idx = (bucket_key as usize) & self.mask;
-        let mut cur = self.buckets[b_idx];
+        let mut cur = if self.bucket_epoch[b_idx] == self.epoch {
+            self.buckets[b_idx]
+        } else {
+            TT_EMPTY
+        };
         let mut chain_len = 0usize;
         let mut victim_idx = cur;
         let mut victim_rem = u8::MAX;
@@ -420,14 +438,18 @@ impl DdTranspositionTable {
         }
 
         if self.len >= self.pool.len() {
-            // Fast O(buckets) reset when arena is full (Haglund DDS ResetMemory style).
-            self.buckets.fill(TT_EMPTY);
-            self.len = 0;
+            // Fast O(1) epoch reset when arena is full.
+            self.clear();
         }
 
         let new_idx = self.len as u32;
         self.len += 1;
-        let head = self.buckets[b_idx];
+        let head = if self.bucket_epoch[b_idx] == self.epoch {
+            self.buckets[b_idx]
+        } else {
+            self.bucket_epoch[b_idx] = self.epoch;
+            TT_EMPTY
+        };
         self.pool[new_idx as usize] = DdTTNode {
             bucket_key,
             rel_owners: *cur_rel_owners,

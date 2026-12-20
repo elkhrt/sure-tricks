@@ -284,6 +284,17 @@ impl ShapeSet {
     }
 
     #[inline]
+    pub const fn and_not(self, other: Self) -> Self {
+        ShapeSet([
+            self.0[0] & !other.0[0],
+            self.0[1] & !other.0[1],
+            self.0[2] & !other.0[2],
+            self.0[3] & !other.0[3],
+            self.0[4] & !other.0[4],
+        ])
+    }
+
+    #[inline]
     pub const fn count_ones(&self) -> u32 {
         self.0[0].count_ones()
             + self.0[1].count_ones()

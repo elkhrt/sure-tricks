@@ -21,6 +21,26 @@ const fn build_binom_table() -> [[u16; 14]; 14] {
 /// Computes the exact number of concrete `(east_remaining, west_remaining)` layouts
 /// consistent with `state.pinned_e`, `state.pinned_w`, `state.floating`, and `state.valid_shapes`.
 pub fn count_layouts(state: &State, ctx: &RootContext) -> u128 {
+    if state.has_cond() {
+        let (b0, b1) = state.split_cond_branches(ctx);
+        let c0 = count_layouts(&b0, ctx);
+        let c1 = count_layouts(&b1, ctx);
+        let common = b0.valid_shapes.and(b1.valid_shapes);
+        if common.is_empty() {
+            return c0 + c1;
+        }
+        let mut inter = b0;
+        inter.valid_shapes = common;
+        for s in 0..4 {
+            inter.pinned_e[s] |= b1.pinned_e[s];
+            inter.pinned_w[s] |= b1.pinned_w[s];
+            if (inter.pinned_e[s] & inter.pinned_w[s]) != 0 {
+                return c0 + c1;
+            }
+            inter.floating[s] &= !(inter.pinned_e[s] | inter.pinned_w[s]);
+        }
+        return (c0 + c1).saturating_sub(count_layouts(&inter, ctx));
+    }
     if state.valid_shapes.is_empty() {
         return 0;
     }
@@ -190,5 +210,35 @@ mod tests {
         let (ctx, state) = RootContext::build(&prob).unwrap();
         // C(26, 13) = 10,400,600
         assert_eq!(count_layouts(&state, &ctx), 10_400_600);
+    }
+
+    #[test]
+    fn test_two_branch_cond_inclusion_exclusion_count() {
+        let north = crate::types::parse_hand("A5.A5.-.-").unwrap();
+        let south = crate::types::parse_hand("32.32.-.-").unwrap();
+        let prob = DealProblem {
+            north,
+            south,
+            opp_cards: crate::types::parse_hand("KQ98.KQ98.-.-").unwrap(),
+            trump: None,
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+        let (mut s1, mut s2) = (root, root);
+        // Overlapping disjunctive pins: ♠K(W) ∪ ♥K(E) -> |A| + |B| - |A ∩ B| = 35 + 35 - C(6,3) = 50.
+        let sk = 1u16 << 11;
+        s1.pinned_w[0] |= sk;
+        s1.floating[0] &= !sk;
+        s1.valid_shapes = s1.valid_shapes.and(ctx.mask_le[0][3]);
+        s2.pinned_e[1] |= sk;
+        s2.floating[1] &= !sk;
+        s2.valid_shapes = s2.valid_shapes.and(ctx.mask_ge[1][1]);
+        let u = State::with_two_branch_union(&s1, &s2, &ctx).unwrap();
+        assert_eq!(count_layouts(&s1, &ctx), 35);
+        assert_eq!(count_layouts(&s2, &ctx), 35);
+        assert_eq!(count_layouts(&u, &ctx), 50);
     }
 }

@@ -2,6 +2,77 @@ use crate::types::{
     low_rank, top_rank, Card, DealProblem, Player, ShapeSet, Suit, SuitMask, FULL_SUIT_MASK,
 };
 
+/// Zero-allocation stack buffer for legal moves (a single hand holds at most 13 cards;
+/// a defender's combined `pinned | floating` legal moves in a state never exceed 28 cards).
+pub(crate) struct MoveBuf {
+    data: [Card; 32],
+    len: u8,
+}
+
+impl MoveBuf {
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self {
+            data: [Card(0); 32],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline(always)]
+    pub(crate) fn push(&mut self, c: Card) {
+        debug_assert!((self.len as usize) < 32);
+        self.data[self.len as usize] = c;
+        self.len += 1;
+    }
+}
+
+impl std::ops::Deref for MoveBuf {
+    type Target = [Card];
+    #[inline(always)]
+    fn deref(&self) -> &[Card] {
+        &self.data[..self.len as usize]
+    }
+}
+
+impl std::ops::DerefMut for MoveBuf {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [Card] {
+        &mut self.data[..self.len as usize]
+    }
+}
+
+pub(crate) trait CardSink {
+    fn clear_cards(&mut self);
+    fn push_card(&mut self, c: Card);
+}
+
+impl CardSink for Vec<Card> {
+    #[inline(always)]
+    fn clear_cards(&mut self) {
+        self.clear();
+    }
+    #[inline(always)]
+    fn push_card(&mut self, c: Card) {
+        self.push(c);
+    }
+}
+
+impl CardSink for MoveBuf {
+    #[inline(always)]
+    fn clear_cards(&mut self) {
+        self.clear();
+    }
+    #[inline(always)]
+    fn push_card(&mut self, c: Card) {
+        self.push(c);
+    }
+}
+
 /// Immutable root-level context for a deal or endgame problem.
 #[derive(Clone, Debug)]
 pub struct RootContext {
@@ -164,6 +235,8 @@ impl RootContext {
             played_w: [0; 4],
             valid_shapes,
             cond_shapes: ShapeSet::EMPTY,
+            alt_e: [0; 4],
+            alt_w: [0; 4],
             cond_e: [0; 4],
             cond_w: [0; 4],
             lead: problem.lead,
@@ -199,9 +272,14 @@ pub struct State {
     pub played_w: [u8; 4],
     /// Bitset of still-possible original East shapes (indexed into `ctx.shapes`).
     pub valid_shapes: ShapeSet,
-    /// Optional disjoint shape set where `cond_e`/`cond_w` are additionally pinned to East/West,
-    /// enabling native Partition-TT solving of `S_1 ∪ S_2` unions (1-pin, 2-pin, or multi-pin)!
+    /// Optional second-branch shape set for native 2-clause disjunctive unions
+    /// `Branch1(valid_shapes, pinned | alt) ∪ Branch2(cond_shapes, pinned | cond)` (may be
+    /// shape-disjoint or shape-overlapping, e.g. `[♥J(E), ♥J(W)]` or `[♣Q(W), ♦K(E)]`).
     pub cond_shapes: ShapeSet,
+    /// Cards in `floating` additionally pinned to East in `valid_shapes` (always `[0; 4]` when `cond_shapes.is_empty()`).
+    pub alt_e: [SuitMask; 4],
+    /// Cards in `floating` additionally pinned to West in `valid_shapes` (always `[0; 4]` when `cond_shapes.is_empty()`).
+    pub alt_w: [SuitMask; 4],
     /// Cards in `floating` additionally pinned to East in `cond_shapes` (always `[0; 4]` when `cond_shapes.is_empty()`).
     pub cond_e: [SuitMask; 4],
     /// Cards in `floating` additionally pinned to West in `cond_shapes` (always `[0; 4]` when `cond_shapes.is_empty()`).
@@ -253,18 +331,52 @@ impl State {
         !self.cond_shapes.is_empty()
     }
 
-    /// Normalizes `(valid_shapes, cond_shapes, cond_e, cond_w)` invariants.
+    /// Materializes the two plain (non-conditional) branches `(branch1, branch2)` of a
+    /// `has_cond()` state (`Layouts(self) == Layouts(branch1) ∪ Layouts(branch2)`).
+    #[inline]
+    pub(crate) fn split_cond_branches(&self, ctx: &RootContext) -> (State, State) {
+        debug_assert!(self.has_cond());
+        let build = |shapes: ShapeSet, extra_e: [SuitMask; 4], extra_w: [SuitMask; 4]| -> State {
+            let mut b = *self;
+            b.valid_shapes = shapes;
+            b.cond_shapes = ShapeSet::EMPTY;
+            b.alt_e = [0; 4];
+            b.alt_w = [0; 4];
+            b.cond_e = [0; 4];
+            b.cond_w = [0; 4];
+            for s in 0..4 {
+                let me = extra_e[s] & b.floating[s];
+                let mw = extra_w[s] & b.floating[s];
+                b.floating[s] &= !(me | mw);
+                b.pinned_e[s] |= me;
+                b.pinned_w[s] |= mw;
+            }
+            b.propagate_forced_pins(ctx);
+            b
+        };
+        (
+            build(self.valid_shapes, self.alt_e, self.alt_w),
+            build(self.cond_shapes, self.cond_e, self.cond_w),
+        )
+    }
+
+    /// Normalizes `(valid_shapes, alt_e, alt_w, cond_shapes, cond_e, cond_w)` invariants.
     /// Returns `false` if no valid shapes remain in either branch.
     #[inline]
     fn normalize_cond(&mut self) -> bool {
         if self.cond_shapes.is_empty() {
+            if !self.valid_shapes.is_empty() {
+                for su in 0..4 {
+                    let m = self.alt_e[su] | self.alt_w[su];
+                    self.floating[su] &= !m;
+                    self.pinned_e[su] |= self.alt_e[su];
+                    self.pinned_w[su] |= self.alt_w[su];
+                }
+            }
+            self.alt_e = [0; 4];
+            self.alt_w = [0; 4];
             self.cond_e = [0; 4];
             self.cond_w = [0; 4];
-            return !self.valid_shapes.is_empty();
-        }
-        if self.cond_e == [0; 4] && self.cond_w == [0; 4] {
-            self.valid_shapes = self.valid_shapes.or(self.cond_shapes);
-            self.cond_shapes = ShapeSet::EMPTY;
             return !self.valid_shapes.is_empty();
         }
         if self.valid_shapes.is_empty() {
@@ -276,10 +388,88 @@ impl State {
             }
             self.valid_shapes = self.cond_shapes;
             self.cond_shapes = ShapeSet::EMPTY;
+            self.alt_e = [0; 4];
+            self.alt_w = [0; 4];
             self.cond_e = [0; 4];
             self.cond_w = [0; 4];
+            return true;
         }
-        !self.valid_shapes.is_empty()
+        // Promote any pins common to both active branches into `pinned_e`/`pinned_w`.
+        for su in 0..4 {
+            let ce = self.alt_e[su] & self.cond_e[su];
+            let cw = self.alt_w[su] & self.cond_w[su];
+            let m = ce | cw;
+            if m != 0 {
+                self.floating[su] &= !m;
+                self.pinned_e[su] |= ce;
+                self.pinned_w[su] |= cw;
+                self.alt_e[su] &= !ce;
+                self.cond_e[su] &= !ce;
+                self.alt_w[su] &= !cw;
+                self.cond_w[su] &= !cw;
+            }
+        }
+        // Identical remaining branch pins (both `[0; 4]`): merge shape sets into 1 plain state.
+        let alt_zero = self.alt_e == [0; 4] && self.alt_w == [0; 4];
+        let cond_zero = self.cond_e == [0; 4] && self.cond_w == [0; 4];
+        if alt_zero && cond_zero {
+            self.valid_shapes = self.valid_shapes.or(self.cond_shapes);
+            self.cond_shapes = ShapeSet::EMPTY;
+            return true;
+        }
+        // Exact pin-subsumption: if one branch has no extra pins, subtract its shapes from the other.
+        if alt_zero {
+            self.cond_shapes = self.cond_shapes.and_not(self.valid_shapes);
+            if self.cond_shapes.is_empty() {
+                self.cond_e = [0; 4];
+                self.cond_w = [0; 4];
+                return true;
+            }
+            return true;
+        }
+        if cond_zero {
+            // Canonicalize so the unpinned branch is always `valid_shapes` (`alt_* == 0`).
+            self.valid_shapes = self.valid_shapes.and_not(self.cond_shapes);
+            if self.valid_shapes.is_empty() {
+                self.valid_shapes = self.cond_shapes;
+                self.cond_shapes = ShapeSet::EMPTY;
+                self.alt_e = [0; 4];
+                self.alt_w = [0; 4];
+                return true;
+            }
+            std::mem::swap(&mut self.valid_shapes, &mut self.cond_shapes);
+            self.cond_e = self.alt_e;
+            self.cond_w = self.alt_w;
+            self.alt_e = [0; 4];
+            self.alt_w = [0; 4];
+            return true;
+        }
+        // Single-card complementary collapse on identical shapes: `(S, x∈E) ⊔ (S, x∈W) = (S, ∅)`.
+        if self.valid_shapes == self.cond_shapes
+            && self.alt_e == self.cond_w
+            && self.alt_w == self.cond_e
+        {
+            let diff_bits: u32 = (0..4)
+                .map(|su| (self.alt_e[su] | self.alt_w[su]).count_ones())
+                .sum();
+            if diff_bits == 1 {
+                self.cond_shapes = ShapeSet::EMPTY;
+                self.alt_e = [0; 4];
+                self.alt_w = [0; 4];
+                self.cond_e = [0; 4];
+                self.cond_w = [0; 4];
+                return true;
+            }
+        }
+        // Canonical symmetry ordering for two-sided conditional unions (`S_1 ∪ S_2 == S_2 ∪ S_1`).
+        if (self.cond_e, self.cond_w, self.cond_shapes.0)
+            < (self.alt_e, self.alt_w, self.valid_shapes.0)
+        {
+            std::mem::swap(&mut self.valid_shapes, &mut self.cond_shapes);
+            std::mem::swap(&mut self.alt_e, &mut self.cond_e);
+            std::mem::swap(&mut self.alt_w, &mut self.cond_w);
+        }
+        true
     }
 
     /// Builds a normalized conditional-pin union state representing:
@@ -326,6 +516,8 @@ impl State {
             return None;
         }
         let mut st = *s1;
+        st.alt_e = [0; 4];
+        st.alt_w = [0; 4];
         st.cond_shapes = cond_shapes;
         st.cond_e = cond_e;
         st.cond_w = cond_w;
@@ -333,10 +525,122 @@ impl State {
         Some(st)
     }
 
+    /// Builds an exact native 2-branch disjunctive union `Layouts(s1) ∪ Layouts(s2)` for ANY two
+    /// plain states at the same public history (whether shape-disjoint or shape-overlapping, e.g.
+    /// `[♥J(E), ♥J(W)]`, `[♣Q(W), ♦K(E)]`, `[♣Q(E)∧♣J(W), ♣Q(W)∧♣J(E)]`, or `[∅, ♣QJ(W)]`),
+    /// enabling full winning-ranks `PartitionTT` solving in `Solver::can_make`!
+    pub fn with_two_branch_union(s1: &State, s2: &State, ctx: &RootContext) -> Option<State> {
+        if s1.has_cond()
+            || s2.has_cond()
+            || s1.valid_shapes.is_empty()
+            || s2.valid_shapes.is_empty()
+        {
+            return None;
+        }
+        let tl = s1.trick_len as usize;
+        if s1.ns_cards != s2.ns_cards
+            || s1.played_e != s2.played_e
+            || s1.played_w != s2.played_w
+            || s1.lead != s2.lead
+            || s1.trick_len != s2.trick_len
+            || s1.trick_cards[..tl] != s2.trick_cards[..tl]
+            || s1.tricks_ns != s2.tricks_ns
+            || s1.tricks_played != s2.tricks_played
+        {
+            return None;
+        }
+        let mut pe = [0u16; 4];
+        let mut pw = [0u16; 4];
+        let mut fl = [0u16; 4];
+        let mut ae = [0u16; 4];
+        let mut aw = [0u16; 4];
+        let mut ce = [0u16; 4];
+        let mut cw = [0u16; 4];
+        let mut vs1 = s1.valid_shapes;
+        let mut vs2 = s2.valid_shapes;
+        for s in 0..4 {
+            let opp1 = s1.pinned_e[s] | s1.pinned_w[s] | s1.floating[s];
+            let opp2 = s2.pinned_e[s] | s2.pinned_w[s] | s2.floating[s];
+            if opp1 != opp2
+                || (s1.pinned_e[s] & s1.pinned_w[s]) != 0
+                || (s2.pinned_e[s] & s2.pinned_w[s]) != 0
+            {
+                return None;
+            }
+            // Strip redundant complement pins on single-suit-length shapes (`floating[s] == 0`)
+            // so shape-forced spot cards stay floating and collapse in `legal_moves_equiv`!
+            let strip_forced = |st: &State| -> (SuitMask, SuitMask) {
+                let (e, w) = (st.pinned_e[s], st.pinned_w[s]);
+                if st.floating[s] != 0 {
+                    return (e, w);
+                }
+                let e_cnt = e.count_ones();
+                let w_cnt = w.count_ones();
+                let req_e = (st.played_e[s] as usize) + (e_cnt as usize);
+                if req_e > 13 || st.valid_shapes.and_not(ctx.mask_eq[s][req_e]) != ShapeSet::EMPTY {
+                    return (e, w);
+                }
+                if e_cnt == 0 || w_cnt == 0 {
+                    (0, 0)
+                } else if e_cnt < w_cnt || (e_cnt == w_cnt && e >= w) {
+                    (e, 0)
+                } else {
+                    (0, w)
+                }
+            };
+            let (e1, w1) = strip_forced(s1);
+            let (e2, w2) = strip_forced(s2);
+            pe[s] = e1 & e2;
+            pw[s] = w1 & w2;
+            fl[s] = opp1 & !(pe[s] | pw[s]);
+            ae[s] = e1 & !pe[s];
+            aw[s] = w1 & !pw[s];
+            ce[s] = e2 & !pe[s];
+            cw[s] = w2 & !pw[s];
+
+            let min_e1 = (s1.played_e[s] + e1.count_ones() as u8) as usize;
+            let min_w1 = s1.played_w[s] + w1.count_ones() as u8;
+            let min_e2 = (s2.played_e[s] + e2.count_ones() as u8) as usize;
+            let min_w2 = s2.played_w[s] + w2.count_ones() as u8;
+            if min_e1 > 13
+                || min_w1 > ctx.opp_counts[s]
+                || min_e2 > 13
+                || min_w2 > ctx.opp_counts[s]
+            {
+                return None;
+            }
+            vs1 = vs1
+                .and(ctx.mask_ge[s][min_e1])
+                .and(ctx.mask_le[s][(ctx.opp_counts[s] - min_w1) as usize]);
+            vs2 = vs2
+                .and(ctx.mask_ge[s][min_e2])
+                .and(ctx.mask_le[s][(ctx.opp_counts[s] - min_w2) as usize]);
+        }
+        if vs1 != s1.valid_shapes || vs2 != s2.valid_shapes {
+            return None;
+        }
+        let mut st = *s1;
+        st.pinned_e = pe;
+        st.pinned_w = pw;
+        st.floating = fl;
+        st.valid_shapes = vs1;
+        st.cond_shapes = vs2;
+        st.alt_e = ae;
+        st.alt_w = aw;
+        st.cond_e = ce;
+        st.cond_w = cw;
+        if !st.normalize_cond() {
+            return None;
+        }
+        st.propagate_forced_pins(ctx);
+        Some(st)
+    }
+
     /// Promotes any suit's `floating` cards to `pinned_w` or `pinned_e` if all remaining
-    /// valid shapes force that suit's floating cards to one defender.
+    /// valid shapes across active branches force that suit's floating cards to one defender
+    /// (keeping single-branch shape-forced spot cards floating so equivalence collapsing applies).
     pub fn propagate_forced_pins(&mut self, ctx: &RootContext) {
-        let all_shapes = if self.has_cond() {
+        let mut all_shapes = if self.has_cond() {
             self.valid_shapes.or(self.cond_shapes)
         } else {
             self.valid_shapes
@@ -346,22 +650,30 @@ impl State {
                 continue;
             }
             let e_known = (self.played_e[s] + self.pinned_e[s].count_ones() as u8) as usize;
-            if e_known + 1 > 13
-                || all_shapes
-                    .and(ctx.mask_ge[s][e_known + 1])
-                    .is_empty()
-            {
+            if e_known + 1 > 13 || all_shapes.and(ctx.mask_ge[s][e_known + 1]).is_empty() {
                 self.pinned_w[s] |= self.floating[s];
                 self.floating[s] = 0;
                 if self.has_cond() {
+                    if self.alt_e[s] != 0 {
+                        self.valid_shapes = ShapeSet::EMPTY;
+                        self.alt_e = [0; 4];
+                        self.alt_w = [0; 4];
+                    } else {
+                        self.alt_w[s] = 0;
+                    }
                     if self.cond_e[s] != 0 {
                         self.cond_shapes = ShapeSet::EMPTY;
                         self.cond_e = [0; 4];
                         self.cond_w = [0; 4];
-                    } else if self.cond_w[s] != 0 {
+                    } else {
                         self.cond_w[s] = 0;
-                        self.normalize_cond();
                     }
+                    self.normalize_cond();
+                    all_shapes = if self.has_cond() {
+                        self.valid_shapes.or(self.cond_shapes)
+                    } else {
+                        self.valid_shapes
+                    };
                 }
                 continue;
             }
@@ -370,20 +682,31 @@ impl State {
             let opp_s = ctx.opp_counts[s] as usize;
             let west_can_get_one = opp_s
                 .checked_sub(w_known + 1)
-                .map(|max_e| !all_shapes.and(ctx.mask_le[s][max_e]).is_empty())
-                .unwrap_or(false);
+                .is_some_and(|max_e| !all_shapes.and(ctx.mask_le[s][max_e]).is_empty());
             if !west_can_get_one {
                 self.pinned_e[s] |= self.floating[s];
                 self.floating[s] = 0;
                 if self.has_cond() {
+                    if self.alt_w[s] != 0 {
+                        self.valid_shapes = ShapeSet::EMPTY;
+                        self.alt_e = [0; 4];
+                        self.alt_w = [0; 4];
+                    } else {
+                        self.alt_e[s] = 0;
+                    }
                     if self.cond_w[s] != 0 {
                         self.cond_shapes = ShapeSet::EMPTY;
                         self.cond_e = [0; 4];
                         self.cond_w = [0; 4];
-                    } else if self.cond_e[s] != 0 {
+                    } else {
                         self.cond_e[s] = 0;
-                        self.normalize_cond();
                     }
+                    self.normalize_cond();
+                    all_shapes = if self.has_cond() {
+                        self.valid_shapes.or(self.cond_shapes)
+                    } else {
+                        self.valid_shapes
+                    };
                 }
             }
         }
@@ -415,8 +738,8 @@ impl State {
                 next.ns_cards[ns][s] &= !bit;
             }
             Player::East => {
-                let in_pinned = (next.pinned_e[s] & bit) != 0;
-                let in_floating = (next.floating[s] & bit) != 0;
+                let mut in_pinned = (next.pinned_e[s] & bit) != 0;
+                let mut in_floating = (next.floating[s] & bit) != 0;
                 if !in_pinned && !in_floating {
                     return None;
                 }
@@ -429,24 +752,46 @@ impl State {
                         }
                         let show_mask = ctx.mask_eq[ls][next.played_e[ls] as usize];
                         if next.has_cond() {
-                            next.valid_shapes = next.valid_shapes.and(show_mask);
+                            if next.alt_e[ls] != 0 {
+                                next.valid_shapes = ShapeSet::EMPTY;
+                                next.alt_e = [0; 4];
+                                next.alt_w = [0; 4];
+                            } else {
+                                next.valid_shapes = next.valid_shapes.and(show_mask);
+                                next.alt_w[ls] = 0;
+                                if next.valid_shapes.is_empty() {
+                                    next.alt_e = [0; 4];
+                                    next.alt_w = [0; 4];
+                                }
+                            }
                             if next.cond_e[ls] != 0 {
-                                // East cannot show out in `ls` in `cond_shapes` (holds `cond_e[ls]`).
                                 next.cond_shapes = ShapeSet::EMPTY;
                                 next.cond_e = [0; 4];
                                 next.cond_w = [0; 4];
                             } else {
                                 next.cond_shapes = next.cond_shapes.and(show_mask);
                                 next.cond_w[ls] = 0;
+                                if next.cond_shapes.is_empty() {
+                                    next.cond_e = [0; 4];
+                                    next.cond_w = [0; 4];
+                                }
                             }
+                            next.pinned_w[ls] |= next.floating[ls];
+                            next.floating[ls] = 0;
                             if !next.normalize_cond() {
+                                return None;
+                            }
+                            // Re-check `bit` in case `normalize_cond` promoted surviving branch pins.
+                            in_pinned = (next.pinned_e[s] & bit) != 0;
+                            in_floating = (next.floating[s] & bit) != 0;
+                            if !in_pinned && !in_floating {
                                 return None;
                             }
                         } else {
                             next.valid_shapes = next.valid_shapes.and(show_mask);
+                            next.pinned_w[ls] |= next.floating[ls];
+                            next.floating[ls] = 0;
                         }
-                        next.pinned_w[ls] |= next.floating[ls];
-                        next.floating[ls] = 0;
                     }
                 }
                 if in_pinned {
@@ -457,33 +802,46 @@ impl State {
                 next.played_e[s] += 1;
 
                 if next.has_cond() {
-                    let min_e = (next.played_e[s] + next.pinned_e[s].count_ones() as u8) as usize;
-                    if (next.cond_w[s] & bit) != 0 {
-                        // East played a card pinned to West in `cond_shapes`: `cond_shapes` dies.
-                        next.cond_shapes = ShapeSet::EMPTY;
-                        next.cond_e = [0; 4];
-                        next.cond_w = [0; 4];
-                        next.valid_shapes = if min_e <= 13 {
-                            next.valid_shapes.and(ctx.mask_ge[s][min_e])
+                    if in_floating {
+                        let min_e =
+                            (next.played_e[s] + next.pinned_e[s].count_ones() as u8) as usize;
+                        if (next.alt_w[s] & bit) != 0 {
+                            next.valid_shapes = ShapeSet::EMPTY;
+                            next.alt_e = [0; 4];
+                            next.alt_w = [0; 4];
                         } else {
-                            ShapeSet::EMPTY
-                        };
-                    } else if in_floating {
-                        next.cond_e[s] &= !bit;
-                        next.valid_shapes = if min_e <= 13 {
-                            next.valid_shapes.and(ctx.mask_ge[s][min_e])
+                            next.alt_e[s] &= !bit;
+                            let min_e_alt = min_e + next.alt_e[s].count_ones() as usize;
+                            next.valid_shapes = if min_e_alt <= 13 {
+                                next.valid_shapes.and(ctx.mask_ge[s][min_e_alt])
+                            } else {
+                                ShapeSet::EMPTY
+                            };
+                            if next.valid_shapes.is_empty() {
+                                next.alt_e = [0; 4];
+                                next.alt_w = [0; 4];
+                            }
+                        }
+                        if (next.cond_w[s] & bit) != 0 {
+                            next.cond_shapes = ShapeSet::EMPTY;
+                            next.cond_e = [0; 4];
+                            next.cond_w = [0; 4];
                         } else {
-                            ShapeSet::EMPTY
-                        };
-                        let min_e_cond = min_e + next.cond_e[s].count_ones() as usize;
-                        next.cond_shapes = if min_e_cond <= 13 {
-                            next.cond_shapes.and(ctx.mask_ge[s][min_e_cond])
-                        } else {
-                            ShapeSet::EMPTY
-                        };
-                    }
-                    if !next.normalize_cond() {
-                        return None;
+                            next.cond_e[s] &= !bit;
+                            let min_e_cond = min_e + next.cond_e[s].count_ones() as usize;
+                            next.cond_shapes = if min_e_cond <= 13 {
+                                next.cond_shapes.and(ctx.mask_ge[s][min_e_cond])
+                            } else {
+                                ShapeSet::EMPTY
+                            };
+                            if next.cond_shapes.is_empty() {
+                                next.cond_e = [0; 4];
+                                next.cond_w = [0; 4];
+                            }
+                        }
+                        if !next.normalize_cond() {
+                            return None;
+                        }
                     }
                 } else {
                     if in_floating {
@@ -501,8 +859,8 @@ impl State {
                 next.propagate_forced_pins(ctx);
             }
             Player::West => {
-                let in_pinned = (next.pinned_w[s] & bit) != 0;
-                let in_floating = (next.floating[s] & bit) != 0;
+                let mut in_pinned = (next.pinned_w[s] & bit) != 0;
+                let mut in_floating = (next.floating[s] & bit) != 0;
                 if !in_pinned && !in_floating {
                     return None;
                 }
@@ -516,24 +874,45 @@ impl State {
                         let e_len = (ctx.opp_counts[ls] - next.played_w[ls]) as usize;
                         let show_mask = ctx.mask_eq[ls][e_len];
                         if next.has_cond() {
-                            next.valid_shapes = next.valid_shapes.and(show_mask);
+                            if next.alt_w[ls] != 0 {
+                                next.valid_shapes = ShapeSet::EMPTY;
+                                next.alt_e = [0; 4];
+                                next.alt_w = [0; 4];
+                            } else {
+                                next.valid_shapes = next.valid_shapes.and(show_mask);
+                                next.alt_e[ls] = 0;
+                                if next.valid_shapes.is_empty() {
+                                    next.alt_e = [0; 4];
+                                    next.alt_w = [0; 4];
+                                }
+                            }
                             if next.cond_w[ls] != 0 {
-                                // West cannot show out in `ls` in `cond_shapes` (holds `cond_w[ls]`).
                                 next.cond_shapes = ShapeSet::EMPTY;
                                 next.cond_e = [0; 4];
                                 next.cond_w = [0; 4];
                             } else {
                                 next.cond_shapes = next.cond_shapes.and(show_mask);
                                 next.cond_e[ls] = 0;
+                                if next.cond_shapes.is_empty() {
+                                    next.cond_e = [0; 4];
+                                    next.cond_w = [0; 4];
+                                }
                             }
+                            next.pinned_e[ls] |= next.floating[ls];
+                            next.floating[ls] = 0;
                             if !next.normalize_cond() {
+                                return None;
+                            }
+                            in_pinned = (next.pinned_w[s] & bit) != 0;
+                            in_floating = (next.floating[s] & bit) != 0;
+                            if !in_pinned && !in_floating {
                                 return None;
                             }
                         } else {
                             next.valid_shapes = next.valid_shapes.and(show_mask);
+                            next.pinned_e[ls] |= next.floating[ls];
+                            next.floating[ls] = 0;
                         }
-                        next.pinned_e[ls] |= next.floating[ls];
-                        next.floating[ls] = 0;
                     }
                 }
                 if in_pinned {
@@ -544,36 +923,47 @@ impl State {
                 next.played_w[s] += 1;
 
                 if next.has_cond() {
-                    let min_w = next.played_w[s] + next.pinned_w[s].count_ones() as u8;
-                    if (next.cond_e[s] & bit) != 0 {
-                        // West played a card pinned to East in `cond_shapes`: `cond_shapes` dies.
-                        next.cond_shapes = ShapeSet::EMPTY;
-                        next.cond_e = [0; 4];
-                        next.cond_w = [0; 4];
-                        next.valid_shapes = if min_w <= ctx.opp_counts[s] {
-                            next.valid_shapes
-                                .and(ctx.mask_le[s][(ctx.opp_counts[s] - min_w) as usize])
+                    if in_floating {
+                        let min_w = next.played_w[s] + next.pinned_w[s].count_ones() as u8;
+                        if (next.alt_e[s] & bit) != 0 {
+                            next.valid_shapes = ShapeSet::EMPTY;
+                            next.alt_e = [0; 4];
+                            next.alt_w = [0; 4];
                         } else {
-                            ShapeSet::EMPTY
-                        };
-                    } else if in_floating {
-                        next.cond_w[s] &= !bit;
-                        next.valid_shapes = if min_w <= ctx.opp_counts[s] {
-                            next.valid_shapes
-                                .and(ctx.mask_le[s][(ctx.opp_counts[s] - min_w) as usize])
+                            next.alt_w[s] &= !bit;
+                            let min_w_alt = min_w + next.alt_w[s].count_ones() as u8;
+                            next.valid_shapes = if min_w_alt <= ctx.opp_counts[s] {
+                                next.valid_shapes
+                                    .and(ctx.mask_le[s][(ctx.opp_counts[s] - min_w_alt) as usize])
+                            } else {
+                                ShapeSet::EMPTY
+                            };
+                            if next.valid_shapes.is_empty() {
+                                next.alt_e = [0; 4];
+                                next.alt_w = [0; 4];
+                            }
+                        }
+                        if (next.cond_e[s] & bit) != 0 {
+                            next.cond_shapes = ShapeSet::EMPTY;
+                            next.cond_e = [0; 4];
+                            next.cond_w = [0; 4];
                         } else {
-                            ShapeSet::EMPTY
-                        };
-                        let min_w_cond = min_w + next.cond_w[s].count_ones() as u8;
-                        next.cond_shapes = if min_w_cond <= ctx.opp_counts[s] {
-                            next.cond_shapes
-                                .and(ctx.mask_le[s][(ctx.opp_counts[s] - min_w_cond) as usize])
-                        } else {
-                            ShapeSet::EMPTY
-                        };
-                    }
-                    if !next.normalize_cond() {
-                        return None;
+                            next.cond_w[s] &= !bit;
+                            let min_w_cond = min_w + next.cond_w[s].count_ones() as u8;
+                            next.cond_shapes = if min_w_cond <= ctx.opp_counts[s] {
+                                next.cond_shapes
+                                    .and(ctx.mask_le[s][(ctx.opp_counts[s] - min_w_cond) as usize])
+                            } else {
+                                ShapeSet::EMPTY
+                            };
+                            if next.cond_shapes.is_empty() {
+                                next.cond_e = [0; 4];
+                                next.cond_w = [0; 4];
+                            }
+                        }
+                        if !next.normalize_cond() {
+                            return None;
+                        }
                     }
                 } else {
                     if in_floating {
@@ -664,28 +1054,48 @@ impl State {
     /// run might win the trick, in which case the second-lowest card is also emitted to preserve
     /// overtaking/ducking between partners.
     pub fn legal_moves_equiv(&self, ctx: &RootContext, out: &mut Vec<Card>) {
-        self.legal_moves_equiv_inner(ctx, out, None);
+        self.legal_moves_equiv_inner(ctx, out, None, false);
+    }
+
+    /// Stack-buffer variant of `legal_moves_equiv` (zero heap allocation).
+    #[inline]
+    pub(crate) fn legal_moves_equiv_buf<S: CardSink>(&self, ctx: &RootContext, out: &mut S) {
+        self.legal_moves_equiv_inner(ctx, out, None, false);
+    }
+
+    /// Equivalence-collapsed legal moves sound against an arbitrary fixed public strategy keyed by
+    /// `public_strategy_key`: collapses all touching defender spot runs (`rank < 8`, whose keys are
+    /// invariant across the run), while emitting every legal defender honor (`rank >= 8`, tracked
+    /// in `opp_honors`) individually so honor falsecards (e.g. `Q` from `QJ`) are always verified.
+    #[inline]
+    pub(crate) fn legal_moves_equiv_public_strategy<S: CardSink>(
+        &self,
+        ctx: &RootContext,
+        out: &mut S,
+    ) {
+        self.legal_moves_equiv_inner(ctx, out, None, true);
     }
 
     /// Like `legal_moves_equiv`, and also records `(run_last, run_top)` for each emitted
     /// card `c` at `run_bounds[c.0 as usize]` so the solver can keep partition-TT `min_rank`
     /// sound when higher or lower touching cards in a run were collapsed.
-    pub(crate) fn legal_moves_equiv_with_runs(
+    pub(crate) fn legal_moves_equiv_with_runs<S: CardSink>(
         &self,
         ctx: &RootContext,
-        out: &mut Vec<Card>,
+        out: &mut S,
         run_bounds: &mut [(u8, u8); 52],
     ) {
-        self.legal_moves_equiv_inner(ctx, out, Some(run_bounds));
+        self.legal_moves_equiv_inner(ctx, out, Some(run_bounds), false);
     }
 
-    fn legal_moves_equiv_inner(
+    fn legal_moves_equiv_inner<S: CardSink>(
         &self,
         ctx: &RootContext,
-        out: &mut Vec<Card>,
+        out: &mut S,
         mut run_bounds: Option<&mut [(u8, u8); 52]>,
+        split_def_honors: bool,
     ) {
-        out.clear();
+        out.clear_cards();
         let player = self.current_player();
         let led = self.led_suit();
 
@@ -701,6 +1111,8 @@ impl State {
                             hand[ls],
                             false,
                             false,
+                            false,
+                            true,
                             out,
                             run_bounds.as_deref_mut(),
                         );
@@ -715,6 +1127,8 @@ impl State {
                             hand[s],
                             false,
                             false,
+                            false,
+                            true,
                             out,
                             run_bounds.as_deref_mut(),
                         );
@@ -723,6 +1137,7 @@ impl State {
             }
             Player::East | Player::West => {
                 let partner_to_play = self.trick_len < 2;
+                let has_c = self.has_cond();
                 let pinned = if player == Player::East {
                     self.pinned_e
                 } else {
@@ -738,17 +1153,29 @@ impl State {
                             pinned[ls],
                             true,
                             false,
+                            split_def_honors,
+                            true,
                             out,
                             run_bounds.as_deref_mut(),
                         );
                     }
-                    if self.floating[ls] != 0 {
+                    if self.floating[ls] != 0
+                        && (has_c
+                            || self.defender_can_play_floating(
+                                ctx,
+                                player,
+                                ls,
+                                &self.valid_shapes,
+                            ))
+                    {
                         self.push_equiv_bucket(
                             ctx,
                             ls,
                             self.floating[ls],
                             true,
                             partner_to_play,
+                            split_def_honors,
+                            !has_c,
                             out,
                             run_bounds.as_deref_mut(),
                         );
@@ -756,6 +1183,11 @@ impl State {
                     if pinned[ls] != 0 || !self.defender_can_show_out(ctx, player, ls) {
                         return;
                     }
+                    let show_shapes = if has_c {
+                        ShapeSet::EMPTY
+                    } else {
+                        self.valid_shapes.and(self.show_out_mask(ctx, player, ls))
+                    };
                     for s in 0..4 {
                         if s != ls {
                             if pinned[s] != 0 {
@@ -765,11 +1197,21 @@ impl State {
                                     pinned[s],
                                     true,
                                     false,
+                                    split_def_honors,
+                                    true,
                                     out,
                                     run_bounds.as_deref_mut(),
                                 );
                             }
-                            if self.floating[s] != 0 {
+                            if self.floating[s] != 0
+                                && (has_c
+                                    || self.defender_can_play_floating(
+                                        ctx,
+                                        player,
+                                        s,
+                                        &show_shapes,
+                                    ))
+                            {
                                 let can_compare =
                                     partner_to_play && ctx.trump == Some(Suit::from_usize(s));
                                 self.push_equiv_bucket(
@@ -778,6 +1220,8 @@ impl State {
                                     self.floating[s],
                                     true,
                                     can_compare,
+                                    split_def_honors,
+                                    !has_c,
                                     out,
                                     run_bounds.as_deref_mut(),
                                 );
@@ -793,17 +1237,29 @@ impl State {
                                 pinned[s],
                                 true,
                                 false,
+                                split_def_honors,
+                                true,
                                 out,
                                 run_bounds.as_deref_mut(),
                             );
                         }
-                        if self.floating[s] != 0 {
+                        if self.floating[s] != 0
+                            && (has_c
+                                || self.defender_can_play_floating(
+                                    ctx,
+                                    player,
+                                    s,
+                                    &self.valid_shapes,
+                                ))
+                        {
                             self.push_equiv_bucket(
                                 ctx,
                                 s,
                                 self.floating[s],
                                 true,
                                 true,
+                                split_def_honors,
+                                !has_c,
                                 out,
                                 run_bounds.as_deref_mut(),
                             );
@@ -836,18 +1292,16 @@ impl State {
         if !self.valid_shapes.contains(shape_idx) {
             return None;
         }
-        let fixed_e = [
-            self.played_e[0] + self.pinned_e[0].count_ones() as u8,
-            self.played_e[1] + self.pinned_e[1].count_ones() as u8,
-            self.played_e[2] + self.pinned_e[2].count_ones() as u8,
-            self.played_e[3] + self.pinned_e[3].count_ones() as u8,
-        ];
         let shape = ctx.shapes[shape_idx];
         let mut east = [0u16; 4];
         let mut west = [0u16; 4];
         for s in 0..4 {
-            let k = shape[s].checked_sub(fixed_e[s])? as usize;
-            let mut rem = self.floating[s];
+            let pe_s = self.pinned_e[s] | self.alt_e[s];
+            let pw_s = self.pinned_w[s] | self.alt_w[s];
+            let fl_s = self.floating[s] & !(self.alt_e[s] | self.alt_w[s]);
+            let fixed_e_s = self.played_e[s] + pe_s.count_ones() as u8;
+            let k = shape[s].checked_sub(fixed_e_s)? as usize;
+            let mut rem = fl_s;
             if (rem.count_ones() as usize) < k {
                 return None;
             }
@@ -858,27 +1312,58 @@ impl State {
                 chosen_e |= b;
                 rem &= !b;
             }
-            east[s] = self.pinned_e[s] | chosen_e;
-            west[s] = self.pinned_w[s] | (self.floating[s] & !chosen_e);
+            east[s] = pe_s | chosen_e;
+            west[s] = pw_s | (fl_s & !chosen_e);
         }
         Some((east, west))
     }
 
     #[inline]
-    fn defender_can_show_out(&self, ctx: &RootContext, player: Player, led_suit: usize) -> bool {
-        let shapes = if self.has_cond() {
-            self.valid_shapes.or(self.cond_shapes)
-        } else {
-            self.valid_shapes
-        };
+    fn show_out_mask(&self, ctx: &RootContext, player: Player, led_suit: usize) -> ShapeSet {
         if player == Player::East {
-            !shapes
-                .and(ctx.mask_eq[led_suit][self.played_e[led_suit] as usize])
-                .is_empty()
+            ctx.mask_eq[led_suit][self.played_e[led_suit] as usize]
         } else {
             let e_len = (ctx.opp_counts[led_suit] - self.played_w[led_suit]) as usize;
-            !shapes.and(ctx.mask_eq[led_suit][e_len]).is_empty()
+            ctx.mask_eq[led_suit][e_len]
         }
+    }
+
+    /// O(1) non-conditional legality test for `player` playing any card from `self.floating[s]`
+    /// against active shapes `shapes` (equivalent to `self.apply_move(ctx, card).is_some()` without
+    /// copying `State` or running `propagate_forced_pins`).
+    #[inline]
+    fn defender_can_play_floating(
+        &self,
+        ctx: &RootContext,
+        player: Player,
+        s: usize,
+        shapes: &ShapeSet,
+    ) -> bool {
+        if player == Player::East {
+            let min_e = (self.played_e[s] + self.pinned_e[s].count_ones() as u8 + 1) as usize;
+            min_e <= 13 && !shapes.and(ctx.mask_ge[s][min_e]).is_empty()
+        } else {
+            let min_w = self.played_w[s] + self.pinned_w[s].count_ones() as u8 + 1;
+            min_w <= ctx.opp_counts[s]
+                && !shapes
+                    .and(ctx.mask_le[s][(ctx.opp_counts[s] - min_w) as usize])
+                    .is_empty()
+        }
+    }
+
+    #[inline]
+    fn defender_can_show_out(&self, ctx: &RootContext, player: Player, led_suit: usize) -> bool {
+        let mask = self.show_out_mask(ctx, player, led_suit);
+        if !self.has_cond() {
+            return !self.valid_shapes.and(mask).is_empty();
+        }
+        let (b1_pin, b2_pin) = if player == Player::East {
+            (self.alt_e[led_suit], self.cond_e[led_suit])
+        } else {
+            (self.alt_w[led_suit], self.cond_w[led_suit])
+        };
+        (b1_pin == 0 && !self.valid_shapes.and(mask).is_empty())
+            || (b2_pin == 0 && !self.cond_shapes.and(mask).is_empty())
     }
 
     #[inline]
@@ -915,53 +1400,76 @@ impl State {
         }
     }
 
-    fn push_equiv_bucket(
+    #[allow(clippy::too_many_arguments)]
+    fn push_equiv_bucket<S: CardSink>(
         &self,
         ctx: &RootContext,
         s: usize,
         bucket: SuitMask,
         is_defender: bool,
         partner_can_compare: bool,
-        out: &mut Vec<Card>,
+        split_def_honors: bool,
+        preverified: bool,
+        out: &mut S,
         mut run_bounds: Option<&mut [(u8, u8); 52]>,
     ) {
         let suit = Suit::from_usize(s);
-        let mut live = self.live_cards_in_suit(s);
-        let mut run_len = 0u8;
-        let mut run_top = 0u8;
-        let mut run_second_lowest = 0u8;
-        let mut run_last = 0u8;
-
-        let flush_run = |run_len: u8,
-                         run_top: u8,
-                         run_second_lowest: u8,
-                         run_last: u8,
-                         out: &mut Vec<Card>,
-                         mut rb_opt: Option<&mut [(u8, u8); 52]>| {
-            if run_len == 0 {
-                return;
+        let others = self.live_cards_in_suit(s) & !bucket;
+        let mut cond_mask = if is_defender && self.has_cond() {
+            self.alt_e[s] | self.alt_w[s] | self.cond_e[s] | self.cond_w[s]
+        } else {
+            0u16
+        };
+        if is_defender && split_def_honors {
+            cond_mask |= 0x1F00;
+        }
+        let split_mask = others | (bucket & cond_mask);
+        let mut rem = bucket;
+        while rem != 0 {
+            let run_top = top_rank(rem);
+            let top_bit = 1u16 << run_top;
+            if (cond_mask & top_bit) != 0 {
+                rem ^= top_bit;
+                let cc = Card::new(suit, run_top);
+                if preverified || self.apply_move(ctx, cc).is_some() {
+                    debug_assert!(self.apply_move(ctx, cc).is_some());
+                    out.push_card(cc);
+                    if let Some(rb) = run_bounds.as_deref_mut() {
+                        rb[cc.0 as usize] = (run_top, run_top);
+                    }
+                }
+                continue;
             }
+            let below = split_mask & (top_bit - 1);
+            let run_mask = if below == 0 {
+                rem
+            } else {
+                let stop_bit = 1u16 << top_rank(below);
+                rem & !(stop_bit | (stop_bit - 1))
+            };
+            rem ^= run_mask;
+            let run_last = run_mask.trailing_zeros() as u8;
             if !is_defender {
                 let c = Card::new(suit, run_top);
-                out.push(c);
-                if let Some(rb) = rb_opt {
+                out.push_card(c);
+                if let Some(rb) = run_bounds.as_deref_mut() {
                     rb[c.0 as usize] = (run_last, run_top);
                 }
-                return;
+                continue;
             }
             let low_card = Card::new(suit, run_last);
-            if self.apply_move(ctx, low_card).is_none() {
-                return;
+            if !preverified && self.apply_move(ctx, low_card).is_none() {
+                continue;
             }
-            out.push(low_card);
-            if let Some(rb) = rb_opt.as_deref_mut() {
+            debug_assert!(self.apply_move(ctx, low_card).is_some());
+            out.push_card(low_card);
+            if let Some(rb) = run_bounds.as_deref_mut() {
                 rb[low_card.0 as usize] = (run_last, run_top);
             }
-            if partner_can_compare && run_len >= 2 {
+            let rest = run_mask ^ (1u16 << run_last);
+            if partner_can_compare && rest != 0 {
                 // Only emit the second-lowest card when this run might win the trick:
-                // - leading (`trick_len == 0`): any card might win
-                // - 2nd hand (`trick_len == 1`): ruffing a non-trump lead, or following suit
-                //   with a rank higher than the led card `trick_cards[0]`.
+                // leading (`trick_len == 0`), ruffing, or following with `run_top > led`.
                 let run_can_win = if self.trick_len == 0 {
                     true
                 } else {
@@ -973,75 +1481,14 @@ impl State {
                     }
                 };
                 if run_can_win {
-                    let c2 = Card::new(suit, run_second_lowest);
-                    out.push(c2);
-                    if let Some(rb) = rb_opt {
+                    let c2 = Card::new(suit, rest.trailing_zeros() as u8);
+                    out.push_card(c2);
+                    if let Some(rb) = run_bounds.as_deref_mut() {
                         rb[c2.0 as usize] = (run_last, run_top);
                     }
                 }
             }
-        };
-
-        let cond_mask = if is_defender && self.has_cond() {
-            self.cond_e[s] | self.cond_w[s]
-        } else {
-            0u16
-        };
-
-        while live != 0 {
-            let r = top_rank(live);
-            let bit = 1u16 << r;
-            live &= !bit;
-            if (bucket & bit) != 0 {
-                if (bit & cond_mask) != 0 {
-                    if run_len > 0 {
-                        flush_run(
-                            run_len,
-                            run_top,
-                            run_second_lowest,
-                            run_last,
-                            out,
-                            run_bounds.as_deref_mut(),
-                        );
-                        run_len = 0;
-                    }
-                    let cc = Card::new(suit, r);
-                    if self.apply_move(ctx, cc).is_some() {
-                        out.push(cc);
-                        if let Some(rb) = run_bounds.as_deref_mut() {
-                            rb[cc.0 as usize] = (r, r);
-                        }
-                    }
-                } else if run_len == 0 {
-                    run_len = 1;
-                    run_top = r;
-                    run_second_lowest = r;
-                    run_last = r;
-                } else {
-                    run_second_lowest = run_last;
-                    run_last = r;
-                    run_len += 1;
-                }
-            } else if run_len > 0 {
-                flush_run(
-                    run_len,
-                    run_top,
-                    run_second_lowest,
-                    run_last,
-                    out,
-                    run_bounds.as_deref_mut(),
-                );
-                run_len = 0;
-            }
         }
-        flush_run(
-            run_len,
-            run_top,
-            run_second_lowest,
-            run_last,
-            out,
-            run_bounds,
-        );
     }
 }
 

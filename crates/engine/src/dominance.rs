@@ -1,5 +1,7 @@
 use std::collections::{BinaryHeap, HashMap};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -10,7 +12,7 @@ use crate::quick_tricks::quick_tricks_ns_with_ranks;
 use crate::solver::{SolveConfig, Solver};
 use crate::state::{RootContext, State};
 use crate::tt::{
-    compute_bucket_hash, encode_rel_owners_with_cond, min_rank_to_rel_k, rel_k_to_min_rank,
+    compute_bucket_hash, encode_rel_owners, min_rank_to_rel_k, rel_k_to_min_rank,
     TranspositionTable,
 };
 use crate::types::{top_rank, Card, Player, ShapeSet, Suit, SuitMask};
@@ -1570,14 +1572,11 @@ fn can_ever_make_fast_inner(
                 &state.played_e,
                 &state.valid_shapes,
             );
-            let (rel_owners, live) = encode_rel_owners_with_cond(
+            let (rel_owners, live) = encode_rel_owners(
                 &state.ns_cards,
                 &state.pinned_e,
                 &state.pinned_w,
                 &state.floating,
-                false,
-                &[0; 4],
-                &[0; 4],
             );
             let probe = fctx.tt.probe(key, &rel_owners, need_rem);
             if let Some((can, _, hit_rel_k)) = probe.cutoff {
@@ -1590,6 +1589,13 @@ fn can_ever_make_fast_inner(
 
         // 2. O(1) 100%-sound quick tricks for BOTH sides (universal EW cashers only!).
         if state.lead.is_declarer_side() {
+            if need_rem == rem {
+                if let Some(mr_loss) =
+                    crate::solver::declarer_must_lose_first_trick(state, ctx)
+                {
+                    return (false, false, mr_loss);
+                }
+            }
             if !vc_active {
                 let (qt, mr) = quick_tricks_ns_with_ranks(state, ctx);
                 if qt >= need_rem {
@@ -3614,8 +3620,12 @@ pub fn solve_symbolic_dd_partition(
         return part;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     let deadline = config.time_budget.map(|d| Instant::now() + d);
+    #[cfg(not(target_arch = "wasm32"))]
     let expired = || deadline.is_some_and(|d| Instant::now() >= d);
+    #[cfg(target_arch = "wasm32")]
+    let expired = || false;
 
     let mut solver = Solver::new(SolveConfig {
         tt_mb: config.tt_mb,

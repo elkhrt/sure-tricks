@@ -20,6 +20,17 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
     if rem == 0 {
         return (0, [13; 4]);
     }
+    if state.has_cond() {
+        // Universal NS quick tricks must use a single line safe across `valid_shapes ∪ cond_shapes`.
+        let mut hull = *state;
+        hull.valid_shapes = state.valid_shapes.or(state.cond_shapes);
+        hull.cond_shapes = crate::types::ShapeSet::EMPTY;
+        hull.alt_e = [0; 4];
+        hull.alt_w = [0; 4];
+        hull.cond_e = [0; 4];
+        hull.cond_w = [0; 4];
+        return quick_tricks_ns_with_ranks(&hull, ctx);
+    }
 
     let mut opp = [0u16; 4];
     for s in 0..4 {
@@ -209,6 +220,19 @@ pub fn quick_tricks_ew_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
     let rem = ctx.cards_per_hand.saturating_sub(state.tricks_played);
     if rem == 0 {
         return (0, [13; 4]);
+    }
+    if state.has_cond() {
+        // Disjunctive 2-branch state `b1 ∪ b2`: EW refutes a universal NS strategy as soon as EW
+        // takes `qt` quick tricks in EITHER branch `b1` (respecting `alt_e/alt_w`) OR branch `b2`
+        // (respecting `cond_e/cond_w`). Never evaluate raw `state` directly, which would ignore
+        // `alt_e/alt_w` partner pins on `b1` and miss `b2` altogether.
+        let (b1, b2) = state.split_cond_branches(ctx);
+        let (q1, m1) = quick_tricks_ew_with_ranks(&b1, ctx);
+        if q1 >= rem {
+            return (q1, m1);
+        }
+        let (q2, m2) = quick_tricks_ew_with_ranks(&b2, ctx);
+        return if q2 > q1 { (q2, m2) } else { (q1, m1) };
     }
 
     let ns_safe = compute_ew_safe_rounds(state, ctx);
@@ -985,5 +1009,45 @@ mod tests {
         let prob_fl = make_problem("3.-.AQ.-", "2.-.32.-", "AKQ.-.K98.-", None, Player::South);
         let (ctx_f, st_f) = RootContext::build(&prob_fl).unwrap();
         assert_eq!(quick_tricks_ns(&st_f, &ctx_f), 1);
+    }
+
+    #[test]
+    fn test_two_branch_cond_quick_tricks_ew_and_ns_soundness() {
+        // East on lead: Branch 1 pins ♠A to West (`alt_w`), Branch 2 pins ♠A to East (`cond_e`)
+        // on the same shape set. EW can cash ♠A immediately in Branch 2, while NS cannot claim
+        // a branch-specific finesse across the union.
+        let prob = make_problem("32.A.-.-", "54.K.-.-", "AKQ.432.-.-", None, Player::East);
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+        let sa = Card::parse("SA").unwrap();
+        let sk = Card::parse("SK").unwrap();
+        let mut b1 = root;
+        b1.pinned_w[0] |= sa.bit() | sk.bit();
+        b1.floating[0] &= !(sa.bit() | sk.bit());
+        b1.valid_shapes = b1.valid_shapes.and(ctx.mask_le[0][1]);
+        let mut b2 = root;
+        b2.pinned_e[0] |= sa.bit();
+        b2.floating[0] &= !sa.bit();
+        b2.valid_shapes = b2.valid_shapes.and(ctx.mask_ge[0][1]);
+        let u = State::with_two_branch_union(&b1, &b2, &ctx).unwrap();
+        assert!(u.has_cond());
+        let (qt_u, _) = quick_tricks_ew_with_ranks(&u, &ctx);
+        let (qt_b1, _) = quick_tricks_ew_with_ranks(&b1, &ctx);
+        let (qt_b2, _) = quick_tricks_ew_with_ranks(&b2, &ctx);
+        assert_eq!(qt_u, qt_b1.max(qt_b2));
+        assert!(qt_u > qt_b1, "2-branch EW quick tricks must see Branch 2 casher");
+
+        // NS finesse requires ♦K in West in ALL branches; if Branch 2 has ♦K in East, qt_ns == 1.
+        let dk = Card::parse("DK").unwrap();
+        let prob_ns = make_problem("3.-.AQ.-", "2.-.32.-", "AKQ.-.K98.-", None, Player::South);
+        let (ctx_n, r_n) = RootContext::build(&prob_ns).unwrap();
+        let (mut n1, mut n2) = (r_n, r_n);
+        n1.pinned_w[dk.suit_idx()] |= dk.bit();
+        n1.floating[dk.suit_idx()] &= !dk.bit();
+        n1.valid_shapes = n1.valid_shapes.and(ctx_n.mask_le[dk.suit_idx()][2]);
+        n2.pinned_e[dk.suit_idx()] |= dk.bit();
+        n2.floating[dk.suit_idx()] &= !dk.bit();
+        n2.valid_shapes = n2.valid_shapes.and(ctx_n.mask_ge[dk.suit_idx()][1]);
+        let un = State::with_two_branch_union(&n1, &n2, &ctx_n).unwrap();
+        assert_eq!(quick_tricks_ns(&un, &ctx_n), 1);
     }
 }

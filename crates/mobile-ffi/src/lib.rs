@@ -840,13 +840,15 @@ fn shape_matrix_inner(req_str: &str) -> ShapeMatrixResponse {
     let max_nodes_per_cell = req.max_nodes_per_cell.unwrap_or(2_000_000);
     let mut rows = Vec::with_capacity(candidates.len());
 
+    let mut solver = Solver::new(SolveConfig {
+        tt_mb: 8,
+        max_nodes: Some(max_nodes_per_cell),
+        use_quick_tricks: true,
+        use_dd_upper_bound: true,
+    });
+
     for (idx, sub_state, w) in candidates {
-        let mut solver = Solver::new(SolveConfig {
-            tt_mb: 8,
-            max_nodes: Some(max_nodes_per_cell),
-            use_quick_tricks: true,
-            use_dd_upper_bound: true,
-        });
+        solver.clear();
 
         let mut scores = Vec::with_capacity(move_cards.len());
         for &mv in &move_cards {

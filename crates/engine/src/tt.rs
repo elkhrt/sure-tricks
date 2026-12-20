@@ -121,6 +121,38 @@ pub(crate) fn hash_shape_set(shapes: &ShapeSet) -> u64 {
     splitmix64_mix(acc)
 }
 
+/// Hashes two-branch conditional metadata (`cond_shapes` plus exact per-suit cardinalities of
+/// all 6 disjoint conditional-pin owner codes `5..=10`) so winning-ranks TT hits preserve exact
+/// owner-code multisets below `min_rank[s]`.
+#[inline]
+pub(crate) fn hash_cond_state(
+    cond_shapes: &ShapeSet,
+    alt_e: &[SuitMask; 4],
+    alt_w: &[SuitMask; 4],
+    cond_e: &[SuitMask; 4],
+    cond_w: &[SuitMask; 4],
+) -> u64 {
+    let mut acc = hash_shape_set(cond_shapes).rotate_left(17);
+    let mut s = 0usize;
+    while s < 4 {
+        let ae = alt_e[s];
+        let aw = alt_w[s];
+        let ce = cond_e[s];
+        let cw = cond_w[s];
+        let packed = ((ce & !aw).count_ones() as u64)
+            | (((cw & !ae).count_ones() as u64) << 4)
+            | (((ae & !cw).count_ones() as u64) << 8)
+            | (((aw & !ce).count_ones() as u64) << 12)
+            | (((ae & cw).count_ones() as u64) << 16)
+            | (((aw & ce).count_ones() as u64) << 20);
+        if packed != 0 {
+            acc ^= splitmix64_mix(packed ^ (s as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        }
+        s += 1;
+    }
+    acc
+}
+
 /// Compute a 64-bit partition bucket hash for a trick-boundary state.
 ///
 /// Individual card ranks are deliberately excluded so states with identical suit lengths,
@@ -161,19 +193,24 @@ pub fn compute_bucket_hash(
     }
 }
 
-/// Pack relative-rank owners for all 4 suits (highest remaining rank at LSB, 3 bits per card).
+/// Pack relative-rank owners for all 4 suits (highest remaining rank at LSB, 4 bits per card,
+/// `13 * 4 = 52 <= 64` bits per suit).
 ///
 /// Owner codes:
 /// - `0` = North
 /// - `1` = South
-/// - `2` = Pinned East
-/// - `3` = Pinned West
-/// - `4` = Floating
+/// - `2` = Pinned East (both branches)
+/// - `3` = Pinned West (both branches)
+/// - `4` = Floating (both branches)
+/// - `5` = Branch-2 East only (`cond_e & !alt_w`)
+/// - `6` = Branch-2 West only (`cond_w & !alt_e`)
+/// - `7` = Branch-1 East only (`alt_e & !cond_w`)
+/// - `8` = Branch-1 West only (`alt_w & !cond_e`)
+/// - `9` = Branch-1 East & Branch-2 West (`alt_e & cond_w`)
+/// - `10` = Branch-1 West & Branch-2 East (`alt_w & cond_e`)
 ///
 /// Returns `(rel_owners, live)` where `live[s]` is the union of all remaining cards in suit `s`.
-/// Same as `encode_rel_owners`, but encodes optional conditional-pin cards `cond_e`/`cond_w`
-/// as owner code `5` (East-only in `cond_shapes`) or `6` (West-only in `cond_shapes`)
-/// instead of `4` (floating).
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn encode_rel_owners_with_cond(
     ns_cards: &[[SuitMask; 4]; 2],
@@ -181,6 +218,8 @@ pub fn encode_rel_owners_with_cond(
     pinned_w: &[SuitMask; 4],
     floating: &[SuitMask; 4],
     has_cond: bool,
+    alt_e: &[SuitMask; 4],
+    alt_w: &[SuitMask; 4],
     cond_e: &[SuitMask; 4],
     cond_w: &[SuitMask; 4],
 ) -> ([u64; 4], [SuitMask; 4]) {
@@ -188,16 +227,32 @@ pub fn encode_rel_owners_with_cond(
     if has_cond {
         for s in 0..4 {
             let live_s = live[s];
-            let mut m = (cond_e[s] | cond_w[s]) & live_s;
+            let ae = alt_e[s];
+            let aw = alt_w[s];
+            let ce = cond_e[s];
+            let cw = cond_w[s];
+            debug_assert_eq!(ae & aw, 0, "alt_e and alt_w must be disjoint");
+            debug_assert_eq!(ce & cw, 0, "cond_e and cond_w must be disjoint");
+            debug_assert_eq!(ae & ce, 0, "shared East pin belongs in pinned_e");
+            debug_assert_eq!(aw & cw, 0, "shared West pin belongs in pinned_w");
+            let mut m = (ae | aw | ce | cw) & live_s;
             while m != 0 {
                 let r = m.trailing_zeros() as u8;
                 let bit = 1u16 << r;
                 m &= !bit;
                 let higher_mask = !((1u16 << (r + 1)) - 1);
                 let idx = (live_s & higher_mask).count_ones();
-                let shift = idx * 3;
-                let code: u64 = if (cond_e[s] & bit) != 0 { 5 } else { 6 };
-                rel_owners[s] = (rel_owners[s] & !(7u64 << shift)) | (code << shift);
+                let shift = idx * 4;
+                let code: u64 = if (ae & bit) != 0 {
+                    if (cw & bit) != 0 { 9 } else { 7 }
+                } else if (aw & bit) != 0 {
+                    if (ce & bit) != 0 { 10 } else { 8 }
+                } else if (ce & bit) != 0 {
+                    5
+                } else {
+                    6
+                };
+                rel_owners[s] = (rel_owners[s] & !(0xFu64 << shift)) | (code << shift);
             }
         }
     }
@@ -242,13 +297,50 @@ pub fn encode_rel_owners(
                 4
             };
             packed |= owner << shift;
-            shift += 3;
+            shift += 4;
         }
         rel_owners[s] = packed;
         s += 1;
     }
 
     (rel_owners, live)
+}
+
+/// Fast O(#pins) relative-owner specialization for multi-state unions sharing `ns_cards` and
+/// `live`: given `base_ro` encoded with all opponent cards floating (owner code `4`), flips each
+/// bit in `pinned_e` from `4 -> 2` (`^ 6`) and each bit in `pinned_w` from `4 -> 3` (`^ 7`).
+#[inline]
+pub(crate) fn patch_rel_owners_pins(
+    base_ro: &[u64; 4],
+    live: &[SuitMask; 4],
+    pinned_e: &[SuitMask; 4],
+    pinned_w: &[SuitMask; 4],
+) -> [u64; 4] {
+    let mut ro = *base_ro;
+    let mut s = 0usize;
+    while s < 4 {
+        let mut pe = pinned_e[s];
+        let mut pw = pinned_w[s];
+        if (pe | pw) != 0 {
+            let lv = live[s];
+            while pe != 0 {
+                let r = pe.trailing_zeros() as u8;
+                pe &= pe - 1;
+                let higher = !(((1u32 << (r + 1)) - 1) as u16);
+                let shift = (lv & higher).count_ones() * 4;
+                ro[s] ^= 6u64 << shift;
+            }
+            while pw != 0 {
+                let r = pw.trailing_zeros() as u8;
+                pw &= pw - 1;
+                let higher = !(((1u32 << (r + 1)) - 1) as u16);
+                let shift = (lv & higher).count_ones() * 4;
+                ro[s] ^= 7u64 << shift;
+            }
+        }
+        s += 1;
+    }
+    ro
 }
 
 /// Convert absolute `min_rank: [u8; 4]` (lowest rank in `0..=12` that mattered, or `13` if none)
@@ -300,7 +392,7 @@ pub fn rel_k_to_min_rank(rel_k: &[u8; 4], live: &[SuitMask; 4]) -> [u8; 4] {
 fn rel_owners_match(a: &[u64; 4], b: &[u64; 4], rel_k: &[u8; 4]) -> bool {
     let mut s = 0usize;
     while s < 4 {
-        let bits = 3 * (rel_k[s] as u32);
+        let bits = 4 * (rel_k[s] as u32);
         let mask = if bits == 0 { 0u64 } else { (1u64 << bits) - 1 };
         if (a[s] & mask) != (b[s] & mask) {
             return false;
@@ -314,18 +406,19 @@ fn rel_owners_match(a: &[u64; 4], b: &[u64; 4], rel_k: &[u8; 4]) -> bool {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct TTEntry {
     pub bucket_key: u64,
-    /// Packed 3-bit relative-rank owners for each suit (highest rank at LSB).
+    /// Packed 4-bit relative-rank owners for each suit (highest rank at LSB, `<= 52` bits).
     pub rel_owners: [u64; 4],
     /// Number of top relative ranks in each suit that mattered (`0..=13`).
     pub rel_k: [u8; 4],
     /// Proved lower bound on remaining NS tricks from this partition (`0..=13`).
-    pub lower: u8,
-    /// Proved upper bound on remaining NS tricks from this partition (`0..=13`).
-    pub upper: u8,
+    /// Packed `(lower & 0xF) | (upper << 4)` remaining NS trick bounds (`0..=13` each).
+    bounds: u8,
     /// Best move as `Card.0`, or `NO_MOVE` (`255`) if none.
     pub best_move: u8,
     /// Remaining tricks (search depth) used for replacement policy.
     pub rem_tricks: u8,
+    /// Table generation stamp (`0` = empty) for O(1) `TranspositionTable::clear()`.
+    epoch: u8,
 }
 
 impl TTEntry {
@@ -333,11 +426,26 @@ impl TTEntry {
         bucket_key: 0,
         rel_owners: [0; 4],
         rel_k: [0; 4],
-        lower: 0,
-        upper: 13,
+        bounds: 13 << 4,
         best_move: NO_MOVE,
         rem_tricks: 0,
+        epoch: 0,
     };
+
+    #[inline(always)]
+    const fn pack_bounds(lower: u8, upper: u8) -> u8 {
+        (lower & 0x0F) | (upper << 4)
+    }
+
+    #[inline(always)]
+    pub const fn lower(self) -> u8 {
+        self.bounds & 0x0F
+    }
+
+    #[inline(always)]
+    pub const fn upper(self) -> u8 {
+        self.bounds >> 4
+    }
 
     #[inline]
     pub const fn best_card(self) -> Option<Card> {
@@ -365,6 +473,7 @@ pub struct TranspositionTable {
     entries: Vec<TTEntry>,
     /// Bitmask `(len - 1) & !(WAYS - 1)` indexing the first slot of each 8-entry bucket.
     mask: usize,
+    epoch: u8,
     pub probes: u64,
     pub hits: u64,
 }
@@ -386,6 +495,7 @@ impl TranspositionTable {
         Self {
             entries: vec![TTEntry::EMPTY; len],
             mask: (len - 1) & !(WAYS - 1),
+            epoch: 1,
             probes: 0,
             hits: 0,
         }
@@ -401,9 +511,15 @@ impl TranspositionTable {
         self.entries.is_empty()
     }
 
-    /// Reset all entries and probe/hit counters.
+    /// Reset all entries and probe/hit counters in O(1) via generation stamp (full-zeroing only
+    /// once every 255 clears when `epoch` wraps).
     pub fn clear(&mut self) {
-        self.entries.fill(TTEntry::EMPTY);
+        if self.epoch == u8::MAX {
+            self.entries.fill(TTEntry::EMPTY);
+            self.epoch = 1;
+        } else {
+            self.epoch += 1;
+        }
         self.probes = 0;
         self.hits = 0;
     }
@@ -425,24 +541,25 @@ impl TranspositionTable {
         }
 
         let base = (bucket_key as usize) & self.mask;
+        let epoch = self.epoch;
         let mut best_move: Option<Card> = None;
 
         for i in 0..WAYS {
             let slot = self.entries[base + i];
-            if slot.bucket_key != bucket_key {
+            if slot.epoch != epoch || slot.bucket_key != bucket_key {
                 continue;
             }
             if !rel_owners_match(cur_rel_owners, &slot.rel_owners, &slot.rel_k) {
                 continue;
             }
-            if slot.lower >= need_rem {
+            if slot.lower() >= need_rem {
                 self.hits += 1;
                 return TTProbeResult {
                     cutoff: Some((true, slot.best_card(), slot.rel_k)),
                     best_move: slot.best_card(),
                 };
             }
-            if slot.upper < need_rem {
+            if slot.upper() < need_rem {
                 self.hits += 1;
                 return TTProbeResult {
                     cutoff: Some((false, slot.best_card(), slot.rel_k)),
@@ -479,6 +596,7 @@ impl TranspositionTable {
         }
 
         let base = (bucket_key as usize) & self.mask;
+        let epoch = self.epoch;
         let mut empty_slot: Option<usize> = None;
         let start = (self.probes as usize) & (WAYS - 1);
         let mut victim_slot = base + start;
@@ -487,12 +605,19 @@ impl TranspositionTable {
         for offset in 0..WAYS {
             let idx = base + ((start + offset) & (WAYS - 1));
             let slot = &mut self.entries[idx];
+            if slot.epoch != epoch || slot.bucket_key == 0 {
+                if empty_slot.is_none() {
+                    empty_slot = Some(idx);
+                }
+                continue;
+            }
             if slot.bucket_key == bucket_key {
+                let s_lo = slot.lower();
+                let s_hi = slot.upper();
                 if slot.rel_k == rel_k
                     && rel_owners_match(cur_rel_owners, &slot.rel_owners, &rel_k)
                 {
-                    slot.lower = slot.lower.max(lower);
-                    slot.upper = slot.upper.min(upper);
+                    slot.bounds = TTEntry::pack_bounds(s_lo.max(lower), s_hi.min(upper));
                     if let Some(c) = best_move {
                         slot.best_move = c.0;
                     }
@@ -506,27 +631,23 @@ impl TranspositionTable {
                     && rel_k[1] <= slot.rel_k[1]
                     && rel_k[2] <= slot.rel_k[2]
                     && rel_k[3] <= slot.rel_k[3]
-                    && lower >= slot.lower
-                    && upper <= slot.upper
+                    && lower >= s_lo
+                    && upper <= s_hi
                     && rel_owners_match(cur_rel_owners, &slot.rel_owners, &rel_k)
                 {
                     *slot = TTEntry {
                         bucket_key,
                         rel_owners: *cur_rel_owners,
                         rel_k,
-                        lower,
-                        upper,
+                        bounds: TTEntry::pack_bounds(lower, upper),
                         best_move: best_move.map_or(NO_MOVE, |c| c.0),
                         rem_tricks,
+                        epoch,
                     };
                     return;
                 }
             }
-            if slot.bucket_key == 0 {
-                if empty_slot.is_none() {
-                    empty_slot = Some(idx);
-                }
-            } else if slot.rem_tricks < victim_rem {
+            if slot.rem_tricks < victim_rem {
                 victim_rem = slot.rem_tricks;
                 victim_slot = idx;
             }
@@ -536,10 +657,10 @@ impl TranspositionTable {
             bucket_key,
             rel_owners: *cur_rel_owners,
             rel_k,
-            lower,
-            upper,
+            bounds: TTEntry::pack_bounds(lower, upper),
             best_move: best_move.map_or(NO_MOVE, |c| c.0),
             rem_tricks,
+            epoch,
         };
 
         if let Some(idx) = empty_slot {
@@ -620,7 +741,7 @@ mod tests {
         let (rel, live) = encode_rel_owners(&ns, &pe, &pw, &fl);
         assert_eq!(live[0], (1 << 12) | (1 << 11) | (1 << 10) | (1 << 3) | (1 << 0));
         // Owners from highest to lowest: N(0), Fl(4), S(1), PE(2), PW(3)
-        let expected = 0u64 | (4u64 << 3) | (1u64 << 6) | (2u64 << 9) | (3u64 << 12);
+        let expected = 0u64 | (4u64 << 4) | (1u64 << 8) | (2u64 << 12) | (3u64 << 16);
         assert_eq!(rel[0], expected);
 
         let rk = min_rank_to_rel_k(&[10, 13, 13, 13], &live);
@@ -636,9 +757,9 @@ mod tests {
         let ace_spades = Card::new(Suit::Spades, 12);
 
         // Top 2 cards in suit 0 are N(0), S(1); lower cards differ!
-        let owners_a = [0u64 | (1u64 << 3) | (2u64 << 6), 0, 0, 0];
-        let owners_b = [0u64 | (1u64 << 3) | (3u64 << 6), 0, 0, 0];
-        let owners_c = [1u64 | (0u64 << 3) | (2u64 << 6), 0, 0, 0];
+        let owners_a = [0u64 | (1u64 << 4) | (2u64 << 8), 0, 0, 0];
+        let owners_b = [0u64 | (1u64 << 4) | (3u64 << 8), 0, 0, 0];
+        let owners_c = [1u64 | (0u64 << 4) | (2u64 << 8), 0, 0, 0];
 
         tt.store(key, &owners_a, [2, 0, 0, 0], 5, 13, Some(ace_spades), 7);
 
@@ -651,8 +772,8 @@ mod tests {
         assert_eq!(res_c.cutoff, None);
 
         // Store 3 more distinct partitions in the same 4-way bucket: all 4 coexist!
-        let owners_d = [2u64 | (0u64 << 3), 0, 0, 0];
-        let owners_e = [3u64 | (0u64 << 3), 0, 0, 0];
+        let owners_d = [2u64 | (0u64 << 4), 0, 0, 0];
+        let owners_e = [3u64 | (0u64 << 4), 0, 0, 0];
         tt.store(key, &owners_c, [2, 0, 0, 0], 0, 4, None, 7);
         tt.store(key, &owners_d, [2, 0, 0, 0], 6, 13, None, 7);
         tt.store(key, &owners_e, [2, 0, 0, 0], 0, 3, None, 7);
@@ -682,11 +803,11 @@ mod tests {
 
         // Store 8 distinct partitions in the same 8-way bucket: all 8 coexist!
         for i in 0..8u64 {
-            let owners = [(i & 3) | (((i >> 2) & 1) << 3), 0, 0, 0];
+            let owners = [(i & 3) | (((i >> 2) & 1) << 4), 0, 0, 0];
             tt.store(key, &owners, [2, 0, 0, 0], (i as u8) + 1, 13, None, 6);
         }
         for i in 0..8u64 {
-            let owners = [(i & 3) | (((i >> 2) & 1) << 3), 0, 0, 0];
+            let owners = [(i & 3) | (((i >> 2) & 1) << 4), 0, 0, 0];
             assert_eq!(
                 tt.probe(key, &owners, (i as u8) + 1).cutoff,
                 Some((true, None, [2, 0, 0, 0]))
@@ -696,8 +817,8 @@ mod tests {
         // Now test generality-aware subsumption: a more general entry (rel_k = [1, 0, 0, 0])
         // with a subsuming bound replaces a matching more specific entry (rel_k = [2, 0, 0, 0]).
         let mut tt2 = TranspositionTable::new_mb(0);
-        let specific = [0u64 | (1u64 << 3), 0, 0, 0];
-        let general_other = [0u64 | (2u64 << 3), 0, 0, 0];
+        let specific = [0u64 | (1u64 << 4), 0, 0, 0];
+        let general_other = [0u64 | (2u64 << 4), 0, 0, 0];
         tt2.store(key, &specific, [2, 0, 0, 0], 5, 13, None, 6);
         assert_eq!(tt2.probe(key, &general_other, 5).cutoff, None);
 
@@ -706,6 +827,43 @@ mod tests {
         assert_eq!(
             tt2.probe(key, &general_other, 6).cutoff,
             Some((true, None, [1, 0, 0, 0]))
+        );
+    }
+
+    #[test]
+    fn epoch_clear_wraparound_and_two_branch_owner_codes() {
+        // Verify 48-byte entry size and zero stale entries across >255 O(1) epoch clears (u8 wrap).
+        assert_eq!(std::mem::size_of::<TTEntry>(), 48);
+        let mut tt = TranspositionTable::new_mb(0);
+        let owners = [0u64 | (2u64 << 4), 0, 0, 0];
+        for i in 0..520u64 {
+            let key = 0x9E37_79B9_7F4A_7C15u64.wrapping_add(i & 3);
+            assert_eq!(tt.probe(key, &owners, 1).cutoff, None, "stale hit after clear {i}");
+            tt.store(key, &owners, [2, 0, 0, 0], 4, 4, None, 5);
+            assert_eq!(tt.probe(key, &owners, 4).cutoff, Some((true, None, [2, 0, 0, 0])));
+            assert_eq!(tt.probe(key, &owners, 5).cutoff, Some((false, None, [2, 0, 0, 0])));
+            tt.clear();
+        }
+
+        // Verify all 6 disjoint 2-branch conditional owner codes 5..=10 and patch_rel_owners_pins.
+        let ns = [[0u16; 4]; 2];
+        let fl = [0x3F, 0, 0, 0]; // ranks 5..=0 from highest to lowest
+        let alt_e = [(1 << 3) | (1 << 1), 0, 0, 0];  // rank 3: B1-E only (7), rank 1: B1-E & B2-W (9)
+        let alt_w = [(1 << 2) | (1 << 0), 0, 0, 0];  // rank 2: B1-W only (8), rank 0: B1-W & B2-E (10)
+        let cond_e = [(1 << 5) | (1 << 0), 0, 0, 0]; // rank 5: B2-E only (5), rank 0: (10)
+        let cond_w = [(1 << 4) | (1 << 1), 0, 0, 0]; // rank 4: B2-W only (6), rank 1: (9)
+        let (ro, live) =
+            encode_rel_owners_with_cond(&ns, &[0; 4], &[0; 4], &fl, true, &alt_e, &alt_w, &cond_e, &cond_w);
+        let expected =
+            5u64 | (6 << 4) | (7 << 8) | (8 << 12) | (9 << 16) | (10 << 20);
+        assert_eq!(ro[0], expected);
+        let (base, _) = encode_rel_owners(&ns, &[0; 4], &[0; 4], &fl);
+        let pe = [(1 << 5) | (1 << 1), 0, 0, 0];
+        let pw = [(1 << 3) | (1 << 0), 0, 0, 0];
+        let fl_rem = [fl[0] & !(pe[0] | pw[0]), 0, 0, 0];
+        assert_eq!(
+            patch_rel_owners_pins(&base, &live, &pe, &pw),
+            encode_rel_owners(&ns, &pe, &pw, &fl_rem).0
         );
     }
 }
