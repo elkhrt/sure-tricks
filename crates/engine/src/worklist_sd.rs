@@ -125,6 +125,10 @@ impl PartialOrd for LineWorkItem {
 struct CandidateLine {
     id: usize,
     combo: SingleDummyCombination,
+    /// Explicit branch-excluded regions `D_branch` for `(C, D, U)` conflict-driven branching:
+    /// `extend` (`sweep_pin_with_hints` & `pending`) strictly avoids `forbidden`, preventing a
+    /// challenger branch from re-absorbing its parent's conflicting local-optimum commitment!
+    forbidden: Vec<State>,
     pending_live: BinaryHeap<LineWorkItem>,
     pending_dead: BinaryHeap<LineWorkItem>,
     pending_layouts: u128,
@@ -663,12 +667,24 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     {
                         continue;
                     }
-                    let uncov = uncovered_weight_vs_combo(
-                        &self.root,
-                        self.ctx,
-                        st,
-                        &self.lines[ai].combo,
-                    );
+                    // Never fuse a region that overlaps `A`'s explicit forbidden set `D`.
+                    let mut st_allowed = vec![*st];
+                    for f in &self.lines[ai].forbidden {
+                        let mut next = Vec::new();
+                        for p in st_allowed {
+                            next.extend(subtract_state_from_region(&self.root, self.ctx, &p, f));
+                        }
+                        st_allowed = next;
+                        if st_allowed.is_empty() {
+                            break;
+                        }
+                    }
+                    let uncov: u128 = st_allowed
+                        .iter()
+                        .map(|p| {
+                            uncovered_weight_vs_combo(&self.root, self.ctx, p, &self.lines[ai].combo)
+                        })
+                        .sum();
                     let proj = a_lb.saturating_add(uncov);
                     if uncov > 0
                         && target_pair.as_ref().map_or(true, |tp| {
@@ -1570,10 +1586,25 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         else {
             return;
         };
-        self.spawn_line(u_st, leads);
+        self.spawn_line_inner(u_st, leads, Some(src_idx));
     }
 
     fn spawn_line(&mut self, seed_st: State, leads: Vec<Card>) {
+        self.spawn_line_inner(seed_st, leads, None);
+    }
+
+    /// Spawns a new `(C, D, U)` branch. When `conflict_parent = Some(p_idx)`, performs
+    /// **Conflict-Driven `(C_compat ∪ {R}, D ∪ Δ_conflict)` branching**:
+    /// - Tests each symbolic pin family in `parent.combo` against `clean_seed` (`R`) using diverse
+    ///   L1-shape representatives: compatible families join `C_new`, while conflicting families
+    ///   are added to `D_new` (`forbidden`) so the new branch can NEVER re-absorb its parent's
+    ///   conflicting commitment!
+    fn spawn_line_inner(
+        &mut self,
+        seed_st: State,
+        leads: Vec<Card>,
+        conflict_parent: Option<usize>,
+    ) {
         let first_lead = leads.first().copied();
         let clean_seed = self.unpin_seed(
             seed_st,
@@ -1593,107 +1624,151 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         }
         let (pe, pw) = explicit_pins_relative_to_root(&clean_seed, &self.root, self.ctx);
 
-        // Core-Pair Joint Hint Warming: if a sibling line sharing `first_lead` already has a
-        // major state `peer_st` with a different pin family (e.g. unpinned `♥3-3` vs `♦K in East`,
-        // or `♥J in West` vs `♥A in West`), try jointly proving `[rep_1_shape(peer_st), clean_seed]`
-        // BEFORE sweeping! A 2-shape core pair solves in ~20-100ms and populates `hint_tt` with
-        // the TRUE joint strategy that works for BOTH families!
-        let mut joint_rep: Option<(State, [u16; 4], [u16; 4])> = None;
+        let mut compat_reps: Vec<(State, [u16; 4], [u16; 4])> = Vec::new();
+        let mut forbidden_d: Vec<State> = conflict_parent
+            .filter(|&p| p < self.lines.len())
+            .map(|p| self.lines[p].forbidden.clone())
+            .unwrap_or_default();
+
         if let Some(c0) = first_lead {
             if let Some(clean_after) = clean_seed.apply_move(self.ctx, c0) {
-                let root_after = self.root.apply_move(self.ctx, c0);
-                // Pick the heaviest state from the strongest sibling line with a different pin pair.
-                let mut best_peer: Option<(u128, State, [u16; 4], [u16; 4])> = None;
-                for other in &self.lines {
-                    if other.combo.leads.first().copied() != Some(c0) {
-                        continue;
-                    }
-                    for st in &other.combo.states {
-                        let (ope, opw) = explicit_pins_relative_to_root(st, &self.root, self.ctx);
-                        if ope == pe && opw == pw {
-                            continue;
+                if let Some(ra) = self.root.apply_move(self.ctx, c0) {
+                    // Gather candidate symbolic pin families from `conflict_parent` (if present)
+                    // or from the heaviest same-lead peer state otherwise.
+                    let mut peer_fams: Vec<(u128, State, [u16; 4], [u16; 4])> = Vec::new();
+                    if let Some(p_idx) = conflict_parent.filter(|&p| p < self.lines.len()) {
+                        for st in &self.lines[p_idx].combo.states {
+                            let (ope, opw) =
+                                explicit_pins_relative_to_root(st, &self.root, self.ctx);
+                            if ope == pe && opw == pw {
+                                continue;
+                            }
+                            let w = count_layouts(st, self.ctx);
+                            if w > 1 {
+                                peer_fams.push((w, *st, ope, opw));
+                            }
                         }
-                        let w = count_layouts(st, self.ctx);
-                        if w <= 1 {
-                            continue;
-                        }
-                        if best_peer.as_ref().map_or(true, |bp| w > bp.0) {
-                            best_peer = Some((w, *st, ope, opw));
-                        }
-                    }
-                }
-                if let (Some((_, peer_st, ope, opw)), Some(ra)) = (best_peer, root_after) {
-                    // Collect candidate 1-shape representatives of `peer_st` disjoint from
-                    // `clean_seed`. If the heaviest shape fails Core-Pair warming (e.g. `peer_st`
-                    // mixes an incompatible sub-family like `♣3-3` with a compatible sub-family
-                    // like `♥3-3`), greedily pick the next candidate maximizing L1 shape distance
-                    // from previously failed representatives!
-                    let mut rep_cands: Vec<(u128, [u8; 4], State)> = Vec::new();
-                    for si in peer_st.valid_shapes.iter_ones() {
-                        let mut one_sh = ShapeSet::EMPTY;
-                        one_sh.set(si);
-                        if let Some(one_st) = build_state_with_explicit_pins(
-                            &self.root, self.ctx, one_sh, &ope, &opw,
-                        ) {
-                            for piece in
-                                subtract_state_from_region(&self.root, self.ctx, &one_st, &clean_seed)
-                            {
-                                let pw_l = count_layouts(&piece, self.ctx);
-                                if pw_l > 0 {
-                                    rep_cands.push((pw_l, self.ctx.shapes[si], piece));
+                        peer_fams.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                    } else {
+                        let mut best_peer: Option<(u128, State, [u16; 4], [u16; 4])> = None;
+                        for other in &self.lines {
+                            if other.combo.leads.first().copied() != Some(c0) {
+                                continue;
+                            }
+                            for st in &other.combo.states {
+                                let (ope, opw) =
+                                    explicit_pins_relative_to_root(st, &self.root, self.ctx);
+                                if ope == pe && opw == pw {
+                                    continue;
+                                }
+                                let w = count_layouts(st, self.ctx);
+                                if w <= 1 {
+                                    continue;
+                                }
+                                if best_peer.as_ref().map_or(true, |bp| w > bp.0) {
+                                    best_peer = Some((w, *st, ope, opw));
                                 }
                             }
                         }
-                    }
-                    let mut failed_shapes: Vec<[u8; 4]> = Vec::new();
-                    let pair_b = self.cfg.initial_leaf_budget.max(600_000);
-                    for _ in 0..4 {
-                        if rep_cands.is_empty() {
-                            break;
+                        if let Some(bp) = best_peer {
+                            peer_fams.push(bp);
                         }
-                        let pick_idx = if failed_shapes.is_empty() {
-                            rep_cands
-                                .iter()
-                                .enumerate()
-                                .max_by_key(|&(_, (w, _, _))| *w)
-                                .map(|(i, _)| i)
-                        } else {
-                            rep_cands
-                                .iter()
-                                .enumerate()
-                                .max_by_key(|&(_, (w, sh, _))| {
-                                    let min_d: u32 = failed_shapes
-                                        .iter()
-                                        .map(|fsh| {
-                                            (0..4)
-                                                .map(|s| (sh[s] as i32 - fsh[s] as i32).unsigned_abs())
-                                                .sum::<u32>()
-                                        })
-                                        .min()
-                                        .unwrap_or(0);
-                                    (min_d, *w)
-                                })
-                                .map(|(i, _)| i)
-                        };
-                        let Some(pi) = pick_idx else {
-                            break;
-                        };
-                        let (_, rep_sh, rep_st) = rep_cands.swap_remove(pi);
-                        let Some(rep_after) = rep_st.apply_move(self.ctx, c0) else {
-                            continue;
-                        };
-                        let pair = compress_states_by_pins(&ra, self.ctx, &[rep_after, clean_after]);
-                        match can_make_union(&pair, self.ctx, self.target, &mut self.solver, pair_b) {
-                            Some(true) => {
-                                joint_rep = Some((rep_st, ope, opw));
+                    }
+
+                    let pair_b = self.cfg.initial_leaf_budget.max(600_000);
+                    let mut active_reps_after: Vec<State> = vec![clean_after];
+                    for (_, peer_st, ope, opw) in peer_fams {
+                        let mut rep_cands: Vec<(u128, [u8; 4], State)> = Vec::new();
+                        for si in peer_st.valid_shapes.iter_ones() {
+                            let mut one_sh = ShapeSet::EMPTY;
+                            one_sh.set(si);
+                            if let Some(one_st) = build_state_with_explicit_pins(
+                                &self.root, self.ctx, one_sh, &ope, &opw,
+                            ) {
+                                for piece in subtract_state_from_region(
+                                    &self.root,
+                                    self.ctx,
+                                    &one_st,
+                                    &clean_seed,
+                                ) {
+                                    let pw_l = count_layouts(&piece, self.ctx);
+                                    if pw_l > 0 {
+                                        rep_cands.push((pw_l, self.ctx.shapes[si], piece));
+                                    }
+                                }
+                            }
+                        }
+                        let mut failed_shapes: Vec<[u8; 4]> = Vec::new();
+                        let mut fam_compat = false;
+                        let mut saw_false = false;
+                        for _ in 0..3 {
+                            if rep_cands.is_empty() {
                                 break;
                             }
-                            Some(false) => {
-                                failed_shapes.push(rep_sh);
-                            }
-                            None => {
+                            let pick_idx = if failed_shapes.is_empty() {
+                                rep_cands
+                                    .iter()
+                                    .enumerate()
+                                    .max_by_key(|&(_, (w, _, _))| *w)
+                                    .map(|(i, _)| i)
+                            } else {
+                                rep_cands
+                                    .iter()
+                                    .enumerate()
+                                    .max_by_key(|&(_, (w, sh, _))| {
+                                        let min_d: u32 = failed_shapes
+                                            .iter()
+                                            .map(|fsh| {
+                                                (0..4)
+                                                    .map(|s| {
+                                                        (sh[s] as i32 - fsh[s] as i32)
+                                                            .unsigned_abs()
+                                                    })
+                                                    .sum::<u32>()
+                                            })
+                                            .min()
+                                            .unwrap_or(0);
+                                        (min_d, *w)
+                                    })
+                                    .map(|(i, _)| i)
+                            };
+                            let Some(pi) = pick_idx else {
                                 break;
+                            };
+                            let (_, rep_sh, rep_st) = rep_cands.swap_remove(pi);
+                            let Some(rep_after) = rep_st.apply_move(self.ctx, c0) else {
+                                continue;
+                            };
+                            let mut trial = active_reps_after.clone();
+                            trial.push(rep_after);
+                            let pair = compress_states_by_pins(&ra, self.ctx, &trial);
+                            match can_make_union(
+                                &pair,
+                                self.ctx,
+                                self.target,
+                                &mut self.solver,
+                                pair_b,
+                            ) {
+                                Some(true) => {
+                                    compat_reps.push((rep_st, ope, opw));
+                                    active_reps_after.push(rep_after);
+                                    fam_compat = true;
+                                    break;
+                                }
+                                Some(false) => {
+                                    saw_false = true;
+                                    failed_shapes.push(rep_sh);
+                                }
+                                None => {
+                                    break;
+                                }
                             }
+                        }
+                        // If this parent pin family conflicted with `clean_seed` (never compatible
+                        // across diverse reps), add it to `D_new` (`forbidden_d`) so this branch
+                        // never re-absorbs the parent's conflicting local commitment!
+                        if conflict_parent.is_some() && !fam_compat && saw_false {
+                            forbidden_d.push(peer_st);
                         }
                     }
                 }
@@ -1714,23 +1789,37 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             &mut combo,
             clean_seed,
         );
-        if let Some((rep_st, _, _)) = joint_rep {
-            insert_merged_state_into_combo(
-                &self.root,
-                self.ctx,
-                self.total_layouts,
-                &mut combo,
-                rep_st,
-            );
+        for &(rep_st, _, _) in &compat_reps {
+            for piece in subtract_combo_from_state(&self.root, self.ctx, &rep_st, &combo) {
+                if count_layouts(&piece, self.ctx) > 0 {
+                    insert_merged_state_into_combo(
+                        &self.root,
+                        self.ctx,
+                        self.total_layouts,
+                        &mut combo,
+                        piece,
+                    );
+                }
+            }
         }
         if combo.layouts == 0 {
             return;
+        }
+        // Keep `forbidden_d` strictly disjoint from `combo` (`C ∩ D = ∅`).
+        let mut clean_forbidden: Vec<State> = Vec::new();
+        for f in forbidden_d {
+            for piece in subtract_combo_from_state(&self.root, self.ctx, &f, &combo) {
+                if count_layouts(&piece, self.ctx) > 0 {
+                    clean_forbidden.push(piece);
+                }
+            }
         }
         let id = self.next_line_id;
         self.next_line_id += 1;
         let mut line = CandidateLine {
             id,
             combo,
+            forbidden: clean_forbidden,
             pending_live: BinaryHeap::new(),
             pending_dead: BinaryHeap::new(),
             pending_layouts: 0,
@@ -1741,12 +1830,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             hint_overlay: HashMap::new(),
             vc_pruned_moves: HashSet::new(),
         };
-        // Initialize exact per-shape disjoint partition of `root \ combo` (excluding known
+        // Initialize exact per-shape disjoint partition of `U = root \ (C ∪ D)` (excluding known
         // `dead_shapes`) so residual steps operate on clean single-shape regions immediately!
-        // When spawning a challenger sharing `first_lead` with an existing line, give shapes
-        // that contain layouts NOT covered by that existing line `tier = 2` so the challenger
-        // explores the distinct continuation BEFORE greedily re-absorbing the incumbent's
-        // conflicting layouts!
         let has_same_lead_peer = first_lead.is_some_and(|c0| {
             self.lines
                 .iter()
@@ -1760,7 +1845,18 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             sh_st.valid_shapes = ShapeSet::EMPTY;
             sh_st.valid_shapes.set(sidx);
             sh_st.propagate_forced_pins(self.ctx);
-            for rem in subtract_combo_from_state(&self.root, self.ctx, &sh_st, &line.combo) {
+            let mut rem_pieces = subtract_combo_from_state(&self.root, self.ctx, &sh_st, &line.combo);
+            for f in &line.forbidden {
+                let mut next = Vec::new();
+                for p in rem_pieces {
+                    next.extend(subtract_state_from_region(&self.root, self.ctx, &p, f));
+                }
+                rem_pieces = next;
+                if rem_pieces.is_empty() {
+                    break;
+                }
+            }
+            for rem in rem_pieces {
                 let w = count_layouts(&rem, self.ctx);
                 if w > 0 {
                     let covered_by_peer = has_same_lead_peer
@@ -1776,12 +1872,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let idx = self.lines.len();
         self.lines.push(line);
         self.solver.drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
-        // Immediately sweep `clean_seed`'s pin family (and `joint_rep`'s pin family if jointly
-        // proven!) across all remaining shapes using the freshly warmed joint `hint_tt`!
+        // Immediately sweep `clean_seed`'s pin family (and all compatible parent families!) across
+        // all remaining shapes in `U = Ω \ (C ∪ D)` using the freshly warmed joint `hint_tt`!
         let sweep_b = self.cfg.initial_leaf_budget.max(600_000);
         self.sweep_pin_with_hints(idx, pe, pw, sweep_b, true, false, true);
-        if let Some((_, ope, opw)) = joint_rep {
-            self.sweep_pin_with_hints(idx, ope, opw, sweep_b, true, false, true);
+        if !compat_reps.is_empty() {
+            for (_, ope, opw) in compat_reps {
+                self.sweep_pin_with_hints(idx, ope, opw, sweep_b, true, false, true);
+            }
         } else if (pe != [0; 4] || pw != [0; 4]) && count_layouts(&clean_seed, self.ctx) > 1 {
             self.sweep_pin_with_hints(idx, [0; 4], [0; 4], sweep_b, false, false, true);
         }
@@ -1908,7 +2006,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             None => self.root,
         };
 
-        // Collect all uncovered shapes for `(pe, pw)`.
+        // Collect all uncovered shapes for `(pe, pw)` strictly outside `forbidden` (`D`).
         let mut cands: Vec<(u32, u128, State, State)> = Vec::new();
         for sidx in self.root.valid_shapes.iter_ones() {
             if self.dead_shapes.contains(sidx) {
@@ -1921,19 +2019,37 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             else {
                 continue;
             };
-            let uncov = uncovered_weight_vs_combo(&self.root, self.ctx, &sh_st, &self.lines[idx].combo);
-            if uncov == 0 {
-                continue;
+            let mut allowed_pieces = vec![sh_st];
+            for f in &self.lines[idx].forbidden {
+                let mut next = Vec::new();
+                for p in allowed_pieces {
+                    next.extend(subtract_state_from_region(&self.root, self.ctx, &p, f));
+                }
+                allowed_pieces = next;
+                if allowed_pieces.is_empty() {
+                    break;
+                }
             }
-            let probe = match first_lead {
-                Some(c0) => match sh_st.apply_move(self.ctx, c0) {
-                    Some(sa) => sa,
-                    None => continue,
-                },
-                None => sh_st,
-            };
-            let n_fl: u32 = probe.floating.iter().map(|m| m.count_ones()).sum();
-            cands.push((n_fl, uncov, sh_st, probe));
+            for piece_st in allowed_pieces {
+                let uncov = uncovered_weight_vs_combo(
+                    &self.root,
+                    self.ctx,
+                    &piece_st,
+                    &self.lines[idx].combo,
+                );
+                if uncov == 0 {
+                    continue;
+                }
+                let probe = match first_lead {
+                    Some(c0) => match piece_st.apply_move(self.ctx, c0) {
+                        Some(sa) => sa,
+                        None => continue,
+                    },
+                    None => piece_st,
+                };
+                let n_fl: u32 = probe.floating.iter().map(|m| m.count_ones()).sum();
+                cands.push((n_fl, uncov, piece_st, probe));
+            }
         }
         if cands.is_empty() {
             self.lines[idx].swept_pins.insert((pe, pw), u64::MAX);
@@ -3138,6 +3254,16 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     // Quick necessary condition: if `B` could still exceed `A`'s proven count,
                     // `Covered(B) ∪ Pending(B)` cannot be a subset of `Covered(A)`.
                     continue;
+                }
+                // Exact branch-and-bound pruning for same-lead `(C, D, U)` conflict branches:
+                // if `B` is a conflict-excluded branch (`!B.forbidden.is_empty()`) sharing `A`'s
+                // opening lead and `UB(B) <= LB(A)`, `B` can never beat `A` on that opening lead!
+                if !self.lines[b].forbidden.is_empty()
+                    && self.lines[b].combo.leads.first() == self.lines[a].combo.leads.first()
+                {
+                    dominated[b] = true;
+                    self.strictly_pruned_count += 1;
+                    break;
                 }
                 let combo_a = &self.lines[a].combo;
                 let all_covered_sub = self.lines[b]
