@@ -10317,6 +10317,103 @@ pub fn can_make_union(
         return Some(ok);
     }
     let mut nodes = 0u64;
+    // Fast O(k) strict-hint pre-check + hint-guided pre-pass (~2-15ms when `hint_tt` is already
+    // warm for most of the union, e.g. merging a new pin family into a warm line!).
+    if initial.len() >= 2 && node_budget >= 40_000 {
+        let (s_ok, s_nodes) = can_make_union_strict_hints(
+            &initial,
+            ctx,
+            target,
+            solver,
+            (node_budget / 8).max(20_000),
+        );
+        nodes = nodes.saturating_add(s_nodes);
+        if s_ok {
+            return Some(true);
+        }
+        let hint_cap = (node_budget / 4).max(40_000);
+        let mut h_nodes = 0u64;
+        let mut h_memo: HashMap<UnionMemoKey, bool> = HashMap::new();
+        let mut h_pending: Vec<(State, Card)> = Vec::new();
+        let mut h_killers: [[Option<Card>; 2]; 52] = [[None; 2]; 52];
+        let root_tricks = initial.first().map_or(0, |s| s.tricks_played);
+        if can_make_union_inner(
+            &initial,
+            ctx,
+            target,
+            root_tricks,
+            solver,
+            hint_cap,
+            &mut h_nodes,
+            &mut h_memo,
+            &mut h_pending,
+            &mut h_killers,
+            true,
+        ) == Some(true)
+        {
+            for (st, c) in h_pending {
+                solver.record_strategy_hint(&st, c);
+            }
+            return Some(true);
+        }
+        nodes = nodes.saturating_add(h_nodes);
+
+        // MRV (Most-Constrained-State) pre-solve: pick the state with the FEWEST floating cards
+        // (most pins / tightest strategic constraint). Solving it alone via `Solver::can_make`
+        // (full PartitionTT + DdSolver) either:
+        // 1. Proves `Some(false)` immediately (100%-sound necessary condition!), OR
+        // 2. Populates `hint_tt` with the strictest state's winning strategy so a second fast
+        //    `follow_hints_only` pass solves the full multi-state union in milliseconds!
+        if nodes < node_budget {
+            let mrv_idx = initial
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, st)| {
+                    let fl: u32 = st.floating.iter().map(|m| m.count_ones()).sum();
+                    (fl, st.valid_shapes.iter_ones().count())
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let mrv_cap = (node_budget / 3)
+                .min(node_budget.saturating_sub(nodes))
+                .max(1);
+            solver.reset_search_limits(Some(mrv_cap));
+            let (mrv_ok, _) = solver.can_make(&initial[mrv_idx], ctx, target);
+            nodes = nodes.saturating_add(solver.nodes());
+            if !solver.aborted() && !mrv_ok {
+                return Some(false);
+            }
+            if !solver.aborted() && mrv_ok && nodes < node_budget {
+                let hint_cap2 = (node_budget / 3)
+                    .min(node_budget.saturating_sub(nodes))
+                    .max(1);
+                let mut h2_nodes = 0u64;
+                let mut h2_memo: HashMap<UnionMemoKey, bool> = HashMap::new();
+                let mut h2_pending: Vec<(State, Card)> = Vec::new();
+                let mut h2_killers: [[Option<Card>; 2]; 52] = [[None; 2]; 52];
+                if can_make_union_inner(
+                    &initial,
+                    ctx,
+                    target,
+                    root_tricks,
+                    solver,
+                    hint_cap2,
+                    &mut h2_nodes,
+                    &mut h2_memo,
+                    &mut h2_pending,
+                    &mut h2_killers,
+                    true,
+                ) == Some(true)
+                {
+                    for (st, c) in h2_pending {
+                        solver.record_strategy_hint(&st, c);
+                    }
+                    return Some(true);
+                }
+                nodes = nodes.saturating_add(h2_nodes);
+            }
+        }
+    }
     let mut memo: HashMap<UnionMemoKey, bool> = HashMap::new();
     let mut pending_hints: Vec<(State, Card)> = Vec::new();
     let mut decl_killers: [[Option<Card>; 2]; 52] = [[None; 2]; 52];
@@ -10374,6 +10471,7 @@ fn can_make_union_strict_hints(
         st: &State,
         ctx: &RootContext,
         target: u8,
+        union_shapes: ShapeSet,
         solver: &Solver,
         node_budget: u64,
         nodes: &mut u64,
@@ -10392,6 +10490,37 @@ fn can_make_union_strict_hints(
         *nodes += 1;
 
         let need_rem = target - st.tricks_ns;
+        // 100%-sound public-hull quick-tricks check: uses ONLY public observable state
+        // (`ns_cards`, `opp_rem`, `played_e`, and `union_shapes` across all union states),
+        // so any state reaching this public history wins via the exact same public cash-out!
+        if st.trick_len == 0 && st.lead.is_declarer_side() && rem >= 2 {
+            let mut pub_st = *st;
+            for s in 0..4 {
+                pub_st.floating[s] = st.pinned_e[s] | st.pinned_w[s] | st.floating[s];
+                pub_st.pinned_e[s] = 0;
+                pub_st.pinned_w[s] = 0;
+            }
+            let mut pub_shapes = ShapeSet::EMPTY;
+            for si in union_shapes.iter_ones() {
+                let e_sh = ctx.shapes[si];
+                let mut ok = true;
+                for s in 0..4 {
+                    let e_rem = e_sh[s] as i32 - st.played_e[s] as i32;
+                    let opp_rem_cnt = pub_st.floating[s].count_ones() as i32;
+                    if e_rem < 0 || e_rem > opp_rem_cnt {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    pub_shapes.set(si);
+                }
+            }
+            pub_st.valid_shapes = pub_shapes;
+            if crate::quick_tricks::quick_tricks_ns(&pub_st, ctx) >= need_rem {
+                return true;
+            }
+        }
         let mut mkey = None;
         if st.trick_len == 0 && rem >= 2 {
             let k = StrictKey {
@@ -10412,20 +10541,32 @@ fn can_make_union_strict_hints(
 
         let player = st.current_player();
         let res = if player.is_declarer_side() {
-            let Some(h) = solver.probe_strategy_hint(st) else {
+            let chosen = if let Some(h) = solver.probe_strategy_hint(st) {
+                Some(h)
+            } else {
+                // Forced single legal move is 100% public (declarer hand + current trick).
+                let mut moves = Vec::with_capacity(16);
+                st.legal_moves_equiv(ctx, &mut moves);
+                if moves.len() == 1 {
+                    Some(moves[0])
+                } else {
+                    None
+                }
+            };
+            let Some(h) = chosen else {
                 return false;
             };
             let Some(next) = st.apply_move(ctx, h) else {
                 return false;
             };
-            inner(&next, ctx, target, solver, node_budget, nodes, memo)
+            inner(&next, ctx, target, union_shapes, solver, node_budget, nodes, memo)
         } else {
             let mut moves = Vec::with_capacity(16);
             st.legal_moves_equiv(ctx, &mut moves);
             let mut all_ok = true;
             for d in moves {
                 if let Some(next) = st.apply_move(ctx, d) {
-                    if !inner(&next, ctx, target, solver, node_budget, nodes, memo) {
+                    if !inner(&next, ctx, target, union_shapes, solver, node_budget, nodes, memo) {
                         all_ok = false;
                         break;
                     }
@@ -10442,10 +10583,16 @@ fn can_make_union_strict_hints(
         res
     }
 
+    let mut union_shapes = ShapeSet::EMPTY;
+    for s in states {
+        for w in 0..5 {
+            union_shapes.0[w] |= s.valid_shapes.0[w];
+        }
+    }
     let mut nodes = 0u64;
     let mut memo: HashMap<StrictKey, bool> = HashMap::new();
     for st in states {
-        if !inner(st, ctx, target, solver, node_budget, &mut nodes, &mut memo) {
+        if !inner(st, ctx, target, union_shapes, solver, node_budget, &mut nodes, &mut memo) {
             return (false, nodes);
         }
     }
@@ -10498,7 +10645,7 @@ pub(crate) fn can_make_union_following_hints_nodes(
             ctx,
             target,
             solver,
-            (node_budget / 6).max(16_000),
+            (node_budget / 2).max(50_000),
         );
         nodes = nodes.saturating_add(s_nodes);
         if s_ok {
@@ -10745,7 +10892,7 @@ fn can_make_union_inner(
         let use_two_pass =
             s0.tricks_played <= root_tricks.saturating_add(1) && moves.len() >= 2 && rem_total >= 4_000;
         let pass1_slice = if use_two_pass {
-            (rem_total / (moves.len() as u64)).clamp(2_000, 100_000)
+            (rem_total / (moves.len() as u64)).max(2_000)
         } else {
             rem_total
         };

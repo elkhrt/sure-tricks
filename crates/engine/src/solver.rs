@@ -107,6 +107,10 @@ pub struct Solver {
     /// Pure move-ordering hint (100% sound): preserves the prior winning strategy at every
     /// declarer node across shape expansions and card unpinnings.
     hint_tt: Vec<Option<Card>>,
+    /// Log of `(hint_tt_idx, Card)` entries committed since the last drain, allowing per-line
+    /// overlays in `WorklistSymbolicSuitPlay` to preserve each line's own proven strategy without
+    /// wiping shared endgame hints in `hint_tt`.
+    hint_write_log: Vec<(usize, Card)>,
     /// Staging buffer for `hint_tt` entries discovered during the current `can_make` call;
     /// committed to `hint_tt` ONLY when the root `can_make` succeeds (prevents failed/aborted
     /// probes from poisoning the winning strategy hints!).
@@ -129,6 +133,7 @@ impl Solver {
             tt,
             dd_solver,
             hint_tt: vec![None; HINT_TT_SIZE],
+            hint_write_log: Vec::with_capacity(1024),
             pending_hints: Vec::with_capacity(1024),
             killers: [[[None; 2]; 4]; 52],
             nodes: 0,
@@ -141,6 +146,7 @@ impl Solver {
         self.tt.clear();
         self.dd_solver.clear();
         self.hint_tt.fill(None);
+        self.hint_write_log.clear();
         self.pending_hints.clear();
         self.killers = [[[None; 2]; 4]; 52];
         self.nodes = 0;
@@ -156,7 +162,27 @@ impl Solver {
     /// Records a winning declarer move hint for `state`'s public board position.
     #[inline]
     pub fn record_strategy_hint(&mut self, state: &State, card: Card) {
-        self.hint_tt[public_strategy_hash(state)] = Some(card);
+        let idx = public_strategy_hash(state);
+        self.hint_tt[idx] = Some(card);
+        if self.hint_write_log.len() < 32_768 {
+            self.hint_write_log.push((idx, card));
+        }
+    }
+
+    pub fn clear_hint_write_log(&mut self) {
+        self.hint_write_log.clear();
+    }
+
+    pub fn drain_hint_writes_into(&mut self, dst: &mut std::collections::HashMap<usize, Card>) {
+        for (idx, card) in self.hint_write_log.drain(..) {
+            dst.insert(idx, card);
+        }
+    }
+
+    pub fn apply_hint_overlay(&mut self, overlay: &std::collections::HashMap<usize, Card>) {
+        for (&idx, &card) in overlay {
+            self.hint_tt[idx] = Some(card);
+        }
     }
 
     pub fn set_max_nodes(&mut self, max_nodes: Option<u64>) {
@@ -174,6 +200,7 @@ impl Solver {
     /// root moves so one move's search order does not pollute an unrelated move's search.
     pub fn clear_move_ordering(&mut self) {
         self.hint_tt.fill(None);
+        self.hint_write_log.clear();
         self.pending_hints.clear();
         self.killers = [[[None; 2]; 4]; 52];
     }
@@ -422,6 +449,9 @@ impl Solver {
                                     if !self.aborted && ok {
                                         for &(idx, card) in &self.pending_hints {
                                             self.hint_tt[idx] = Some(card);
+                                            if self.hint_write_log.len() < 32_768 {
+                                                self.hint_write_log.push((idx, card));
+                                            }
                                         }
                                         self.pending_hints.clear();
                                         self.record_strategy_hint(state, c);
@@ -451,6 +481,9 @@ impl Solver {
         if !self.aborted && ok && !self.follow_hints_only {
             for &(idx, card) in &self.pending_hints {
                 self.hint_tt[idx] = Some(card);
+                if self.hint_write_log.len() < 32_768 {
+                    self.hint_write_log.push((idx, card));
+                }
             }
         }
         self.pending_hints.clear();
