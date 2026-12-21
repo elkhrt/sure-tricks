@@ -33,17 +33,29 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
     }
 
     let mut opp = [0u16; 4];
-    for s in 0..4 {
-        opp[s] = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
-    }
-
-    let safe_rounds = compute_ns_safe_rounds(state, ctx, &opp);
-    let max_opp_len = compute_max_opp_len(state, ctx);
-
     let leader_idx = state.lead.ns_index();
     let partner_idx = 1 - leader_idx;
     let leader_hand = state.ns_cards[leader_idx];
     let partner_hand = state.ns_cards[partner_idx];
+    // Fast O(1) check: NS can cash >= 1 quick trick only if leader has a card in some suit `s`
+    // where NS holds the master card above `opp[s]`.
+    let mut any_master = false;
+    for s in 0..4 {
+        let o = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
+        opp[s] = o;
+        if !any_master && leader_hand[s] != 0 {
+            let ns_s = leader_hand[s] | partner_hand[s];
+            if o == 0 || ns_s > o {
+                any_master = true;
+            }
+        }
+    }
+    if !any_master {
+        return (0, [13; 4]);
+    }
+
+    let safe_rounds = compute_ns_safe_rounds(state, ctx, &opp);
+    let max_opp_len = compute_max_opp_len(state, ctx, &opp);
 
     // Option 1: Leader cashes top winners (and length winners when opp voided) without transferring lead.
     let (mut best, mut best_mr) = cash_leader_only(
@@ -214,29 +226,47 @@ pub fn quick_tricks_ew(state: &State, ctx: &RootContext) -> u8 {
 /// Like `quick_tricks_ew`, but also returns a 100% sound `min_rank: [u8; 4]` witness
 /// (`0..=12`, or `13` if no card rank in that suit mattered) for partition TT soundness.
 pub fn quick_tricks_ew_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8; 4]) {
-    if state.trick_len != 0 || !state.lead.is_defender() || state.valid_shapes.is_empty() {
+    quick_tricks_ew_with_cutoff(state, ctx, 13)
+}
+
+/// Like `quick_tricks_ew_with_ranks`, stopping as soon as at least `cutoff` EW quick tricks are
+/// proven (100% sound for zero-window refutation when `cutoff = rem - need_rem + 1`).
+pub(crate) fn quick_tricks_ew_with_cutoff(
+    state: &State,
+    ctx: &RootContext,
+    cutoff: u8,
+) -> (u8, [u8; 4]) {
+    if state.trick_len != 0
+        || !state.lead.is_defender()
+        || cutoff == 0
+        || state.valid_shapes.is_empty()
+    {
         return (0, [13; 4]);
     }
     let rem = ctx.cards_per_hand.saturating_sub(state.tricks_played);
     if rem == 0 {
         return (0, [13; 4]);
     }
+    let eff_cut = cutoff.min(rem);
     if state.has_cond() {
         // Disjunctive 2-branch state `b1 ∪ b2`: EW refutes a universal NS strategy as soon as EW
         // takes `qt` quick tricks in EITHER branch `b1` (respecting `alt_e/alt_w`) OR branch `b2`
         // (respecting `cond_e/cond_w`). Never evaluate raw `state` directly, which would ignore
         // `alt_e/alt_w` partner pins on `b1` and miss `b2` altogether.
         let (b1, b2) = state.split_cond_branches(ctx);
-        let (q1, m1) = quick_tricks_ew_with_ranks(&b1, ctx);
-        if q1 >= rem {
+        let (q1, m1) = quick_tricks_ew_with_cutoff(&b1, ctx, eff_cut);
+        if q1 >= eff_cut {
             return (q1, m1);
         }
-        let (q2, m2) = quick_tricks_ew_with_ranks(&b2, ctx);
+        let (q2, m2) = quick_tricks_ew_with_cutoff(&b2, ctx, eff_cut);
         return if q2 > q1 { (q2, m2) } else { (q1, m1) };
     }
 
     let ns_safe = compute_ew_safe_rounds(state, ctx);
-    let (casher_qt, casher_mr) = ew_casher_quick_tricks(state, ctx, &ns_safe, rem);
+    let (casher_qt, casher_mr) = ew_casher_quick_tricks(state, ctx, &ns_safe, rem, eff_cut);
+    if ctx.trump.is_none() || casher_qt >= eff_cut {
+        return (casher_qt.min(rem), casher_mr);
+    }
     let ruff_qt = ew_ruff_cross_ruff_quick_tricks(state, ctx, &ns_safe);
 
     // Pure ruff / cross-ruff bounds depend only on suit lengths (never card ranks),
@@ -257,7 +287,7 @@ fn east_orig_range(state: &State, ctx: &RootContext, s: usize) -> (u8, u8) {
 
     let mut min_e = hi_bound;
     for k in lo_bound..=hi_bound {
-        if !state.valid_shapes.and(ctx.mask_eq[s][k]).is_empty() {
+        if !state.valid_shapes.is_disjoint(&ctx.mask_eq[s][k]) {
             min_e = k;
             break;
         }
@@ -265,7 +295,7 @@ fn east_orig_range(state: &State, ctx: &RootContext, s: usize) -> (u8, u8) {
 
     let mut max_e = lo_bound;
     for k in (lo_bound..=hi_bound).rev() {
-        if !state.valid_shapes.and(ctx.mask_eq[s][k]).is_empty() {
+        if !state.valid_shapes.is_disjoint(&ctx.mask_eq[s][k]) {
             max_e = k;
             break;
         }
@@ -285,14 +315,24 @@ fn compute_ns_safe_rounds(state: &State, ctx: &RootContext, opp: &[SuitMask; 4])
         return [13; 4];
     }
 
-    let (min_e_t, max_e_t) = east_orig_range(state, ctx, ti);
-    let e_has_trump = max_e_t > state.played_e[ti];
-    let w_has_trump = (ctx.opp_counts[ti] - min_e_t) > state.played_w[ti];
+    let pe_t = state.played_e[ti] as usize;
+    let e_has_trump = pe_t < 13 && !state.valid_shapes.is_disjoint(&ctx.mask_ge[ti][pe_t + 1]);
+    let w_has_trump = ctx.opp_counts[ti]
+        .checked_sub(state.played_w[ti] + 1)
+        .is_some_and(|max_e| !state.valid_shapes.is_disjoint(&ctx.mask_le[ti][max_e as usize]));
+    if !e_has_trump && !w_has_trump {
+        return [13; 4];
+    }
 
     let mut safe = [13u8; 4];
     for s in 0..4 {
         if s == ti {
-            safe[s] = 13;
+            continue;
+        }
+        // `safe[s]` only bounds N/S top cashers in suit `s`; skip shape scans if N/S lacks the master.
+        let ns_s = state.ns_cards[0][s] | state.ns_cards[1][s];
+        if ns_s == 0 || (opp[s] != 0 && top_rank(ns_s) <= top_rank(opp[s])) {
+            safe[s] = 0;
             continue;
         }
         let (min_e, max_e) = east_orig_range(state, ctx, s);
@@ -377,11 +417,29 @@ fn nth_top_rank(mut m: SuitMask, mut k: u8) -> u8 {
     r
 }
 
-/// For each suit `s`, computes the maximum remaining length either defender can hold
-/// across all shapes in `state.valid_shapes`.
-fn compute_max_opp_len(state: &State, ctx: &RootContext) -> [u8; 4] {
+/// For each suit `s`, computes the maximum remaining length either defender can hold across all
+/// shapes in `state.valid_shapes` (short-circuiting suits where N/S cannot establish length tricks).
+fn compute_max_opp_len(state: &State, ctx: &RootContext, opp: &[SuitMask; 4]) -> [u8; 4] {
     let mut out = [0u8; 4];
     for s in 0..4 {
+        let opp_s = opp[s];
+        if opp_s == 0 {
+            continue;
+        }
+        if (opp_s & (opp_s - 1)) == 0 {
+            out[s] = 1;
+            continue;
+        }
+        let n_s = state.ns_cards[0][s];
+        let s_s = state.ns_cards[1][s];
+        let ns_s = n_s | s_s;
+        // `max_opp_len[s]` only matters when a hand has >= 2 cards including the master above `opp_s`.
+        if ((n_s & (n_s.wrapping_sub(1))) == 0 && (s_s & (s_s.wrapping_sub(1))) == 0)
+            || ns_s <= opp_s
+        {
+            out[s] = 13;
+            continue;
+        }
         let (min_e, max_e) = east_orig_range(state, ctx, s);
         let max_rem_e = max_e.saturating_sub(state.played_e[s]);
         let max_rem_w = (ctx.opp_counts[s].saturating_sub(min_e)).saturating_sub(state.played_w[s]);
@@ -451,6 +509,7 @@ fn ew_casher_quick_tricks(
     ctx: &RootContext,
     ns_safe: &[u8; 4],
     rem: u8,
+    cutoff: u8,
 ) -> (u8, [u8; 4]) {
     let leader_is_e = state.lead == Player::East;
     let (pinned_leader, pinned_partner) = if leader_is_e {
@@ -463,6 +522,7 @@ fn ew_casher_quick_tricks(
     // that are not pinned to partner (capped by `ns_safe[s]`).
     let mut top_seq = [[0u16; 13]; 4];
     let mut top_len = [0usize; 4];
+    let mut active_suits = 0u8;
 
     for s in 0..4 {
         let cap = ns_safe[s] as usize;
@@ -470,26 +530,33 @@ fn ew_casher_quick_tricks(
             continue;
         }
         let opp_s = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
-        if opp_s == 0 {
+        let ns_s = state.ns_cards[0][s] | state.ns_cards[1][s];
+        if opp_s <= ns_s {
             continue;
         }
-        let ns_s = state.ns_cards[0][s] | state.ns_cards[1][s];
-        let mut mask = opp_s;
+        let mut mask = if ns_s == 0 {
+            opp_s
+        } else {
+            opp_s & !((1u16 << (top_rank(ns_s) + 1)) - 1)
+        };
         let mut count = 0usize;
         while mask != 0 && count < cap {
             let r = top_rank(mask);
             let bit = 1u16 << r;
-            mask &= !bit;
-            if ns_s != 0 && r <= top_rank(ns_s) {
-                break;
-            }
+            mask ^= bit;
             if (pinned_partner[s] & bit) != 0 {
                 break;
             }
             top_seq[s][count] = bit;
             count += 1;
         }
-        top_len[s] = count;
+        if count > 0 {
+            top_len[s] = count;
+            active_suits += 1;
+        }
+    }
+    if active_suits == 0 {
+        return (0, [13; 4]);
     }
 
     let mut best = 0u8;
@@ -511,36 +578,47 @@ fn ew_casher_quick_tricks(
                     best = k_suit[s];
                     best_hold = must_hold;
                     best_k = k_suit;
+                    if best >= cutoff {
+                        break;
+                    }
                 }
             } else {
                 break;
             }
         }
-    }
-
-    // 2. Greedy multi-suit top cashers (captures e.g. AK + AK + A across suits in NT).
-    let mut must_hold = [0u16; 4];
-    let mut k_suit = [0u8; 4];
-    let mut total = 0u8;
-    for s in 0..4 {
-        for i in 0..top_len[s] {
-            let mut next_hold = must_hold;
-            let mut next_k = k_suit;
-            next_hold[s] |= top_seq[s][i];
-            next_k[s] += 1;
-            if can_defender_cash(state, ctx, leader_is_e, &next_hold, &next_k, rem) {
-                must_hold = next_hold;
-                k_suit = next_k;
-                total += 1;
-            } else {
-                break;
-            }
+        if best >= cutoff {
+            break;
         }
     }
-    if total > best {
-        best = total;
-        best_hold = must_hold;
-        best_k = k_suit;
+
+    // 2. Greedy multi-suit top cashers (only when >= 2 suits have top winners and below cutoff).
+    if active_suits >= 2 && best < cutoff {
+        let mut must_hold = [0u16; 4];
+        let mut k_suit = [0u8; 4];
+        let mut total = 0u8;
+        'outer: for s in 0..4 {
+            for i in 0..top_len[s] {
+                let mut next_hold = must_hold;
+                let mut next_k = k_suit;
+                next_hold[s] |= top_seq[s][i];
+                next_k[s] += 1;
+                if can_defender_cash(state, ctx, leader_is_e, &next_hold, &next_k, rem) {
+                    must_hold = next_hold;
+                    k_suit = next_k;
+                    total += 1;
+                    if total >= cutoff {
+                        break 'outer;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        if total > best {
+            best = total;
+            best_hold = must_hold;
+            best_k = k_suit;
+        }
     }
 
     let mut mr = [13u8; 4];

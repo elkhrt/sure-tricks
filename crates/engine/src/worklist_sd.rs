@@ -80,9 +80,16 @@ mod parallel_phase_a {
 
     fn pool() -> &'static rayon::ThreadPool {
         PHASE_A_POOL.get_or_init(|| {
-            let n = std::thread::available_parallelism()
-                .map(|c| c.get())
-                .unwrap_or(4)
+            let env_n = std::env::var("RAYON_NUM_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&v| v >= 1);
+            let n = env_n
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map(|c| c.get())
+                        .unwrap_or(4)
+                })
                 .clamp(1, 16);
             rayon::ThreadPoolBuilder::new()
                 .num_threads(n)
@@ -2141,6 +2148,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     }
                 }
                 diff_cards.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                // Prefer any pure 1-pin sufficient flip (`0` covering-witness DD losses) over a
+                // higher-rank partial flip; otherwise preserve the first (highest-rank) flip.
+                let mut first_dual: Option<(State, State)> = None;
                 for &(_, s, bit, loss_in_e) in &diff_cards {
                     let Some((e2, w2)) =
                         swap_floating_card(l_ew, l_ww, state.floating[s], s, bit, loss_in_e)
@@ -2172,14 +2182,31 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                 &pw_r,
                             ),
                         ) {
-                            // Moving `bit` to `!loss_in_e` turned `loss_w` into a win.
-                            return Some(if !loss_in_e {
-                                (east_st, west_st, true)
+                            let (win_st, lose_st) = if !loss_in_e {
+                                (east_st, west_st)
                             } else {
-                                (west_st, east_st, true)
-                            });
+                                (west_st, east_st)
+                            };
+                            let cov = self.extract_covering_witnesses(&win_st);
+                            let all_cov_win = !cov.is_empty()
+                                && cov.iter().all(|&(ce, cw)| {
+                                    self.dd_concrete.reset_search_limits(Some(150_000));
+                                    let (cok, _) = self
+                                        .dd_concrete
+                                        .can_make(&shared.to_dd_state(ce, cw), self.target);
+                                    !self.dd_concrete.aborted() && cok
+                                });
+                            if all_cov_win {
+                                return Some((win_st, lose_st, true));
+                            }
+                            if first_dual.is_none() {
+                                first_dual = Some((win_st, lose_st));
+                            }
                         }
                     }
+                }
+                if let Some((ws, ls)) = first_dual {
+                    return Some((ws, ls, true));
                 }
             }
         }
@@ -2557,17 +2584,19 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         if w == 0 {
             return;
         }
+        let src_id = self.lines[src_idx].id;
         // Defer conflict-branch spawning onto its own scheduler turn so primary 1-pin/conjunction
         // sweeps complete in sub-second steps without nested multi-second spawn cascades.
-        if self.deferred_spawns.iter().any(|&(_, si, st, ref lds)| {
-            si == src_idx && st.valid_shapes == seed_st.valid_shapes
+        if self.deferred_spawns.iter().any(|&(_, sid, st, ref lds)| {
+            sid == src_id
+                && st.valid_shapes == seed_st.valid_shapes
                 && st.pinned_e == seed_st.pinned_e
                 && st.pinned_w == seed_st.pinned_w
                 && lds.first() == leads.first()
         }) {
             return;
         }
-        self.deferred_spawns.push((w, src_idx, seed_st, leads));
+        self.deferred_spawns.push((w, src_id, seed_st, leads));
     }
 
     fn pop_deferred_spawn(&mut self) -> bool {
@@ -2579,10 +2608,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 .max_by_key(|&(pos, (w, _, _, _))| (*w, std::cmp::Reverse(pos)))
                 .map(|(pos, _)| pos)
                 .unwrap();
-            let (_, src_idx, seed_st, leads) = self.deferred_spawns.swap_remove(best_pos);
-            if src_idx >= self.lines.len() {
+            let (_, src_id, seed_st, leads) = self.deferred_spawns.swap_remove(best_pos);
+            let Some(src_idx) = self.lines.iter().position(|l| l.id == src_id) else {
                 continue;
-            }
+            };
             let pre_n = self.lines.len();
             self.offer_incompatible_seed_now(src_idx, seed_st, leads);
             if self.lines.len() > pre_n {

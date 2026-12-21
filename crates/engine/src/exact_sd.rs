@@ -10683,6 +10683,55 @@ fn can_make_union_tx(
     res
 }
 
+/// O(1)-guarded public-hull quick-tricks check for strict/extended fixed-strategy verifiers.
+/// Depends strictly on public observable state (`ns_cards`, `opp_rem`, `played_e`, `union_shapes`).
+#[inline]
+pub(crate) fn public_hull_quick_tricks_makes(
+    st: &State,
+    union_shapes: ShapeSet,
+    ctx: &RootContext,
+    need_rem: u8,
+) -> bool {
+    let li = st.lead.ns_index();
+    let lh = st.ns_cards[li];
+    let ph = st.ns_cards[1 - li];
+    let opp = [
+        st.pinned_e[0] | st.pinned_w[0] | st.floating[0],
+        st.pinned_e[1] | st.pinned_w[1] | st.floating[1],
+        st.pinned_e[2] | st.pinned_w[2] | st.floating[2],
+        st.pinned_e[3] | st.pinned_w[3] | st.floating[3],
+    ];
+    let any_master = (lh[0] != 0 && (opp[0] == 0 || (lh[0] | ph[0]) > opp[0]))
+        || (lh[1] != 0 && (opp[1] == 0 || (lh[1] | ph[1]) > opp[1]))
+        || (lh[2] != 0 && (opp[2] == 0 || (lh[2] | ph[2]) > opp[2]))
+        || (lh[3] != 0 && (opp[3] == 0 || (lh[3] | ph[3]) > opp[3]));
+    if !any_master {
+        return false;
+    }
+    let mut pub_shapes = union_shapes;
+    for s in 0..4 {
+        let min_e = st.played_e[s] as usize;
+        if min_e > 13 {
+            return false;
+        }
+        let max_e = (min_e + opp[s].count_ones() as usize).min(13);
+        pub_shapes = pub_shapes
+            .and(ctx.mask_ge[s][min_e])
+            .and(ctx.mask_le[s][max_e]);
+    }
+    let mut pub_st = *st;
+    pub_st.cond_shapes = ShapeSet::EMPTY;
+    pub_st.alt_e = [0; 4];
+    pub_st.alt_w = [0; 4];
+    pub_st.cond_e = [0; 4];
+    pub_st.cond_w = [0; 4];
+    pub_st.pinned_e = [0; 4];
+    pub_st.pinned_w = [0; 4];
+    pub_st.floating = opp;
+    pub_st.valid_shapes = pub_shapes;
+    crate::quick_tricks::quick_tricks_ns(&pub_st, ctx) >= need_rem
+}
+
 /// Decomposable O(|states|) strict fixed-strategy verifier using an explicit public `hull_shapes`
 /// (e.g. `root.valid_shapes`). Because `solver.hint_tt` is immutable and `hull_shapes` is fixed,
 /// `strict_verify(B ∪ C, hull_shapes) ⇔ strict_verify(B, hull_shapes) ∧ strict_verify(C, hull_shapes)`,
@@ -10720,7 +10769,7 @@ pub(crate) fn can_make_union_strict_hints_with_hull(
         if st.tricks_ns >= target {
             return true;
         }
-        let rem = st.remaining_tricks();
+        let rem = st.remaining_tricks_ctx(ctx);
         if st.tricks_ns + rem < target {
             return false;
         }
@@ -10766,43 +10815,36 @@ pub(crate) fn can_make_union_strict_hints_with_hull(
         // 100%-sound public-hull quick-tricks check: uses ONLY public observable state
         // (`ns_cards`, `opp_rem`, `played_e`, and `union_shapes` across all union states),
         // so any state reaching this public history wins via the exact same public cash-out!
-        if st.trick_len == 0 && st.lead.is_declarer_side() && rem >= 2 {
-            let mut pub_st = *st;
-            pub_st.cond_shapes = ShapeSet::EMPTY;
-            pub_st.alt_e = [0; 4];
-            pub_st.alt_w = [0; 4];
-            pub_st.cond_e = [0; 4];
-            pub_st.cond_w = [0; 4];
-            for s in 0..4 {
-                pub_st.floating[s] = st.pinned_e[s] | st.pinned_w[s] | st.floating[s];
-                pub_st.pinned_e[s] = 0;
-                pub_st.pinned_w[s] = 0;
-            }
-            let mut pub_shapes = union_shapes;
-            for s in 0..4 {
-                let min_e = st.played_e[s] as usize;
-                let max_e = min_e + (pub_st.floating[s].count_ones() as usize);
-                if min_e > 13 {
-                    pub_shapes = ShapeSet::EMPTY;
-                    break;
+        if st.trick_len == 0
+            && st.lead.is_declarer_side()
+            && rem >= 2
+            && public_hull_quick_tricks_makes(st, union_shapes, ctx, need_rem)
+        {
+            if let Some(k) = mkey {
+                if memo.len() < UNION_MEMO_LIMIT {
+                    memo.insert(k, true);
                 }
-                pub_shapes = pub_shapes
-                    .and(ctx.mask_ge[s][min_e])
-                    .and(ctx.mask_le[s][max_e.min(13)]);
             }
-            pub_st.valid_shapes = pub_shapes;
-            if crate::quick_tricks::quick_tricks_ns(&pub_st, ctx) >= need_rem {
-                if let Some(k) = mkey {
-                    if memo.len() < UNION_MEMO_LIMIT {
-                        memo.insert(k, true);
-                    }
-                }
-                return true;
-            }
+            return true;
         }
 
         let player = st.current_player();
         let res = if player.is_declarer_side() {
+            if st.trick_len > 0 {
+                let ls = st.trick_cards[0].suit_idx();
+                let m = st.ns_cards[player.ns_index()][ls];
+                if m != 0 && (m & (m - 1)) == 0 {
+                    let c = Card::new(Suit::from_usize(ls), m.trailing_zeros() as u8);
+                    let next = st.apply_declarer_card_unchecked(ctx, c);
+                    let r = inner(&next, ctx, target, union_shapes, solver, node_budget, nodes, memo);
+                    if let Some(k) = mkey {
+                        if memo.len() < UNION_MEMO_LIMIT {
+                            memo.insert(k, r);
+                        }
+                    }
+                    return r;
+                }
+            }
             let chosen = if let Some(h) = solver.probe_strategy_hint(st, ctx.trump) {
                 Some(h)
             } else {
@@ -10824,7 +10866,7 @@ pub(crate) fn can_make_union_strict_hints_with_hull(
             inner(&next, ctx, target, union_shapes, solver, node_budget, nodes, memo)
         } else {
             let mut moves = crate::state::MoveBuf::new();
-            st.legal_moves_equiv_public_strategy(ctx, &mut moves);
+            st.legal_moves_equiv_buf(ctx, &mut moves);
             let mut all_ok = true;
             for &d in &*moves {
                 if let Some(next) = st.apply_move(ctx, d) {
@@ -10914,46 +10956,6 @@ impl LockedHintSet {
     }
 }
 
-/// Move-ordering helper for `extend_strict_hints_with_hull`: when a defender just played a beaten
-/// honor (`rank >= 8`, e.g. `♥T` from `♥T9` under `♥K` or a falsecarded `Q` from `QJ` under `A`),
-/// probes `hint_tt` for the sibling public state where a beaten spot of the same suit was played
-/// instead so `fill_unlocked_hints` tries the already-proven multi-state move first.
-#[inline]
-fn probe_beaten_honor_sibling_hint(st: &State, ctx: &RootContext, solver: &Solver) -> Option<Card> {
-    let tl = st.trick_len as usize;
-    if tl < 2 {
-        return None;
-    }
-    let trump = ctx.trump;
-    let led_suit = st.trick_cards[0].suit();
-    let mut win_card = st.trick_cards[0];
-    let mut cur_p = st.lead;
-    for i in 0..tl {
-        let tc = st.trick_cards[i];
-        let wins = if i == 0 {
-            true
-        } else if Some(tc.suit()) == trump {
-            Some(win_card.suit()) != trump || tc.rank() > win_card.rank()
-        } else if Some(win_card.suit()) == trump {
-            false
-        } else {
-            tc.suit() == led_suit && tc.rank() > win_card.rank()
-        };
-        if wins {
-            win_card = tc;
-        } else if !cur_p.is_declarer_side() && tc.rank() >= 8 {
-            let mut sib = *st;
-            sib.floating[tc.suit_idx()] |= tc.bit();
-            sib.trick_cards[i] = Card::new(tc.suit(), 0);
-            if let Some(h) = solver.probe_strategy_hint(&sib, trump) {
-                return Some(h);
-            }
-        }
-        cur_p = cur_p.next();
-    }
-    None
-}
-
 /// Decomposable `O(|states|)` monotone locked-domain public strategy verifier & extender:
 /// - Every declarer node `st` (`idx = public_strategy_hash(st)`) with an existing `hint_tt[idx]`
 ///   locks `idx` and plays that exact move (branching factor = 1).
@@ -11007,7 +11009,7 @@ pub(crate) fn extend_strict_hints_with_hull(
         if st.tricks_ns >= target {
             return true;
         }
-        let rem = st.remaining_tricks();
+        let rem = st.remaining_tricks_ctx(ctx);
         if st.tricks_ns + rem < target {
             return false;
         }
@@ -11051,56 +11053,32 @@ pub(crate) fn extend_strict_hints_with_hull(
             }
             return false;
         }
-        if st.trick_len == 0 && st.lead.is_declarer_side() && rem >= 2 {
-            let mut pub_st = *st;
-            pub_st.cond_shapes = ShapeSet::EMPTY;
-            pub_st.alt_e = [0; 4];
-            pub_st.alt_w = [0; 4];
-            pub_st.cond_e = [0; 4];
-            pub_st.cond_w = [0; 4];
-            for s in 0..4 {
-                pub_st.floating[s] = st.pinned_e[s] | st.pinned_w[s] | st.floating[s];
-                pub_st.pinned_e[s] = 0;
-                pub_st.pinned_w[s] = 0;
-            }
-            let mut pub_shapes = union_shapes;
-            for s in 0..4 {
-                let min_e = st.played_e[s] as usize;
-                let max_e = min_e + (pub_st.floating[s].count_ones() as usize);
-                if min_e > 13 {
-                    pub_shapes = ShapeSet::EMPTY;
-                    break;
-                }
-                pub_shapes = pub_shapes
-                    .and(ctx.mask_ge[s][min_e])
-                    .and(ctx.mask_le[s][max_e.min(13)]);
-            }
-            pub_st.valid_shapes = pub_shapes;
-            if crate::quick_tricks::quick_tricks_ns(&pub_st, ctx) >= need_rem {
-                if let Some(k) = mkey {
-                    if memo.len() < UNION_MEMO_LIMIT {
+        if st.trick_len == 0
+            && st.lead.is_declarer_side()
+            && rem >= 2
+            && public_hull_quick_tricks_makes(st, union_shapes, ctx, need_rem)
+        {
+            if let Some(k) = mkey {
+                if memo.len() < UNION_MEMO_LIMIT {
+                    if per_fill_cap > 0 {
                         memo_undo.push(k.clone());
-                        memo.insert(k, true);
                     }
+                    memo.insert(k, true);
                 }
-                return true;
             }
+            return true;
         }
 
         let player = st.current_player();
         let res = if player.is_declarer_side() {
-            let key = crate::solver::public_strategy_key(st, ctx.trump);
-            let was_locked = locked.contains(key);
-            let mut ok = false;
-            let mut tried_hint: Option<Card> = None;
-            if let Some(h) = solver.probe_strategy_hint_key(key) {
-                tried_hint = Some(h);
-                if let Some(next) = st.apply_move(ctx, h) {
-                    let sub_tx = solver.begin_hint_tx();
-                    let sub_lcp = locked.checkpoint();
-                    let sub_mcp = memo_undo.len();
-                    locked.insert(key);
-                    ok = inner(
+            // Forced singleton follow in led suit is 100% public and never consults `hint_tt`.
+            if st.trick_len > 0 {
+                let ls = st.trick_cards[0].suit_idx();
+                let m = st.ns_cards[player.ns_index()][ls];
+                if m != 0 && (m & (m - 1)) == 0 {
+                    let c = Card::new(Suit::from_usize(ls), m.trailing_zeros() as u8);
+                    let next = st.apply_declarer_card_unchecked(ctx, c);
+                    let r = inner(
                         &next,
                         ctx,
                         target,
@@ -11114,12 +11092,62 @@ pub(crate) fn extend_strict_hints_with_hull(
                         memo,
                         memo_undo,
                     );
-                    solver.finish_hint_tx(sub_tx, ok);
-                    locked.finish(sub_lcp, ok);
-                    if !ok {
-                        while memo_undo.len() > sub_mcp {
-                            if let Some(mk) = memo_undo.pop() {
-                                memo.remove(&mk);
+                    return r;
+                }
+            }
+            let key = crate::solver::public_strategy_key(st, ctx.trump);
+            let was_locked = locked.contains(key);
+            let mut ok = false;
+            let mut tried_hint: Option<Card> = None;
+            if let Some(h) = solver.probe_strategy_hint_key(key) {
+                tried_hint = Some(h);
+                if let Some(next) = st.apply_move(ctx, h) {
+                    if was_locked || *repairs_left == 0 || per_fill_cap == 0 {
+                        // No local repair retry is possible on failure (the top-level transaction
+                        // rolls back the whole call), avoiding per-node sub-tx & memo_undo work.
+                        if !was_locked {
+                            locked.insert(key);
+                        }
+                        ok = inner(
+                            &next,
+                            ctx,
+                            target,
+                            union_shapes,
+                            locked,
+                            solver,
+                            node_budget,
+                            per_fill_cap,
+                            repairs_left,
+                            nodes,
+                            memo,
+                            memo_undo,
+                        );
+                    } else {
+                        let sub_tx = solver.begin_hint_tx();
+                        let sub_lcp = locked.checkpoint();
+                        let sub_mcp = memo_undo.len();
+                        locked.insert(key);
+                        ok = inner(
+                            &next,
+                            ctx,
+                            target,
+                            union_shapes,
+                            locked,
+                            solver,
+                            node_budget,
+                            per_fill_cap,
+                            repairs_left,
+                            nodes,
+                            memo,
+                            memo_undo,
+                        );
+                        solver.finish_hint_tx(sub_tx, ok);
+                        locked.finish(sub_lcp, ok);
+                        if !ok {
+                            while memo_undo.len() > sub_mcp {
+                                if let Some(mk) = memo_undo.pop() {
+                                    memo.remove(&mk);
+                                }
                             }
                         }
                     }
@@ -11185,11 +11213,6 @@ pub(crate) fn extend_strict_hints_with_hull(
                 let mut moves = crate::state::MoveBuf::new();
                 st.legal_moves_equiv_buf(ctx, &mut moves);
                 if moves.len() > 1 || tried_hint.is_none() {
-                    let prefer = if !is_repair {
-                        probe_beaten_honor_sibling_hint(st, ctx, solver)
-                    } else {
-                        None
-                    };
                     let max_tries: u8 = if is_repair { 2 } else { 3 };
                     let mut tries: u8 = 0;
                     let mut skip_cards: u64 = tried_hint.map_or(0, |c| 1u64 << c.0);
@@ -11208,7 +11231,7 @@ pub(crate) fn extend_strict_hints_with_hull(
                             target,
                             &locked.keys,
                             skip_cards,
-                            prefer,
+                            None,
                             fill_b,
                         );
                         *nodes = nodes.saturating_add(used.max(1));
@@ -11250,7 +11273,7 @@ pub(crate) fn extend_strict_hints_with_hull(
             ok
         } else {
             let mut moves = crate::state::MoveBuf::new();
-            st.legal_moves_equiv_public_strategy(ctx, &mut moves);
+            st.legal_moves_equiv_buf(ctx, &mut moves);
             let mut all_ok = true;
             for &d in &*moves {
                 if let Some(next) = st.apply_move(ctx, d) {
@@ -11278,7 +11301,9 @@ pub(crate) fn extend_strict_hints_with_hull(
 
         if let Some(k) = mkey {
             if memo.len() < UNION_MEMO_LIMIT {
-                memo_undo.push(k.clone());
+                if per_fill_cap > 0 {
+                    memo_undo.push(k.clone());
+                }
                 memo.insert(k, res);
             }
         }

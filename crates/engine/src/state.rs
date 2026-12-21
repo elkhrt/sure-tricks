@@ -326,7 +326,13 @@ impl State {
         }
     }
 
-    #[inline]
+    /// O(1) remaining-tricks lookup using `ctx.cards_per_hand`.
+    #[inline(always)]
+    pub(crate) const fn remaining_tricks_ctx(&self, ctx: &RootContext) -> u8 {
+        ctx.cards_per_hand - self.tricks_played
+    }
+
+    #[inline(always)]
     pub fn has_cond(&self) -> bool {
         !self.cond_shapes.is_empty()
     }
@@ -650,7 +656,7 @@ impl State {
                 continue;
             }
             let e_known = (self.played_e[s] + self.pinned_e[s].count_ones() as u8) as usize;
-            if e_known + 1 > 13 || all_shapes.and(ctx.mask_ge[s][e_known + 1]).is_empty() {
+            if e_known + 1 > 13 || all_shapes.is_disjoint(&ctx.mask_ge[s][e_known + 1]) {
                 self.pinned_w[s] |= self.floating[s];
                 self.floating[s] = 0;
                 if self.has_cond() {
@@ -682,7 +688,7 @@ impl State {
             let opp_s = ctx.opp_counts[s] as usize;
             let west_can_get_one = opp_s
                 .checked_sub(w_known + 1)
-                .is_some_and(|max_e| !all_shapes.and(ctx.mask_le[s][max_e]).is_empty());
+                .is_some_and(|max_e| !all_shapes.is_disjoint(&ctx.mask_le[s][max_e]));
             if !west_can_get_one {
                 self.pinned_e[s] |= self.floating[s];
                 self.floating[s] = 0;
@@ -743,6 +749,7 @@ impl State {
                 if !in_pinned && !in_floating {
                     return None;
                 }
+                let mut showed_out = false;
                 if let Some(led_s) = led {
                     let ls = led_s.index();
                     if s != ls {
@@ -750,6 +757,7 @@ impl State {
                         if next.pinned_e[ls] != 0 {
                             return None;
                         }
+                        showed_out = true;
                         let show_mask = ctx.mask_eq[ls][next.played_e[ls] as usize];
                         if next.has_cond() {
                             if next.alt_e[ls] != 0 {
@@ -856,7 +864,12 @@ impl State {
                         return None;
                     }
                 }
-                next.propagate_forced_pins(ctx);
+                // Playing a pinned card while following suit leaves `valid_shapes`, `cond_shapes`,
+                // `played_e + |pinned_e|`, and `played_w + |pinned_w|` invariant, so no new forced
+                // pins can arise.
+                if in_floating || showed_out {
+                    next.propagate_forced_pins(ctx);
+                }
             }
             Player::West => {
                 let mut in_pinned = (next.pinned_w[s] & bit) != 0;
@@ -864,6 +877,7 @@ impl State {
                 if !in_pinned && !in_floating {
                     return None;
                 }
+                let mut showed_out = false;
                 if let Some(led_s) = led {
                     let ls = led_s.index();
                     if s != ls {
@@ -871,6 +885,7 @@ impl State {
                         if next.pinned_w[ls] != 0 {
                             return None;
                         }
+                        showed_out = true;
                         let e_len = (ctx.opp_counts[ls] - next.played_w[ls]) as usize;
                         let show_mask = ctx.mask_eq[ls][e_len];
                         if next.has_cond() {
@@ -978,23 +993,38 @@ impl State {
                         return None;
                     }
                 }
-                next.propagate_forced_pins(ctx);
+                if in_floating || showed_out {
+                    next.propagate_forced_pins(ctx);
+                }
             }
         }
 
-        next.trick_cards[next.trick_len as usize] = card;
-        next.trick_len += 1;
-        if next.trick_len == 4 {
-            let winner = trick_winner(next.lead, &next.trick_cards, ctx.trump);
-            next.lead = winner;
-            next.trick_len = 0;
-            next.tricks_played += 1;
-            if winner.is_declarer_side() {
-                next.tricks_ns += 1;
-            }
-        }
-
+        next.finalize_played_card(ctx, card);
         Some(next)
+    }
+
+    /// Fast unchecked declarer play (caller guarantees `card` is legal for `self.current_player()`).
+    #[inline(always)]
+    pub(crate) fn apply_declarer_card_unchecked(&self, ctx: &RootContext, card: Card) -> State {
+        let mut next = *self;
+        next.ns_cards[self.current_player().ns_index()][card.suit_idx()] &= !card.bit();
+        next.finalize_played_card(ctx, card);
+        next
+    }
+
+    #[inline(always)]
+    fn finalize_played_card(&mut self, ctx: &RootContext, card: Card) {
+        self.trick_cards[self.trick_len as usize] = card;
+        self.trick_len += 1;
+        if self.trick_len == 4 {
+            let winner = trick_winner(self.lead, &self.trick_cards, ctx.trump);
+            self.lead = winner;
+            self.trick_len = 0;
+            self.tricks_played += 1;
+            if winner.is_declarer_side() {
+                self.tricks_ns += 1;
+            }
+        }
     }
 
     /// Generates all legal moves without equivalence collapsing (useful for UI and oracle tests).
@@ -1054,26 +1084,13 @@ impl State {
     /// run might win the trick, in which case the second-lowest card is also emitted to preserve
     /// overtaking/ducking between partners.
     pub fn legal_moves_equiv(&self, ctx: &RootContext, out: &mut Vec<Card>) {
-        self.legal_moves_equiv_inner(ctx, out, None, false);
+        self.legal_moves_equiv_inner(ctx, out, None);
     }
 
     /// Stack-buffer variant of `legal_moves_equiv` (zero heap allocation).
     #[inline]
     pub(crate) fn legal_moves_equiv_buf<S: CardSink>(&self, ctx: &RootContext, out: &mut S) {
-        self.legal_moves_equiv_inner(ctx, out, None, false);
-    }
-
-    /// Equivalence-collapsed legal moves sound against an arbitrary fixed public strategy keyed by
-    /// `public_strategy_key`: collapses all touching defender spot runs (`rank < 8`, whose keys are
-    /// invariant across the run), while emitting every legal defender honor (`rank >= 8`, tracked
-    /// in `opp_honors`) individually so honor falsecards (e.g. `Q` from `QJ`) are always verified.
-    #[inline]
-    pub(crate) fn legal_moves_equiv_public_strategy<S: CardSink>(
-        &self,
-        ctx: &RootContext,
-        out: &mut S,
-    ) {
-        self.legal_moves_equiv_inner(ctx, out, None, true);
+        self.legal_moves_equiv_inner(ctx, out, None);
     }
 
     /// Like `legal_moves_equiv`, and also records `(run_last, run_top)` for each emitted
@@ -1085,7 +1102,7 @@ impl State {
         out: &mut S,
         run_bounds: &mut [(u8, u8); 52],
     ) {
-        self.legal_moves_equiv_inner(ctx, out, Some(run_bounds), false);
+        self.legal_moves_equiv_inner(ctx, out, Some(run_bounds));
     }
 
     fn legal_moves_equiv_inner<S: CardSink>(
@@ -1093,7 +1110,6 @@ impl State {
         ctx: &RootContext,
         out: &mut S,
         mut run_bounds: Option<&mut [(u8, u8); 52]>,
-        split_def_honors: bool,
     ) {
         out.clear_cards();
         let player = self.current_player();
@@ -1111,7 +1127,6 @@ impl State {
                             hand[ls],
                             false,
                             false,
-                            false,
                             true,
                             out,
                             run_bounds.as_deref_mut(),
@@ -1125,7 +1140,6 @@ impl State {
                             ctx,
                             s,
                             hand[s],
-                            false,
                             false,
                             false,
                             true,
@@ -1153,7 +1167,6 @@ impl State {
                             pinned[ls],
                             true,
                             false,
-                            split_def_honors,
                             true,
                             out,
                             run_bounds.as_deref_mut(),
@@ -1174,7 +1187,6 @@ impl State {
                             self.floating[ls],
                             true,
                             partner_to_play,
-                            split_def_honors,
                             !has_c,
                             out,
                             run_bounds.as_deref_mut(),
@@ -1197,7 +1209,6 @@ impl State {
                                     pinned[s],
                                     true,
                                     false,
-                                    split_def_honors,
                                     true,
                                     out,
                                     run_bounds.as_deref_mut(),
@@ -1220,7 +1231,6 @@ impl State {
                                     self.floating[s],
                                     true,
                                     can_compare,
-                                    split_def_honors,
                                     !has_c,
                                     out,
                                     run_bounds.as_deref_mut(),
@@ -1237,7 +1247,6 @@ impl State {
                                 pinned[s],
                                 true,
                                 false,
-                                split_def_honors,
                                 true,
                                 out,
                                 run_bounds.as_deref_mut(),
@@ -1258,7 +1267,6 @@ impl State {
                                 self.floating[s],
                                 true,
                                 true,
-                                split_def_honors,
                                 !has_c,
                                 out,
                                 run_bounds.as_deref_mut(),
@@ -1341,29 +1349,27 @@ impl State {
     ) -> bool {
         if player == Player::East {
             let min_e = (self.played_e[s] + self.pinned_e[s].count_ones() as u8 + 1) as usize;
-            min_e <= 13 && !shapes.and(ctx.mask_ge[s][min_e]).is_empty()
+            min_e <= 13 && !shapes.is_disjoint(&ctx.mask_ge[s][min_e])
         } else {
             let min_w = self.played_w[s] + self.pinned_w[s].count_ones() as u8 + 1;
             min_w <= ctx.opp_counts[s]
-                && !shapes
-                    .and(ctx.mask_le[s][(ctx.opp_counts[s] - min_w) as usize])
-                    .is_empty()
+                && !shapes.is_disjoint(&ctx.mask_le[s][(ctx.opp_counts[s] - min_w) as usize])
         }
     }
 
     #[inline]
     fn defender_can_show_out(&self, ctx: &RootContext, player: Player, led_suit: usize) -> bool {
-        let mask = self.show_out_mask(ctx, player, led_suit);
+        let mask = &self.show_out_mask(ctx, player, led_suit);
         if !self.has_cond() {
-            return !self.valid_shapes.and(mask).is_empty();
+            return !self.valid_shapes.is_disjoint(mask);
         }
         let (b1_pin, b2_pin) = if player == Player::East {
             (self.alt_e[led_suit], self.cond_e[led_suit])
         } else {
             (self.alt_w[led_suit], self.cond_w[led_suit])
         };
-        (b1_pin == 0 && !self.valid_shapes.and(mask).is_empty())
-            || (b2_pin == 0 && !self.cond_shapes.and(mask).is_empty())
+        (b1_pin == 0 && !self.valid_shapes.is_disjoint(mask))
+            || (b2_pin == 0 && !self.cond_shapes.is_disjoint(mask))
     }
 
     #[inline]
@@ -1408,21 +1414,17 @@ impl State {
         bucket: SuitMask,
         is_defender: bool,
         partner_can_compare: bool,
-        split_def_honors: bool,
         preverified: bool,
         out: &mut S,
         mut run_bounds: Option<&mut [(u8, u8); 52]>,
     ) {
         let suit = Suit::from_usize(s);
         let others = self.live_cards_in_suit(s) & !bucket;
-        let mut cond_mask = if is_defender && self.has_cond() {
+        let cond_mask = if is_defender && self.has_cond() {
             self.alt_e[s] | self.alt_w[s] | self.cond_e[s] | self.cond_w[s]
         } else {
             0u16
         };
-        if is_defender && split_def_honors {
-            cond_mask |= 0x1F00;
-        }
         let split_mask = others | (bucket & cond_mask);
         let mut rem = bucket;
         while rem != 0 {

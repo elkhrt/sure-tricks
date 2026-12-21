@@ -61,13 +61,14 @@ pub(crate) const HINT_TT_SIZE: usize = 262_144;
 const HINT_BUCKET_MASK: usize = HINT_TT_SIZE - 4;
 const HINT_TAG_MASK: u64 = !0xFF;
 
-/// Collision-free 56-bit-tagged public board history key (low 8 bits = 0, always non-zero).
+/// Computes the 56-bit-tagged public-information strategy key (low 8 bits = `0`, never `0`).
 ///
 /// Depends strictly on publicly observable information (`lead`, `trick_len`, `tricks_ns`, `trump`,
-/// `ns_cards`, remaining opponent honors `T..A`, `played_e`, `played_w`, and `trick_cards`), with
-/// defender spot cards (`rank < 8`) canonicalized to their exact public trick-winning/NS-bracket
-/// equivalence token so strategies generalize 100% across touching spot runs and across shapes
-/// with zero strategy fusion.
+/// `ns_cards`, the exact per-suit relative-rank order of remaining opponent cards vs `ns_cards`,
+/// `played_e`, `played_w`, and `trick_cards`), with all defender cards canonicalized to their exact
+/// public `(wins_so_far, ns_above)` equivalence token. Touching opponent cards (both honors and
+/// spots) collapse losslessly with zero falsecard blowup while spot-card establishment is tracked
+/// with full precision and zero strategy fusion.
 #[inline]
 pub(crate) fn public_strategy_key(state: &State, trump: Option<Suit>) -> u64 {
     let mut h: u64 = (state.lead.index() as u64)
@@ -81,16 +82,36 @@ pub(crate) fn public_strategy_key(state: &State, trump: Option<Suit>) -> u64 {
             | ((state.ns_cards[p][3] as u64) << 48);
         h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ pack;
     }
-    const HONOR_MASK: u16 = 0x1F00;
-    let opp_honors = (((state.pinned_e[0] | state.pinned_w[0] | state.floating[0]) & HONOR_MASK)
-        as u64)
-        | ((((state.pinned_e[1] | state.pinned_w[1] | state.floating[1]) & HONOR_MASK) as u64)
-            << 16)
-        | ((((state.pinned_e[2] | state.pinned_w[2] | state.floating[2]) & HONOR_MASK) as u64)
-            << 32)
-        | ((((state.pinned_e[3] | state.pinned_w[3] | state.floating[3]) & HONOR_MASK) as u64)
-            << 48);
-    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ opp_honors;
+    // Bijective per-suit relative-rank encoding of remaining `opp[s]` against `ns[s]`:
+    // bit `k` (in ascending live-rank order) is `1` iff the `k`-th remaining card belongs to E/W,
+    // terminated by sentinel bit `1 << n_live` (`<= 1 << 13`, fits in 14 bits per suit).
+    let mut opp_rel_pack: u64 = 0;
+    for s in 0..4 {
+        let ns_s = state.ns_cards[0][s] | state.ns_cards[1][s];
+        let opp_s = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
+        let rel_s: u64 = if opp_s == 0 {
+            0
+        } else if ns_s == 0 {
+            // All remaining cards in `s` belong to E/W: count alone determines the order type.
+            let k = opp_s.count_ones();
+            (2u64 << k) - 1
+        } else {
+            let mut m = ns_s | opp_s;
+            let mut bits = 0u64;
+            let mut pos = 0u32;
+            while m != 0 {
+                let low = m & m.wrapping_neg();
+                m ^= low;
+                if (opp_s & low) != 0 {
+                    bits |= 1u64 << pos;
+                }
+                pos += 1;
+            }
+            bits | (1u64 << pos)
+        };
+        opp_rel_pack |= rel_s << (s * 16);
+    }
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ opp_rel_pack;
     let played = (state.played_e[0] as u64)
         | ((state.played_e[1] as u64) << 4)
         | ((state.played_e[2] as u64) << 8)
@@ -102,20 +123,12 @@ pub(crate) fn public_strategy_key(state: &State, trump: Option<Suit>) -> u64 {
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ played;
     let tl = state.trick_len as usize;
     if tl > 0 {
-        let mut ns_suit = [
+        let ns_rem = [
             state.ns_cards[0][0] | state.ns_cards[1][0],
             state.ns_cards[0][1] | state.ns_cards[1][1],
             state.ns_cards[0][2] | state.ns_cards[1][2],
             state.ns_cards[0][3] | state.ns_cards[1][3],
         ];
-        let mut pj = state.lead;
-        for j in 0..tl {
-            if pj.is_declarer_side() {
-                let cj = state.trick_cards[j];
-                ns_suit[cj.suit_idx()] |= cj.bit();
-            }
-            pj = pj.next();
-        }
         let led_suit = state.trick_cards[0].suit();
         let mut win_card = state.trick_cards[0];
         let mut cur_p = state.lead;
@@ -133,12 +146,13 @@ pub(crate) fn public_strategy_key(state: &State, trump: Option<Suit>) -> u64 {
             if wins_so_far {
                 win_card = tc;
             }
-            let token: u64 = if !cur_p.is_declarer_side() && tc.rank() < 8 {
+            let token: u64 = if !cur_p.is_declarer_side() {
                 let s = tc.suit_idx();
                 if !wins_so_far {
                     64 + s as u64
                 } else {
-                    let ns_above = (ns_suit[s] >> (tc.rank() + 1)).count_ones() as u64;
+                    let ns_above =
+                        ((ns_rem[s] as u32) >> (tc.rank() as u32 + 1)).count_ones() as u64;
                     80 + (s as u64) * 16 + ns_above
                 }
             } else {
@@ -781,7 +795,7 @@ impl Solver {
         //    fails DD on a concrete witness (~1ms each) and allocate escalating fair node slices
         //    across surviving moves so Move #1 (e.g. `♠9`) can NEVER starve a fast winning move
         //    in a later suit (e.g. `♣7`)!
-        let rem = state.remaining_tricks();
+        let rem = state.remaining_tricks_ctx(ctx);
         self.root_rem = rem;
         self.last_hint_restricted = false;
         // Fast root dual-branch DD witness pre-check for `follow_hints_only` on 2-branch native
@@ -1088,7 +1102,7 @@ impl Solver {
         if state.tricks_ns >= target_total_ns {
             return (true, None, [13; 4], false);
         }
-        let rem = state.remaining_tricks();
+        let rem = state.remaining_tricks_ctx(ctx);
         if state.tricks_ns + rem < target_total_ns {
             return (false, None, [13; 4], false);
         }
@@ -1244,8 +1258,10 @@ impl Solver {
                         return (true, None, mr, false);
                     }
                 } else {
-                    let (qt, mr) = quick_tricks::quick_tricks_ew_with_ranks(state, ctx);
-                    if rem.saturating_sub(qt) < need_rem {
+                    let need_ew = rem - need_rem + 1;
+                    let (qt, mr) =
+                        quick_tricks::quick_tricks_ew_with_cutoff(state, ctx, need_ew);
+                    if qt >= need_ew {
                         return (false, None, mr, false);
                     }
                 }
@@ -1254,6 +1270,29 @@ impl Solver {
 
         let player = state.current_player();
         let ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
+        // Fast path for forced single-card declarer follow (~40% of declarer nodes): zero
+        // strategy-key hashing, hint lookup, move generation, stack array init, or move ordering.
+        if player.is_declarer_side() && state.trick_len > 0 {
+            let ls = state.trick_cards[0].suit_idx();
+            let m = state.ns_cards[player.ns_index()][ls];
+            if m != 0 && (m & (m - 1)) == 0 {
+                let c = Card::new(Suit::from_usize(ls), m.trailing_zeros() as u8);
+                let next = state.apply_declarer_card_unchecked(ctx, c);
+                let (ok, _, mut child_mr, child_restr) =
+                    self.can_make_inner(&next, ctx, target_total_ns);
+                if self.aborted {
+                    return (false, None, [0; 4], true);
+                }
+                if state.trick_len == 3 {
+                    update_trick_min_rank(state.lead, &next, &mut child_mr);
+                }
+                if ok {
+                    self.record_killer(ply, player.index(), c);
+                    return (true, Some(c), child_mr, false);
+                }
+                return (false, None, child_mr, child_restr);
+            }
+        }
         let mut decl_key = 0u64;
         let decl_hint = if player.is_declarer_side() {
             decl_key = public_strategy_key(state, ctx.trump);
@@ -1445,7 +1484,7 @@ impl Solver {
         self.nodes = 0;
         self.aborted = false;
 
-        let rem = state.remaining_tricks();
+        let rem = state.remaining_tricks_ctx(ctx);
         let max_possible = state.tricks_ns + rem;
         let valid_shapes_count = state.valid_shapes.count_ones();
 
@@ -1648,7 +1687,7 @@ impl Solver {
         if self.aborted {
             return None;
         }
-        let rem = state.remaining_tricks();
+        let rem = state.remaining_tricks_ctx(ctx);
         if rem == 0 {
             return Some(state.tricks_ns);
         }
@@ -1688,7 +1727,7 @@ impl Solver {
         if self.aborted {
             return None;
         }
-        let rem = state.remaining_tricks();
+        let rem = state.remaining_tricks_ctx(ctx);
         if rem == 0 {
             return Some(state.tricks_ns);
         }
@@ -2443,5 +2482,159 @@ mod tests {
         assert!(solver.can_make(&u, &ctx, 5).0);
         solver.finish_hint_tx(outer, false);
         assert_eq!(solver.probe_strategy_hint(&root, ctx.trump), None);
+    }
+
+    #[test]
+    fn public_strategy_key_relative_rank_and_all_falsecards_zero_fusion() {
+        // 1. Touching defender honors (QJT below AK, above 9) collapse to one key both mid-trick
+        //    and after the trick; spot cards split by an NS card (8 vs 6 around 7) stay distinct.
+        let prob = DealProblem {
+            north: parse_hand("AK7.A2..").unwrap(),
+            south: parse_hand("932.K3..").unwrap(),
+            opp_cards: parse_hand("QJT865.QJ98..").unwrap(),
+            trump: None,
+            lead: Player::North,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+        let after_sa = root.apply_move(&ctx, Card::parse("SA").unwrap()).unwrap();
+        let mid_sq = after_sa.apply_move(&ctx, Card::parse("SQ").unwrap()).unwrap();
+        let mid_sj = after_sa.apply_move(&ctx, Card::parse("SJ").unwrap()).unwrap();
+        let mid_st = after_sa.apply_move(&ctx, Card::parse("ST").unwrap()).unwrap();
+        assert_eq!(public_strategy_key(&mid_sq, None), public_strategy_key(&mid_sj, None));
+        assert_eq!(public_strategy_key(&mid_sq, None), public_strategy_key(&mid_st, None));
+
+        let finish = |st: State| {
+            st.apply_move(&ctx, Card::parse("S2").unwrap())
+                .unwrap()
+                .apply_move(&ctx, Card::parse("S5").unwrap())
+                .unwrap()
+        };
+        let post_sq = finish(mid_sq);
+        let post_st = finish(mid_st);
+        let post_s8 = finish(after_sa.apply_move(&ctx, Card::parse("S8").unwrap()).unwrap());
+        let post_s6 = finish(after_sa.apply_move(&ctx, Card::parse("S6").unwrap()).unwrap());
+        assert_eq!(public_strategy_key(&post_sq, None), public_strategy_key(&post_st, None));
+        assert_ne!(public_strategy_key(&post_sq, None), public_strategy_key(&post_s8, None));
+        assert_ne!(public_strategy_key(&post_s8, None), public_strategy_key(&post_s6, None));
+
+        // 2. Recorded hint strategy on a pinned+floating touching-honor state must defeat EVERY
+        //    uncollapsed legal defender falsecard (`legal_moves_all`), verifying zero fusion.
+        let prob2 = DealProblem {
+            north: parse_hand("AJT.A2..").unwrap(),
+            south: parse_hand("432.K3..").unwrap(),
+            opp_cards: parse_hand("KQ9876.QJT9..").unwrap(),
+            trump: None,
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx2, root2) = RootContext::build(&prob2).unwrap();
+        let (sk, sq, s9) = (1u16 << 11, 1u16 << 10, 1u16 << 7);
+        let (mut b1, mut b2) = (root2, root2);
+        // b1: West holds touching KQ; b2: West holds K9 (East may hold Q). Target 4 makes on both.
+        b1.pinned_w[0] |= sk | sq;
+        b1.floating[0] &= !(sk | sq);
+        b1.valid_shapes = b1.valid_shapes.and(ctx2.mask_le[0][4]);
+        b2.pinned_w[0] |= sk | s9;
+        b2.floating[0] &= !(sk | s9);
+        b2.valid_shapes = b2.valid_shapes.and(ctx2.mask_le[0][4]);
+        let u = State::with_two_branch_union(&b1, &b2, &ctx2).unwrap();
+
+        let mut solver = Solver::new(SolveConfig {
+            use_quick_tricks: false,
+            ..SolveConfig::default()
+        });
+        assert!(solver.can_make(&u, &ctx2, 4).0);
+        // Fill any TT-transposed subtrees without quick-trick short-circuiting, then verify both
+        // strict-hint evaluation and an explicit uncollapsed all-legal-defender-card walk
+        // (`legal_moves_all`, every touching honor & spot falsecard, zero strategy fusion).
+        let mut locked = crate::exact_sd::LockedHintSet::new();
+        assert!(
+            crate::exact_sd::extend_strict_hints_with_hull(
+                &[b1, b2],
+                root2.valid_shapes,
+                &mut locked,
+                &ctx2,
+                4,
+                &mut solver,
+                100_000,
+                100_000,
+                0,
+            )
+            .0
+        );
+        assert!(
+            crate::exact_sd::can_make_union_strict_hints_with_hull(
+                &[b1, b2],
+                root2.valid_shapes,
+                &ctx2,
+                4,
+                &solver,
+                100_000,
+            )
+            .0
+        );
+
+        fn verify_all_falsecards(
+            solver: &Solver,
+            st: &State,
+            hull: crate::types::ShapeSet,
+            ctx: &RootContext,
+            target: u8,
+        ) -> bool {
+            if st.tricks_ns >= target {
+                return true;
+            }
+            if st.tricks_ns + st.remaining_tricks_ctx(ctx) < target {
+                return false;
+            }
+            if st.trick_len == 0
+                && st.lead.is_declarer_side()
+                && crate::exact_sd::public_hull_quick_tricks_makes(
+                    st,
+                    hull,
+                    ctx,
+                    target - st.tricks_ns,
+                )
+            {
+                return true;
+            }
+            let mut moves = Vec::new();
+            st.legal_moves_all(ctx, &mut moves);
+            if st.current_player().is_declarer_side() {
+                let h = if moves.len() == 1 {
+                    moves[0]
+                } else {
+                    let Some(h) = solver.probe_strategy_hint(st, ctx.trump) else {
+                        return false;
+                    };
+                    h
+                };
+                moves.contains(&h)
+                    && verify_all_falsecards(
+                        solver,
+                        &st.apply_move(ctx, h).unwrap(),
+                        hull,
+                        ctx,
+                        target,
+                    )
+            } else {
+                moves.into_iter().all(|c| {
+                    verify_all_falsecards(
+                        solver,
+                        &st.apply_move(ctx, c).unwrap(),
+                        hull,
+                        ctx,
+                        target,
+                    )
+                })
+            }
+        }
+        assert!(verify_all_falsecards(&solver, &b1, root2.valid_shapes, &ctx2, 4));
+        assert!(verify_all_falsecards(&solver, &b2, root2.valid_shapes, &ctx2, 4));
     }
 }

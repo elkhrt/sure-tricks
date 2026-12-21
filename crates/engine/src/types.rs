@@ -239,9 +239,19 @@ impl ShapeSet {
     pub const EMPTY: ShapeSet = ShapeSet([0; 5]);
     pub const MAX_SHAPES: usize = 320;
 
-    #[inline]
+    #[inline(always)]
     pub const fn is_empty(&self) -> bool {
         (self.0[0] | self.0[1] | self.0[2] | self.0[3] | self.0[4]) == 0
+    }
+
+    #[inline(always)]
+    pub const fn is_disjoint(&self, other: &Self) -> bool {
+        ((self.0[0] & other.0[0])
+            | (self.0[1] & other.0[1])
+            | (self.0[2] & other.0[2])
+            | (self.0[3] & other.0[3])
+            | (self.0[4] & other.0[4]))
+            == 0
     }
 
     #[inline]

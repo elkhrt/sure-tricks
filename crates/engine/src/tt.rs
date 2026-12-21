@@ -278,23 +278,45 @@ pub fn encode_rel_owners(
         let fl = floating[s];
         let mut m = n | so | pe | pw | fl;
         live[s] = m;
+        if m == 0 || m == n {
+            s += 1;
+            continue;
+        }
+        // Single-owner suit fast path (common once one side is void in a suit): 2 ops, no loop.
+        let single_rep: u64 = if m == fl {
+            0x4444_4444_4444_4444
+        } else if m == so {
+            0x1111_1111_1111_1111
+        } else if m == pe {
+            0x2222_2222_2222_2222
+        } else if m == pw {
+            0x3333_3333_3333_3333
+        } else {
+            0
+        };
+        if single_rep != 0 {
+            let bits = m.count_ones() * 4;
+            rel_owners[s] = single_rep & ((1u64 << bits) - 1);
+            s += 1;
+            continue;
+        }
 
         let mut packed = 0u64;
         let mut shift = 0u32;
         while m != 0 {
             let r = top_rank(m);
             let bit = 1u16 << r;
-            m &= !bit;
-            let owner: u64 = if (n & bit) != 0 {
+            m ^= bit;
+            let owner: u64 = if (fl & bit) != 0 {
+                4
+            } else if (n & bit) != 0 {
                 0
             } else if (so & bit) != 0 {
                 1
             } else if (pe & bit) != 0 {
                 2
-            } else if (pw & bit) != 0 {
-                3
             } else {
-                4
+                3
             };
             packed |= owner << shift;
             shift += 4;
