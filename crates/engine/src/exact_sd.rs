@@ -10733,12 +10733,34 @@ pub(crate) fn can_make_union_strict_hints_with_hull(
             return crate::solver::eval_last_trick_symbolic(st, ctx).0;
         }
         let need_rem = target - st.tricks_ns;
+        let mut mkey = None;
+        if st.trick_len == 0 && rem >= 2 && !st.has_cond() {
+            let k = StrictKey {
+                lead: st.lead,
+                ns_cards: st.ns_cards,
+                played_e: st.played_e,
+                pinned_e: st.pinned_e,
+                pinned_w: st.pinned_w,
+                floating: st.floating,
+                valid_shapes: st.valid_shapes,
+                need_rem,
+            };
+            if let Some(&v) = memo.get(&k) {
+                return v;
+            }
+            mkey = Some(k);
+        }
         if st.trick_len == 0
             && st.lead.is_declarer_side()
             && rem >= 2
             && need_rem == rem
             && crate::solver::declarer_must_lose_first_trick(st, ctx).is_some()
         {
+            if let Some(k) = mkey {
+                if memo.len() < UNION_MEMO_LIMIT {
+                    memo.insert(k, false);
+                }
+            }
             return false;
         }
         // 100%-sound public-hull quick-tricks check: uses ONLY public observable state
@@ -10770,25 +10792,13 @@ pub(crate) fn can_make_union_strict_hints_with_hull(
             }
             pub_st.valid_shapes = pub_shapes;
             if crate::quick_tricks::quick_tricks_ns(&pub_st, ctx) >= need_rem {
+                if let Some(k) = mkey {
+                    if memo.len() < UNION_MEMO_LIMIT {
+                        memo.insert(k, true);
+                    }
+                }
                 return true;
             }
-        }
-        let mut mkey = None;
-        if st.trick_len == 0 && rem >= 2 && !st.has_cond() {
-            let k = StrictKey {
-                lead: st.lead,
-                ns_cards: st.ns_cards,
-                played_e: st.played_e,
-                pinned_e: st.pinned_e,
-                pinned_w: st.pinned_w,
-                floating: st.floating,
-                valid_shapes: st.valid_shapes,
-                need_rem,
-            };
-            if let Some(&v) = memo.get(&k) {
-                return v;
-            }
-            mkey = Some(k);
         }
 
         let player = st.current_player();
@@ -11010,12 +11020,35 @@ pub(crate) fn extend_strict_hints_with_hull(
             return crate::solver::eval_last_trick_symbolic(st, ctx).0;
         }
         let need_rem = target - st.tricks_ns;
+        let mut mkey = None;
+        if st.trick_len == 0 && rem >= 2 && !st.has_cond() {
+            let k = ExtKey {
+                lead: st.lead,
+                ns_cards: st.ns_cards,
+                played_e: st.played_e,
+                pinned_e: st.pinned_e,
+                pinned_w: st.pinned_w,
+                floating: st.floating,
+                valid_shapes: st.valid_shapes,
+                need_rem,
+            };
+            if let Some(&v) = memo.get(&k) {
+                return v;
+            }
+            mkey = Some(k);
+        }
         if st.trick_len == 0
             && st.lead.is_declarer_side()
             && rem >= 2
             && need_rem == rem
             && crate::solver::declarer_must_lose_first_trick(st, ctx).is_some()
         {
+            if let Some(k) = mkey {
+                if memo.len() < UNION_MEMO_LIMIT {
+                    memo_undo.push(k.clone());
+                    memo.insert(k, false);
+                }
+            }
             return false;
         }
         if st.trick_len == 0 && st.lead.is_declarer_side() && rem >= 2 {
@@ -11044,26 +11077,14 @@ pub(crate) fn extend_strict_hints_with_hull(
             }
             pub_st.valid_shapes = pub_shapes;
             if crate::quick_tricks::quick_tricks_ns(&pub_st, ctx) >= need_rem {
+                if let Some(k) = mkey {
+                    if memo.len() < UNION_MEMO_LIMIT {
+                        memo_undo.push(k.clone());
+                        memo.insert(k, true);
+                    }
+                }
                 return true;
             }
-        }
-
-        let mut mkey = None;
-        if st.trick_len == 0 && rem >= 2 && !st.has_cond() {
-            let k = ExtKey {
-                lead: st.lead,
-                ns_cards: st.ns_cards,
-                played_e: st.played_e,
-                pinned_e: st.pinned_e,
-                pinned_w: st.pinned_w,
-                floating: st.floating,
-                valid_shapes: st.valid_shapes,
-                need_rem,
-            };
-            if let Some(&v) = memo.get(&k) {
-                return v;
-            }
-            mkey = Some(k);
         }
 
         let player = st.current_player();
@@ -11169,7 +11190,7 @@ pub(crate) fn extend_strict_hints_with_hull(
                     } else {
                         None
                     };
-                    let max_tries: u8 = if is_repair { 2 } else { 4 };
+                    let max_tries: u8 = if is_repair { 2 } else { 3 };
                     let mut tries: u8 = 0;
                     let mut skip_cards: u64 = tried_hint.map_or(0, |c| 1u64 << c.0);
                     while !ok && tries < max_tries && *nodes < node_budget {
@@ -11268,7 +11289,8 @@ pub(crate) fn extend_strict_hints_with_hull(
     let lock_cp = locked.checkpoint();
     let mut nodes = 0u64;
     let mut repairs_left = max_stale_repairs;
-    let mut memo: FastHashMap<ExtKey, bool> = FastHashMap::default();
+    let mut memo: FastHashMap<ExtKey, bool> =
+        FastHashMap::with_capacity_and_hasher(256, Default::default());
     let mut memo_undo: Vec<ExtKey> = Vec::new();
     let mut all_ok = true;
     for st in states {
@@ -16661,8 +16683,8 @@ where
             break;
         }
         if anytime && !wl.is_done() {
-            let snap = wl.snapshot();
-            let improved = snap.best_combination.layouts > last_best_layouts;
+            let cur_best = wl.best_layouts();
+            let improved = cur_best > last_best_layouts;
             #[cfg(not(target_arch = "wasm32"))]
             let due = {
                 let now = std::time::Instant::now();
@@ -16675,8 +16697,9 @@ where
             };
             #[cfg(target_arch = "wasm32")]
             let due = wl.step_count() % 8 == 0
-                || snap.dd_dead_layouts > last_dead_layouts.saturating_add(total_layouts / 100);
+                || wl.dd_dead_layouts() > last_dead_layouts.saturating_add(total_layouts / 100);
             if improved || due {
+                let snap = wl.snapshot();
                 last_best_layouts = snap.best_combination.layouts;
                 #[cfg(target_arch = "wasm32")]
                 {
