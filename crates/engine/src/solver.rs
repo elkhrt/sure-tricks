@@ -913,7 +913,33 @@ impl Solver {
                     if cur_st.current_player().is_declarer_side()
                         && self.probe_strategy_hint(&cur_st, ctx.trump).is_none()
                     {
-                        self.record_strategy_hint(&cur_st, ctx.trump, c);
+                        // Canonicalize non-beating follow-suit cards and 4th-hand winners in the
+                        // speculative DD PV to the cheapest equivalent play so DD witness ordering
+                        // never biases `can_make` toward gratuitous honor dumps under higher cards.
+                        let mut hint_c = c;
+                        if cur_st.trick_len > 0 {
+                            let led = cur_st.trick_cards[0].suit();
+                            if c.suit() == led {
+                                let (win_p, best_c) = current_trick_best(&cur_st, ctx.trump);
+                                let partner_wins = win_p == cur_st.current_player().partner();
+                                let hand_s =
+                                    cur_st.ns_cards[cur_st.current_player().ns_index()][led.index()];
+                                let beats = card_beats(c, best_c, led, ctx.trump);
+                                if !beats || (cur_st.trick_len == 3 && partner_wins) {
+                                    hint_c = Card::new(led, hand_s.trailing_zeros() as u8);
+                                } else if cur_st.trick_len == 3 && beats && !partner_wins {
+                                    let higher = if Some(led) == ctx.trump || Some(best_c.suit()) != ctx.trump {
+                                        hand_s & !((1u16 << (best_c.rank() + 1)) - 1)
+                                    } else {
+                                        0
+                                    };
+                                    if higher != 0 {
+                                        hint_c = Card::new(led, higher.trailing_zeros() as u8);
+                                    }
+                                }
+                            }
+                        }
+                        self.record_strategy_hint(&cur_st, ctx.trump, hint_c);
                     }
                     cur_st = nst;
                     cur_dd = ndd;
@@ -927,10 +953,16 @@ impl Solver {
                         let mut moves = Vec::new();
                         state.legal_moves_equiv(ctx, &mut moves);
                         if moves.len() > 1 {
-                            // Promote hint move to front.
+                            // Order root moves before slicing so master/entry leads and cheap
+                            // follow-suit plays run before random losers, then promote any hint.
+                            let rply = ((state.tricks_played as usize) * 4
+                                + (state.trick_len as usize))
+                                .min(51);
+                            self.order_moves(state, ctx, rply, None, &mut moves);
                             if let Some(h) = self.probe_strategy_hint(state, ctx.trump) {
                                 if let Some(pos) = moves.iter().position(|&c| c == h) {
-                                    moves.swap(0, pos);
+                                    let hc = moves.remove(pos);
+                                    moves.insert(0, hc);
                                 }
                             }
                             // 100%-sound concrete witness pruning of losing root moves.
@@ -1253,7 +1285,8 @@ impl Solver {
 
             if self.config.use_quick_tricks && rem >= 2 {
                 if state.lead.is_declarer_side() {
-                    let (qt, mr) = quick_tricks::quick_tricks_ns_with_ranks(state, ctx);
+                    let (qt, mr) =
+                        quick_tricks::quick_tricks_ns_with_cutoff(state, ctx, need_rem);
                     if qt >= need_rem {
                         return (true, None, mr, false);
                     }
@@ -1263,6 +1296,11 @@ impl Solver {
                         quick_tricks::quick_tricks_ew_with_cutoff(state, ctx, need_ew);
                     if qt >= need_ew {
                         return (false, None, mr, false);
+                    }
+                    if let Some(mr) =
+                        quick_tricks::ns_stop_cashout_with_ranks(state, ctx, need_rem)
+                    {
+                        return (true, None, mr, false);
                     }
                 }
             }
@@ -1354,72 +1392,152 @@ impl Solver {
                 && rem >= 5
                 && rem.saturating_add(2) >= self.root_rem
                 && (moves.len() >= 2 || self.follow_hints_only);
-            for &c in &*moves {
-                let Some(next) = state.apply_move(ctx, c) else {
-                    continue;
-                };
-                // On shallow 2-branch native unions (e.g. `[♥J(E), ♥J(W)]` or `[♥3-3, ♦K∧♣QJ]`),
-                // check a concrete witness in each branch (~0.03ms via Haglund DD TT) so any
-                // declarer play that loses either branch is pruned immediately instead of burning
-                // the symbolic node budget!
-                if shallow_cond_dd && next.has_cond() && next.tricks_ns < target_total_ns {
-                    let dd_cap = self
-                        .config
-                        .max_nodes
-                        .map(|m| (m.saturating_sub(self.nodes) / 4).min(8_000))
-                        .unwrap_or(8_000);
-                    if dd_cap >= 512 {
-                        let (dead, used) =
-                            self.dd_witness_fails(&next, ctx, target_total_ns, dd_cap);
-                        self.nodes = self.nodes.saturating_add(used);
-                        if let Some(limit) = self.config.max_nodes {
-                            if self.nodes > limit {
-                                self.aborted = true;
-                                return (false, None, [0; 4], true);
-                            }
-                        }
-                        if dead {
-                            // Exact all-ranks dependency when all declarer moves fail.
-                            acc_min_rank = [0; 4];
-                            continue;
-                        }
-                    }
-                }
-                let hint_mark = self.pending_hints.len();
-                let (ok, _, mut child_min_rank, child_restr) =
-                    self.can_make_inner(&next, ctx, target_total_ns);
-                if self.aborted {
-                    self.pending_hints.truncate(hint_mark);
+            // Escalating fair node slices across sibling moves at shallow trick-start declarer
+            // OR-nodes (`rem + 2 >= root_rem`, `rem >= 5`) so one slow move never starves a fast
+            // winning sibling move (including after mid-trick roots where `can_make` enters on a
+            // defender ply). Preserves exact `min_rank`, `any_restricted`, and hint rollback.
+            let saved_limit = self.config.max_nodes;
+            let use_id = !locked_single
+                && self.config.use_quick_tricks
+                && state.trick_len == 0
+                && rem >= 5
+                && rem.saturating_add(2) >= self.root_rem
+                && moves.len() >= 2
+                && moves.len() <= 16
+                && saved_limit.map_or(true, |lim| lim.saturating_sub(self.nodes) >= 16_384);
+            let mut survived = [true; 16];
+            let mut slice: u64 = if !use_id {
+                u64::MAX
+            } else if rem.saturating_add(1) >= self.root_rem {
+                2_048
+            } else {
+                1_024
+            };
+            let mut first_pass = true;
+            loop {
+                let outer_rem =
+                    saved_limit.map_or(u64::MAX, |lim| lim.saturating_sub(self.nodes));
+                if use_id && outer_rem == 0 {
+                    self.config.max_nodes = saved_limit;
+                    self.aborted = true;
                     return (false, None, [0; 4], true);
                 }
-                if state.trick_len == 3 {
-                    update_trick_min_rank(state.lead, &next, &mut child_min_rank);
-                }
-                if ok {
-                    self.record_killer(ply, player.index(), c);
-                    if self.pending_hints.len() < HINT_TT_SIZE || ply < 28 {
-                        self.pending_hints.push((decl_key, c));
+                let final_pass = !use_id || slice >= outer_rem;
+                let mut any_aborted_pass = false;
+                for (mi, &c) in (&*moves).iter().enumerate() {
+                    if use_id && !survived[mi] {
+                        continue;
                     }
-                    if let Some((key, rel_owners, live)) = tt_info {
-                        let rel_k = min_rank_to_rel_k(&child_min_rank, &live);
-                        self.tt
-                            .store(key, &rel_owners, rel_k, need_rem, rem, Some(c), rem);
+                    if use_id {
+                        if let Some(lim) = saved_limit {
+                            if self.nodes >= lim {
+                                any_aborted_pass = true;
+                                break;
+                            }
+                        }
                     }
-                    return (true, Some(c), child_min_rank, false);
+                    let Some(next) = state.apply_move(ctx, c) else {
+                        if use_id {
+                            survived[mi] = false;
+                        }
+                        continue;
+                    };
+                    // On shallow 2-branch native unions, check a concrete witness in each branch
+                    // (~0.03ms via DD TT) on the first pass so any declarer play losing either
+                    // branch is pruned immediately.
+                    if first_pass
+                        && shallow_cond_dd
+                        && next.has_cond()
+                        && next.tricks_ns < target_total_ns
+                    {
+                        let dd_cap = saved_limit
+                            .map(|m| (m.saturating_sub(self.nodes) / 4).min(8_000))
+                            .unwrap_or(8_000);
+                        if dd_cap >= 512 {
+                            let (dead, used) =
+                                self.dd_witness_fails(&next, ctx, target_total_ns, dd_cap);
+                            self.nodes = self.nodes.saturating_add(used);
+                            if let Some(limit) = saved_limit {
+                                if self.nodes > limit {
+                                    self.config.max_nodes = saved_limit;
+                                    self.aborted = true;
+                                    return (false, None, [0; 4], true);
+                                }
+                            }
+                            if dead {
+                                acc_min_rank = [0; 4];
+                                if use_id {
+                                    survived[mi] = false;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let hint_mark = self.pending_hints.len();
+                    if !final_pass {
+                        let rem_now =
+                            saved_limit.map_or(u64::MAX, |lim| lim.saturating_sub(self.nodes));
+                        self.config.max_nodes =
+                            Some(self.nodes.saturating_add(slice.min(rem_now)));
+                        self.aborted = false;
+                    }
+                    let (ok, _, mut child_min_rank, child_restr) =
+                        self.can_make_inner(&next, ctx, target_total_ns);
+                    let child_ab = self.aborted;
+                    if !final_pass {
+                        self.config.max_nodes = saved_limit;
+                        self.aborted = false;
+                    }
+                    if child_ab {
+                        self.pending_hints.truncate(hint_mark);
+                        if !final_pass {
+                            any_aborted_pass = true;
+                            continue;
+                        }
+                        self.config.max_nodes = saved_limit;
+                        return (false, None, [0; 4], true);
+                    }
+                    if state.trick_len == 3 {
+                        update_trick_min_rank(state.lead, &next, &mut child_min_rank);
+                    }
+                    if ok {
+                        self.record_killer(ply, player.index(), c);
+                        if self.pending_hints.len() < HINT_TT_SIZE || ply < 28 {
+                            self.pending_hints.push((decl_key, c));
+                        }
+                        if let Some((key, rel_owners, live)) = tt_info {
+                            let rel_k = min_rank_to_rel_k(&child_min_rank, &live);
+                            self.tt
+                                .store(key, &rel_owners, rel_k, need_rem, rem, Some(c), rem);
+                        }
+                        return (true, Some(c), child_min_rank, false);
+                    }
+                    if use_id {
+                        survived[mi] = false;
+                    }
+                    any_restricted |= child_restr;
+                    // Roll back hints recorded inside failed declarer branches so `hint_tt` is
+                    // never polluted with dead moves and never overflows `HINT_TT_SIZE`.
+                    self.pending_hints.truncate(hint_mark);
+                    let (run_last, run_top) = run_bounds[c.0 as usize];
+                    let cs = c.suit_idx();
+                    if run_top > run_last && child_min_rank[cs] <= run_top {
+                        child_min_rank[cs] = child_min_rank[cs].min(run_last);
+                    }
+                    for s in 0..4 {
+                        acc_min_rank[s] = acc_min_rank[s].min(child_min_rank[s]);
+                    }
                 }
-                any_restricted |= child_restr;
-                // Roll back hints recorded inside failed declarer branches so `hint_tt` is NEVER
-                // polluted with dead moves and never overflows `HINT_TT_SIZE` before the winning
-                // shallow Trick 2-6 moves are pushed!
-                self.pending_hints.truncate(hint_mark);
-                let (run_last, run_top) = run_bounds[c.0 as usize];
-                let cs = c.suit_idx();
-                if run_top > run_last && child_min_rank[cs] <= run_top {
-                    child_min_rank[cs] = child_min_rank[cs].min(run_last);
+                if !any_aborted_pass {
+                    break;
                 }
-                for s in 0..4 {
-                    acc_min_rank[s] = acc_min_rank[s].min(child_min_rank[s]);
+                if final_pass {
+                    self.config.max_nodes = saved_limit;
+                    self.aborted = true;
+                    return (false, None, [0; 4], true);
                 }
+                first_pass = false;
+                slice = slice.saturating_mul(4);
             }
             if !any_restricted {
                 if let Some((key, rel_owners, live)) = tt_info {
@@ -1890,20 +2008,26 @@ impl Solver {
             None
         };
 
+        let is_decl = player.is_declarer_side();
+        let trump_idx = ctx.trump.map(|t| t.index());
         let mut scores = [0i32; 52];
         for (i, &c) in moves.iter().enumerate() {
             let score = if Some(c) == tt_best {
                 100_000
-            } else if Some(c) == k0 {
-                50_000
-            } else if Some(c) == k1 {
-                40_000
             } else if let Some((led_suit, best_card, partner_winning)) = trick_info {
                 let beats = card_beats(c, best_card, led_suit, ctx.trump);
-                if c.suit() == led_suit {
+                // On declarer follow-suit/discard, never let a stale ply killer promote an
+                // unnecessary honor dump (non-beating card or 4th-hand over-win) above a strictly
+                // cheaper card in the same category; killers still guide 2nd/3rd-hand winners and
+                // ruffs, and all defender moves.
+                let allow_killer = !is_decl
+                    || (beats && !(state.trick_len == 3 && (partner_winning || c.suit() == led_suit)));
+                if allow_killer && Some(c) == k0 {
+                    50_000
+                } else if allow_killer && Some(c) == k1 {
+                    40_000
+                } else if c.suit() == led_suit {
                     if state.trick_len == 3 {
-                        // 4th hand: lowest winning card first (unless partner already wins),
-                        // then lowest card.
                         if partner_winning {
                             1_000 - c.rank() as i32
                         } else if beats {
@@ -1912,7 +2036,6 @@ impl Solver {
                             500 - c.rank() as i32
                         }
                     } else if beats {
-                        // 2nd/3rd hand winning cards first.
                         if state.trick_len == 2 && !partner_winning {
                             2_000 + c.rank() as i32
                         } else {
@@ -1921,28 +2044,75 @@ impl Solver {
                     } else {
                         500 - c.rank() as i32
                     }
-                } else {
-                    // Show-out (ruffing or discarding).
-                    if beats {
-                        // Winning ruff: in 4th hand (nobody left to over-ruff) prefer lowest winning trump;
-                        // in 2nd/3rd hand prefer higher winning trumps first to avoid over-ruffs.
-                        if state.trick_len == 3 {
-                            3_000 - c.rank() as i32
-                        } else {
-                            3_000 + c.rank() as i32
-                        }
+                } else if beats {
+                    if state.trick_len == 3 {
+                        3_000 - c.rank() as i32
                     } else {
-                        let trump_penalty = if Some(c.suit()) == ctx.trump {
-                            -500
-                        } else {
-                            0
-                        };
-                        400 + trump_penalty - c.rank() as i32
+                        3_000 + c.rank() as i32
+                    }
+                } else {
+                    let trump_penalty = if Some(c.suit()) == ctx.trump {
+                        -500
+                    } else {
+                        0
+                    };
+                    400 + trump_penalty - c.rank() as i32
+                }
+            } else if Some(c) == k0 {
+                50_000
+            } else if Some(c) == k1 {
+                40_000
+            } else if is_decl {
+                // Declarer leading (`trick_len == 0`): prioritize immediate master cashers, low
+                // leads to partner's master card or ruff, and suit-establishment / tenace leads
+                // ahead of unguided mid-spot losers.
+                let s = c.suit_idx();
+                let li = player.ns_index();
+                let pt = state.ns_cards[1 - li][s];
+                let opp_s = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
+                let is_trump = trump_idx == Some(s);
+                let pt_ruffs = !is_trump
+                    && pt == 0
+                    && trump_idx.is_some_and(|ti| state.ns_cards[1 - li][ti] != 0);
+                if (opp_s == 0 || c.bit() > opp_s) && !pt_ruffs {
+                    1_500 + c.rank() as i32 * 10
+                } else if pt != 0 && (opp_s == 0 || pt > opp_s) && pt > c.bit() {
+                    // Low card crossing to partner's immediate master winner.
+                    1_400 - c.rank() as i32 * 10
+                } else if pt_ruffs {
+                    // Low card to partner's ruff.
+                    1_300 - c.rank() as i32 * 10
+                } else if pt > c.bit() {
+                    // Low card toward partner's higher card (finesse / honor establishment).
+                    let pt_hi = 15 - pt.leading_zeros() as i32;
+                    let opp_hi = 15 - opp_s.leading_zeros() as i32;
+                    if pt_hi + 2 >= opp_hi {
+                        800 + pt_hi * 10 - c.rank() as i32
+                    } else {
+                        c.rank() as i32 * 10
+                    }
+                } else {
+                    // High card from hand (knock-out if immediately below opp's top).
+                    let opp_hi = 15 - opp_s.leading_zeros() as i32;
+                    if c.rank() as i32 + 1 == opp_hi {
+                        900 + c.rank() as i32 * 10
+                    } else {
+                        c.rank() as i32 * 10
                     }
                 }
             } else {
-                // Leading to a new trick: higher cards first.
-                c.rank() as i32 * 10
+                // Defender leading (`trick_len == 0`): prioritize cashing EW masters and leading
+                // suits where EW outranks NS to refute losing declarer lines quickly.
+                let s = c.suit_idx();
+                let ns_s = state.ns_cards[0][s] | state.ns_cards[1][s];
+                let opp_s = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
+                if c.bit() > ns_s {
+                    1_500 + c.rank() as i32 * 10
+                } else if opp_s > ns_s {
+                    1_200 - c.rank() as i32 * 10
+                } else {
+                    c.rank() as i32 * 10
+                }
             };
             scores[i] = score;
         }
@@ -2593,7 +2763,6 @@ mod tests {
                 return false;
             }
             if st.trick_len == 0
-                && st.lead.is_declarer_side()
                 && crate::exact_sd::public_hull_quick_tricks_makes(
                     st,
                     hull,
@@ -2606,13 +2775,17 @@ mod tests {
             let mut moves = Vec::new();
             st.legal_moves_all(ctx, &mut moves);
             if st.current_player().is_declarer_side() {
-                let h = if moves.len() == 1 {
-                    moves[0]
-                } else {
-                    let Some(h) = solver.probe_strategy_hint(st, ctx.trump) else {
-                        return false;
-                    };
+                let h = if let Some(h) = solver.probe_strategy_hint(st, ctx.trump) {
                     h
+                } else {
+                    // Forced single equivalent run (e.g. singleton or lone touching pair) is 100% public.
+                    let mut eq = crate::state::MoveBuf::new();
+                    st.legal_moves_equiv_buf(ctx, &mut eq);
+                    if eq.len() == 1 {
+                        eq[0]
+                    } else {
+                        return false;
+                    }
                 };
                 moves.contains(&h)
                     && verify_all_falsecards(

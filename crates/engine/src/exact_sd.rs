@@ -10692,21 +10692,41 @@ pub(crate) fn public_hull_quick_tricks_makes(
     ctx: &RootContext,
     need_rem: u8,
 ) -> bool {
-    let li = st.lead.ns_index();
-    let lh = st.ns_cards[li];
-    let ph = st.ns_cards[1 - li];
     let opp = [
         st.pinned_e[0] | st.pinned_w[0] | st.floating[0],
         st.pinned_e[1] | st.pinned_w[1] | st.floating[1],
         st.pinned_e[2] | st.pinned_w[2] | st.floating[2],
         st.pinned_e[3] | st.pinned_w[3] | st.floating[3],
     ];
-    let any_master = (lh[0] != 0 && (opp[0] == 0 || (lh[0] | ph[0]) > opp[0]))
-        || (lh[1] != 0 && (opp[1] == 0 || (lh[1] | ph[1]) > opp[1]))
-        || (lh[2] != 0 && (opp[2] == 0 || (lh[2] | ph[2]) > opp[2]))
-        || (lh[3] != 0 && (opp[3] == 0 || (lh[3] | ph[3]) > opp[3]));
-    if !any_master {
-        return false;
+    let is_decl = st.lead.is_declarer_side();
+    if is_decl {
+        let li = st.lead.ns_index();
+        let lh = st.ns_cards[li];
+        let ph = st.ns_cards[1 - li];
+        let any_master = (lh[0] != 0 && (opp[0] == 0 || (lh[0] | ph[0]) > opp[0]))
+            || (lh[1] != 0 && (opp[1] == 0 || (lh[1] | ph[1]) > opp[1]))
+            || (lh[2] != 0 && (opp[2] == 0 || (lh[2] | ph[2]) > opp[2]))
+            || (lh[3] != 0 && (opp[3] == 0 || (lh[3] | ph[3]) > opp[3]));
+        if !any_master {
+            return false;
+        }
+    } else {
+        if let Some(t) = ctx.trump {
+            if opp[t.index()] != 0 {
+                return false;
+            }
+        }
+        let slack = st.remaining_tricks_ctx(ctx).saturating_sub(need_rem);
+        let ns = st.ns_cards;
+        let mut unstopped = 0u8;
+        for s in 0..4 {
+            if opp[s] != 0 && (ns[0][s] | ns[1][s]) < opp[s] && ctx.trump.is_none() {
+                unstopped += 1;
+            }
+        }
+        if unstopped > slack {
+            return false;
+        }
     }
     let mut pub_shapes = union_shapes;
     for s in 0..4 {
@@ -10729,7 +10749,11 @@ pub(crate) fn public_hull_quick_tricks_makes(
     pub_st.pinned_w = [0; 4];
     pub_st.floating = opp;
     pub_st.valid_shapes = pub_shapes;
-    crate::quick_tricks::quick_tricks_ns(&pub_st, ctx) >= need_rem
+    if is_decl {
+        crate::quick_tricks::quick_tricks_ns_with_cutoff(&pub_st, ctx, need_rem).0 >= need_rem
+    } else {
+        crate::quick_tricks::ns_stop_cashout_with_ranks(&pub_st, ctx, need_rem).is_some()
+    }
 }
 
 /// Decomposable O(|states|) strict fixed-strategy verifier using an explicit public `hull_shapes`
@@ -10816,7 +10840,6 @@ pub(crate) fn can_make_union_strict_hints_with_hull(
         // (`ns_cards`, `opp_rem`, `played_e`, and `union_shapes` across all union states),
         // so any state reaching this public history wins via the exact same public cash-out!
         if st.trick_len == 0
-            && st.lead.is_declarer_side()
             && rem >= 2
             && public_hull_quick_tricks_makes(st, union_shapes, ctx, need_rem)
         {
@@ -11054,7 +11077,6 @@ pub(crate) fn extend_strict_hints_with_hull(
             return false;
         }
         if st.trick_len == 0
-            && st.lead.is_declarer_side()
             && rem >= 2
             && public_hull_quick_tricks_makes(st, union_shapes, ctx, need_rem)
         {

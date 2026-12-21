@@ -13,13 +13,28 @@ pub fn quick_tricks_ns(state: &State, ctx: &RootContext) -> u8 {
 /// Like `quick_tricks_ns`, but also returns a 100% sound `min_rank: [u8; 4]` witness
 /// (`0..=12`, or `13` if no card rank in that suit mattered) for partition TT soundness.
 pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8; 4]) {
-    if state.trick_len != 0 || !state.lead.is_declarer_side() || state.valid_shapes.is_empty() {
+    quick_tricks_ns_with_cutoff(state, ctx, 13)
+}
+
+/// Like `quick_tricks_ns_with_ranks`, stopping as soon as at least `cutoff` NS quick tricks are
+/// proven (100% sound for zero-window proof when `cutoff = need_rem`).
+pub(crate) fn quick_tricks_ns_with_cutoff(
+    state: &State,
+    ctx: &RootContext,
+    cutoff: u8,
+) -> (u8, [u8; 4]) {
+    if state.trick_len != 0
+        || !state.lead.is_declarer_side()
+        || cutoff == 0
+        || state.valid_shapes.is_empty()
+    {
         return (0, [13; 4]);
     }
     let rem = ctx.cards_per_hand.saturating_sub(state.tricks_played);
     if rem == 0 {
         return (0, [13; 4]);
     }
+    let eff_cut = cutoff.min(rem);
     if state.has_cond() {
         // Universal NS quick tricks must use a single line safe across `valid_shapes ∪ cond_shapes`.
         let mut hull = *state;
@@ -29,7 +44,7 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
         hull.alt_w = [0; 4];
         hull.cond_e = [0; 4];
         hull.cond_w = [0; 4];
-        return quick_tricks_ns_with_ranks(&hull, ctx);
+        return quick_tricks_ns_with_cutoff(&hull, ctx, eff_cut);
     }
 
     let mut opp = [0u16; 4];
@@ -66,8 +81,8 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
         &max_opp_len,
         ctx.trump,
     );
-    if best >= rem {
-        return (rem, best_mr);
+    if best >= eff_cut {
+        return (best.min(rem), best_mr);
     }
 
     // Option 2: Leader optionally cashes top winners in suits `s != e` where partner can
@@ -93,8 +108,9 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
         }
 
         // Leader can safely cash `k_s = min(leader_top[s], len(partner_hand[s]))` tricks
-        // in each suit `s != e` first: partner follows with lowest cards (no discards,
-        // no ruffs) and any defender with trumps must follow suit (no side-suit discards).
+        // in each suit `s != e` first (and unblock up to `k_e` top winners in `e` while keeping
+        // at least one card in each hand and one safe round to cross): partner follows with
+        // lowest cards (no discards, no ruffs) and any defender with trumps must follow suit.
         let mut l_after = leader_hand;
         let mut p_after = partner_hand;
         let mut safe_after = safe_rounds;
@@ -103,10 +119,16 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
         let mut mr = [13u8; 4];
 
         for s in 0..4 {
-            if s == e {
-                continue;
-            }
-            let k_s = leader_top[s].min(partner_hand[s].count_ones() as u8);
+            let k_s = if s == e {
+                let l_cnt = leader_hand[e].count_ones() as u8;
+                let p_cnt = partner_hand[e].count_ones() as u8;
+                leader_top[e]
+                    .min(l_cnt.saturating_sub(1))
+                    .min(p_cnt.saturating_sub(1))
+                    .min(safe_rounds[e].saturating_sub(1))
+            } else {
+                leader_top[s].min(partner_hand[s].count_ones() as u8)
+            };
             if k_s > 0 {
                 if (partner_hand[s] | opp[s]) != 0 {
                     mr[s] = nth_top_rank(leader_hand[s], k_s);
@@ -181,15 +203,21 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
         if no_ruffs && total < rem {
             let mut idle = rem.saturating_sub(total);
             for s in 0..4 {
-                if s == e || idle == 0 {
+                if s == e || idle == 0 || p_after[s] != 0 {
                     continue;
                 }
                 let k_s = leader_top[s].min(partner_hand[s].count_ones() as u8);
-                let extra_avail = leader_top[s].saturating_sub(k_s);
+                let top_rem = leader_top[s].saturating_sub(k_s);
+                let extra_avail = if safe_after[s] == 13 && top_rem >= max_opp_after[s] {
+                    l_after[s].count_ones() as u8
+                } else {
+                    top_rem
+                };
                 if extra_avail > 0 {
                     let take = extra_avail.min(idle);
-                    if (partner_hand[s] | opp[s]) != 0 {
-                        mr[s] = mr[s].min(nth_top_rank(leader_hand[s], k_s + take));
+                    let rank_k = k_s + top_rem.min(take);
+                    if rank_k > 0 && (partner_hand[s] | opp[s]) != 0 {
+                        mr[s] = mr[s].min(nth_top_rank(leader_hand[s], rank_k));
                     }
                     total += take;
                     idle -= take;
@@ -202,13 +230,651 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
             }
             best = total;
             best_mr = mr;
-            if best >= rem {
-                return (rem, best_mr);
+            if best >= eff_cut {
+                return (best.min(rem), best_mr);
+            }
+        }
+
+        // Option 3 (round-trip `leader -> partner (via e) -> leader (via e2)` when opponents
+        // have no trumps): partner cashes top/established winners then crosses back in `e2`.
+        let opp_no_trumps = ctx.trump.map_or(true, |t| opp[t.index()] == 0);
+        let has_return = opp_no_trumps
+            && best < eff_cut
+            && ((p_after[0] != 0 && l_after[0] > opp[0])
+                || (p_after[1] != 0 && l_after[1] > opp[1])
+                || (p_after[2] != 0 && l_after[2] > opp[2])
+                || (p_after[3] != 0 && l_after[3] > opp[3]));
+        if has_return {
+            let base_mr = {
+                let mut m = [13u8; 4];
+                for s in 0..4 {
+                    if s == e {
+                        m[e] = p_top.min(if entry_tricks == 2 { mr[e] } else { p_top });
+                    } else {
+                        let k_s = leader_top[s].min(partner_hand[s].count_ones() as u8);
+                        if k_s > 0 && (partner_hand[s] | opp[s]) != 0 {
+                            m[s] = nth_top_rank(leader_hand[s], k_s);
+                        }
+                    }
+                }
+                m
+            };
+            let mut p_top_w = [0u8; 4];
+            for s in 0..4 {
+                p_top_w[s] = count_top_winners(p_after[s], l_after[s] | opp[s]);
+            }
+            for e2 in 0..4 {
+                if p_after[e2] == 0 || l_after[e2] == 0 {
+                    continue;
+                }
+                let p2_low = low_rank(p_after[e2]);
+                let l2_top = top_rank(l_after[e2]);
+                if l2_top <= p2_low || (opp[e2] != 0 && l2_top <= top_rank(opp[e2])) {
+                    continue;
+                }
+                let mut p2 = p_after;
+                let mut l2 = l_after;
+                let mut mo2 = max_opp_after;
+                let mut mr2 = base_mr;
+                let mut mid = 0u8;
+                for s in 0..4 {
+                    let pk = if s == e2 {
+                        let pc = p2[e2].count_ones() as u8;
+                        let lc = l2[e2].count_ones() as u8;
+                        p_top_w[e2]
+                            .min(pc.saturating_sub(1))
+                            .min(lc.saturating_sub(1))
+                    } else {
+                        p_top_w[s].min(l2[s].count_ones() as u8)
+                    };
+                    if pk > 0 {
+                        if (l_after[s] | opp[s]) != 0 {
+                            mr2[s] = mr2[s].min(nth_top_rank(p_after[s], pk));
+                        }
+                        p2[s] = remove_top_k(p2[s], pk);
+                        l2[s] = remove_low_k(l2[s], pk);
+                        mo2[s] = mo2[s].saturating_sub(pk);
+                        mid += pk;
+                    }
+                }
+                // Cross back to leader in `e2`.
+                mr2[e2] = mr2[e2].min(l2_top);
+                p2[e2] &= !(1u16 << p2_low);
+                l2[e2] &= !(1u16 << l2_top);
+                mo2[e2] = mo2[e2].saturating_sub(1);
+                let (post2, post2_mr) =
+                    cash_leader_only(&l2, &p2, &opp, &[13; 4], &mo2, ctx.trump);
+                let mut tot2 = pre_tricks + entry_tricks + mid + 1 + post2;
+                let l_no_trump_ruff = ctx.trump.map_or(true, |t| l2[t.index()] == 0);
+                if l_no_trump_ruff && tot2 < rem {
+                    let mut idle = rem.saturating_sub(tot2);
+                    for s in 0..4 {
+                        if s == e2 || idle == 0 || l2[s] != 0 {
+                            continue;
+                        }
+                        let pk = p_top_w[s].min(l_after[s].count_ones() as u8);
+                        let top_rem = p_top_w[s].saturating_sub(pk);
+                        let extra = if top_rem >= mo2[s] {
+                            p2[s].count_ones() as u8
+                        } else {
+                            top_rem
+                        };
+                        if extra > 0 {
+                            let take = extra.min(idle);
+                            let rk = pk + top_rem.min(take);
+                            if rk > 0 && (l_after[s] | opp[s]) != 0 {
+                                mr2[s] = mr2[s].min(nth_top_rank(p_after[s], rk));
+                            }
+                            tot2 += take;
+                            idle -= take;
+                        }
+                    }
+                }
+                if tot2 > best {
+                    for s in 0..4 {
+                        mr2[s] = mr2[s].min(post2_mr[s]);
+                    }
+                    best = tot2;
+                    best_mr = mr2;
+                    if best >= eff_cut {
+                        return (best.min(rem), best_mr);
+                    }
+                }
             }
         }
     }
 
     (best.min(rem), best_mr)
+}
+
+/// Exact defender-on-lead stop-trick + cashout proof (`state.trick_len == 0`, `state.lead`
+/// defender, no remaining opponent trumps).
+///
+/// Returns `Some(min_rank)` only when East/West are mathematically bounded to at most
+/// `slack = rem - need_rem` tricks before being forced to lose a trick to North/South, AND in
+/// every suit/hand where N/S can win that stop trick (even after the worst-case number of forced
+/// discards during E/W's run), N/S immediately cashes at least `need_rem - 1` additional tricks
+/// without relinquishing the lead. Depends solely on public cards and shape ranges (zero fusion),
+/// and `min_rank` is a 100% sound PartitionTT witness.
+pub fn ns_stop_cashout_with_ranks(
+    state: &State,
+    ctx: &RootContext,
+    need_rem: u8,
+) -> Option<[u8; 4]> {
+    if state.trick_len != 0 || !state.lead.is_defender() || state.valid_shapes.is_empty() {
+        return None;
+    }
+    let rem = ctx.cards_per_hand.saturating_sub(state.tricks_played);
+    if rem < 2 || need_rem == 0 || need_rem > rem {
+        return None;
+    }
+    if state.has_cond() {
+        let (b1, b2) = state.split_cond_branches(ctx);
+        let m1 = ns_stop_cashout_with_ranks(&b1, ctx, need_rem)?;
+        let m2 = ns_stop_cashout_with_ranks(&b2, ctx, need_rem)?;
+        return Some([
+            m1[0].min(m2[0]),
+            m1[1].min(m2[1]),
+            m1[2].min(m2[2]),
+            m1[3].min(m2[3]),
+        ]);
+    }
+
+    let trump_idx = ctx.trump.map(|t| t.index());
+    if let Some(ti) = trump_idx {
+        if (state.pinned_e[ti] | state.pinned_w[ti] | state.floating[ti]) != 0 {
+            return None;
+        }
+    }
+
+    let slack = rem - need_rem;
+    let ns = state.ns_cards;
+    let opp = [
+        state.pinned_e[0] | state.pinned_w[0] | state.floating[0],
+        state.pinned_e[1] | state.pinned_w[1] | state.floating[1],
+        state.pinned_e[2] | state.pinned_w[2] | state.floating[2],
+        state.pinned_e[3] | state.pinned_w[3] | state.floating[3],
+    ];
+
+    // Classify each suit:
+    //   0 = opp void (reserve, cannot be led by EW)
+    //   1 = round-1 master stop by `stop_hand[s]` using `stop_rank[s]` (reserve, ew_run = 0)
+    //   2 = round-1 trump ruff by `stop_hand[s]` using `stop_rank[s]` in trump (reserve, ew_run = 0)
+    //   3 = pure suit-length bound `ew_run[s] = max_opp_len[s]` (non-reserve, rank-free)
+    //   4 = 1-round solid stopper in NT (`KQ` or `Kx+Qx` below lone top opp, ew_run = 1)
+    let mut kind = [0u8; 4];
+    let mut stop_hand = [0usize; 4];
+    let mut stop_rank = [13u8; 4];
+    let mut ew_run = [0u8; 4];
+    let mut unstopped_lb = 0u8;
+
+    for s in 0..4 {
+        let o = opp[s];
+        if o == 0 {
+            continue;
+        }
+        let ns_s = ns[0][s] | ns[1][s];
+        if ns_s > o {
+            kind[s] = 1;
+            let p = if ns[0][s] > ns[1][s] { 0 } else { 1 };
+            stop_hand[s] = p;
+            stop_rank[s] = top_rank(ns[p][s]);
+        } else if let Some(ti) = trump_idx {
+            // `s != ti` since `opp[ti] == 0`.
+            if ns[0][s] == 0 && ns[0][ti] != 0 {
+                kind[s] = 2;
+                stop_hand[s] = 0;
+                stop_rank[s] = low_rank(ns[0][ti]);
+            } else if ns[1][s] == 0 && ns[1][ti] != 0 {
+                kind[s] = 2;
+                stop_hand[s] = 1;
+                stop_rank[s] = low_rank(ns[1][ti]);
+            } else {
+                kind[s] = 3;
+                unstopped_lb += 1;
+            }
+        } else {
+            kind[s] = 3;
+            unstopped_lb += 1;
+        }
+    }
+    if unstopped_lb > slack {
+        return None;
+    }
+
+    // Refine non-reserve suits with exact opponent length bounds and 1-round NT solid stoppers.
+    let mut total_ew = 0u8;
+    let mut stop_keep = [[0u16; 4]; 2];
+    for s in 0..4 {
+        match kind[s] {
+            1 => stop_keep[stop_hand[s]][s] |= 1u16 << stop_rank[s],
+            2 => {
+                if let Some(ti) = trump_idx {
+                    stop_keep[stop_hand[s]][ti] |= 1u16 << stop_rank[s];
+                }
+            }
+            3 => {
+                let o = opp[s];
+                let mut run = if (o & (o - 1)) == 0 {
+                    1
+                } else {
+                    let (min_e, max_e) = east_orig_range(state, ctx, s);
+                    let me = max_e.saturating_sub(state.played_e[s]);
+                    let mw = (ctx.opp_counts[s].saturating_sub(min_e))
+                        .saturating_sub(state.played_w[s]);
+                    me.max(mw)
+                };
+                // 1-round solid stopper in NT (`KQ` in one hand, or `Kx` opposite `Qx`, directly
+                // above every opponent card except `top_rank(o)`): EW wins at most 1 trick in `s`.
+                if run > 1 && trump_idx.is_none() {
+                    let ns_s = ns[0][s] | ns[1][s];
+                    if (ns_s & ns_s.wrapping_sub(1)) != 0 {
+                        let o_hi = top_rank(o);
+                        let o_rest = o & !(1u16 << o_hi);
+                        let r1 = top_rank(ns_s);
+                        let r2 = top_rank(ns_s & !(1u16 << r1));
+                        if r1 < o_hi && (o_rest == 0 || r2 > top_rank(o_rest)) {
+                            let m12 = (1u16 << r1) | (1u16 << r2);
+                            let one_hand = (ns[0][s] & m12) == m12 || (ns[1][s] & m12) == m12;
+                            let split_guarded = (ns[0][s] & (ns[0][s].wrapping_sub(1))) != 0
+                                && (ns[1][s] & (ns[1][s].wrapping_sub(1))) != 0;
+                            if one_hand || split_guarded {
+                                kind[s] = 4;
+                                stop_rank[s] = r2;
+                                run = 1;
+                            }
+                        }
+                    }
+                }
+                ew_run[s] = run;
+                total_ew = total_ew.saturating_add(run);
+                if total_ew > slack {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Build reserve-suit upper bound `orig_res` and lower bound `res` (after deducting the
+    // maximum forced non-trump discards `max_disc[p]` across all non-reserve tricks).
+    // Invariant: `res[p][s] <= actual[p][s] <= orig_res[p][s]` at the moment NS wins the lead.
+    let mut orig_res = [[0u16; 4]; 2];
+    let mut max_disc = [0u8; 2];
+    for s in 0..4 {
+        if kind[s] <= 2 {
+            orig_res[0][s] = ns[0][s];
+            orig_res[1][s] = ns[1][s];
+        } else {
+            max_disc[0] += ew_run[s].saturating_sub(ns[0][s].count_ones() as u8);
+            max_disc[1] += ew_run[s].saturating_sub(ns[1][s].count_ones() as u8);
+        }
+    }
+    let mut res = orig_res;
+    for p in 0..2 {
+        if max_disc[p] > 0
+            && !drop_idle_non_trump(
+                &mut res[p],
+                &orig_res[1 - p],
+                &opp,
+                &stop_keep[p],
+                trump_idx,
+                max_disc[p],
+            )
+        {
+            return None;
+        }
+    }
+
+    // Compute `max_opp_len` only for reserve suits where length establishment is possible.
+    let mut max_opp_len = [0u8; 4];
+    for s in 0..4 {
+        if kind[s] <= 2 && opp[s] != 0 {
+            if (opp[s] & (opp[s] - 1)) == 0 {
+                max_opp_len[s] = 1;
+            } else if ((res[0][s] & res[0][s].wrapping_sub(1)) != 0
+                || (res[1][s] & res[1][s].wrapping_sub(1)) != 0)
+                && (res[0][s] | res[1][s]) > opp[s]
+            {
+                let (min_e, max_e) = east_orig_range(state, ctx, s);
+                let me = max_e.saturating_sub(state.played_e[s]);
+                let mw =
+                    (ctx.opp_counts[s].saturating_sub(min_e)).saturating_sub(state.played_w[s]);
+                max_opp_len[s] = me.max(mw);
+            } else {
+                max_opp_len[s] = 13;
+            }
+        }
+    }
+
+    let need_after = need_rem - 1;
+    let mut acc_mr = [13u8; 4];
+    let mut any_stop = false;
+
+    for w in 0..4 {
+        match kind[w] {
+            0 => {}
+            1 => {
+                any_stop = true;
+                let p = stop_hand[w];
+                let q = 1 - p;
+                let hi_bit = 1u16 << stop_rank[w];
+                acc_mr[w] = acc_mr[w].min(stop_rank[w]);
+                if need_after > 0 {
+                    let mut r = res;
+                    let mut o_ns = orig_res;
+                    let mut mo = max_opp_len;
+                    r[p][w] &= !hi_bit;
+                    o_ns[p][w] &= !hi_bit;
+                    if o_ns[q][w] != 0 {
+                        o_ns[q][w] &= o_ns[q][w] - 1;
+                        if r[q][w] != 0 {
+                            r[q][w] &= r[q][w] - 1;
+                        }
+                    } else if !drop_idle_non_trump(
+                        &mut r[q],
+                        &o_ns[p],
+                        &opp,
+                        &[0; 4],
+                        trump_idx,
+                        1,
+                    ) {
+                        return None;
+                    }
+                    mo[w] = mo[w].saturating_sub(1);
+                    let (qt, cmr) =
+                        cash_bounded_no_opp_trump(&r, &o_ns, p, &opp, &mo, ctx.trump);
+                    if qt < need_after {
+                        return None;
+                    }
+                    for s in 0..4 {
+                        acc_mr[s] = acc_mr[s].min(cmr[s]);
+                    }
+                } else if orig_res[q][w] == 0 && trump_idx.is_some() {
+                    // Partner void in `w` must have a non-trump card to avoid ruffing `p`'s ace;
+                    // even if partner ruffs `p`'s ace, NS still wins the 1 needed trick!
+                }
+            }
+            2 => {
+                any_stop = true;
+                let ti = trump_idx.unwrap();
+                let p = stop_hand[w];
+                let q = 1 - p;
+                let t_bit = 1u16 << stop_rank[w];
+                if need_after > 0 {
+                    let mut r = res;
+                    let mut o_ns = orig_res;
+                    let mut mo = max_opp_len;
+                    r[p][ti] &= !t_bit;
+                    o_ns[p][ti] &= !t_bit;
+                    if o_ns[q][w] != 0 {
+                        o_ns[q][w] &= o_ns[q][w] - 1;
+                        if r[q][w] != 0 {
+                            r[q][w] &= r[q][w] - 1;
+                        }
+                    } else if !drop_idle_non_trump(
+                        &mut r[q],
+                        &o_ns[p],
+                        &opp,
+                        &[0; 4],
+                        trump_idx,
+                        1,
+                    ) {
+                        return None;
+                    }
+                    mo[w] = mo[w].saturating_sub(1);
+                    let (qt, cmr) =
+                        cash_bounded_no_opp_trump(&r, &o_ns, p, &opp, &mo, ctx.trump);
+                    if qt < need_after {
+                        return None;
+                    }
+                    for s in 0..4 {
+                        acc_mr[s] = acc_mr[s].min(cmr[s]);
+                    }
+                }
+            }
+            3 | 4 => {
+                if kind[w] == 4 {
+                    acc_mr[w] = acc_mr[w].min(stop_rank[w]);
+                }
+                for p in 0..2 {
+                    if ns[p][w] == 0 {
+                        continue;
+                    }
+                    any_stop = true;
+                    if need_after == 0 {
+                        continue;
+                    }
+                    let q = 1 - p;
+                    let mut r = res;
+                    // For a 1-round stopper (`kind == 4`), EW may cash the top card on round 1 and
+                    // then lead `w` on round 2; if partner `q` had `<= 1` card in `w`, `q` makes
+                    // one additional discard on round 2 beyond `max_disc[q]`.
+                    if kind[w] == 4
+                        && (ns[q][w].count_ones() as u8) <= 1
+                        && !drop_idle_non_trump(&mut r[q], &orig_res[p], &opp, &[0; 4], None, 1)
+                    {
+                        return None;
+                    }
+                    let (qt, cmr) =
+                        cash_bounded_no_opp_trump(&r, &orig_res, p, &opp, &max_opp_len, ctx.trump);
+                    if qt < need_after {
+                        return None;
+                    }
+                    for s in 0..4 {
+                        acc_mr[s] = acc_mr[s].min(cmr[s]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if any_stop {
+        Some(acc_mr)
+    } else {
+        None
+    }
+}
+
+/// Drops `count` non-trump cards outside `keep` from `hand`, preferring non-winner / non-entry
+/// spots first so guaranteed cashers and entries survive forced discards.
+fn drop_idle_non_trump(
+    hand: &mut [SuitMask; 4],
+    partner_hi: &[SuitMask; 4],
+    opp: &[SuitMask; 4],
+    keep: &[SuitMask; 4],
+    trump_idx: Option<usize>,
+    mut count: u8,
+) -> bool {
+    while count > 0 {
+        let mut best_s: Option<usize> = None;
+        let mut best_pri: u8 = 0;
+        let mut best_bit: u16 = 0;
+        for s in 0..4 {
+            if Some(s) == trump_idx {
+                continue;
+            }
+            let avail = hand[s] & !keep[s];
+            if avail == 0 {
+                continue;
+            }
+            let lo_bit = avail & avail.wrapping_neg();
+            let tot = hand[s].count_ones() as u8;
+            let top_k = count_top_winners(hand[s], partner_hi[s] | opp[s]);
+            let p_master =
+                partner_hi[s] != 0 && (opp[s] == 0 || partner_hi[s] > opp[s]) && partner_hi[s] > lo_bit;
+            let entry_need = u8::from(p_master);
+            let is_top_winner = top_k >= tot;
+            let pri = if !is_top_winner && tot > top_k + entry_need {
+                // Pure idle spot: neither a top winner nor the sole entry to partner's master.
+                4
+            } else if !is_top_winner && top_k > 0 {
+                3
+            } else if !is_top_winner {
+                2
+            } else {
+                1
+            };
+            if pri > best_pri {
+                best_pri = pri;
+                best_s = Some(s);
+                best_bit = lo_bit;
+            }
+        }
+        let Some(s) = best_s else {
+            return false;
+        };
+        hand[s] ^= best_bit;
+        count -= 1;
+    }
+    true
+}
+
+/// Sound casher count when `r[p] <= actual[p] <= hi[p]` and opponents hold no trumps: all positive
+/// plays draw from `r`, while all partner-blocking and partner-void checks use `hi`.
+fn cash_bounded_no_opp_trump(
+    r: &[[SuitMask; 4]; 2],
+    hi: &[[SuitMask; 4]; 2],
+    leader: usize,
+    opp: &[SuitMask; 4],
+    max_opp_len: &[u8; 4],
+    trump: Option<Suit>,
+) -> (u8, [u8; 4]) {
+    let partner = 1 - leader;
+    let lh = r[leader];
+    let ph = r[partner];
+    let l_hi = hi[leader];
+    let p_hi = hi[partner];
+
+    let cash_one = |my: &[SuitMask; 4],
+                    pt_lo: &[SuitMask; 4],
+                    pt_hi: &[SuitMask; 4],
+                    mo: &[u8; 4]|
+     -> (u8, [u8; 4]) {
+        let mut c = [0u8; 4];
+        let mut mr = [13u8; 4];
+        for s in 0..4 {
+            let others = pt_hi[s] | opp[s];
+            let top_k = count_top_winners(my[s], others);
+            if top_k > 0 && others != 0 {
+                mr[s] = nth_top_rank(my[s], top_k);
+            }
+            if top_k >= mo[s] && (pt_hi[s].count_ones() as u8) <= top_k {
+                c[s] = my[s].count_ones() as u8;
+            } else {
+                c[s] = top_k;
+            }
+        }
+        let tricks = match trump {
+            None => c[0] + c[1] + c[2] + c[3],
+            Some(t) => {
+                let ti = t.index();
+                if pt_hi[ti] == 0 {
+                    c[0] + c[1] + c[2] + c[3]
+                } else {
+                    let mut tot = c[ti];
+                    for s in 0..4 {
+                        if s != ti {
+                            tot += c[s].min(pt_lo[s].count_ones() as u8);
+                        }
+                    }
+                    tot
+                }
+            }
+        };
+        (tricks, mr)
+    };
+
+    let (mut best, mut best_mr) = cash_one(&lh, &ph, &p_hi, max_opp_len);
+    let mut l_top = [0u8; 4];
+    for s in 0..4 {
+        l_top[s] = count_top_winners(lh[s], p_hi[s] | opp[s]);
+    }
+    let rem_lb_p = (ph[0].count_ones()
+        + ph[1].count_ones()
+        + ph[2].count_ones()
+        + ph[3].count_ones()) as u8;
+
+    for e in 0..4 {
+        if lh[e] == 0 || ph[e] == 0 {
+            continue;
+        }
+        let l_low = low_rank(lh[e]);
+        let p_top = top_rank(ph[e]);
+        if p_top <= l_low || (opp[e] != 0 && p_top <= top_rank(opp[e])) {
+            continue;
+        }
+        let mut la = lh;
+        let mut pa = ph;
+        let mut la_hi = l_hi;
+        let mut pa_hi = p_hi;
+        let mut mo = *max_opp_len;
+        let mut mr = [13u8; 4];
+        let mut pre = 0u8;
+        for s in 0..4 {
+            let ks = if s == e {
+                l_top[e]
+                    .min((lh[e].count_ones() as u8).saturating_sub(1))
+                    .min((ph[e].count_ones() as u8).saturating_sub(1))
+            } else {
+                l_top[s].min(ph[s].count_ones() as u8)
+            };
+            if ks > 0 {
+                if (p_hi[s] | opp[s]) != 0 {
+                    mr[s] = nth_top_rank(lh[s], ks);
+                }
+                la[s] = remove_top_k(la[s], ks);
+                la_hi[s] = remove_top_k(la_hi[s], ks);
+                pa[s] = remove_low_k(pa[s], ks);
+                pa_hi[s] = remove_low_k(pa_hi[s], ks);
+                mo[s] = mo[s].saturating_sub(ks);
+                pre += ks;
+            }
+        }
+        mr[e] = p_top;
+        la[e] &= !(1u16 << l_low);
+        la_hi[e] &= !(1u16 << l_low);
+        pa[e] &= !(1u16 << p_top);
+        pa_hi[e] &= !(1u16 << p_top);
+        mo[e] = mo[e].saturating_sub(1);
+
+        let (post, post_mr) = cash_one(&pa, &la, &la_hi, &mo);
+        let mut tot = pre + 1 + post;
+        let p_no_trump = trump.map_or(true, |t| pa_hi[t.index()] == 0);
+        if p_no_trump && tot < rem_lb_p {
+            let mut idle = rem_lb_p.saturating_sub(tot);
+            for s in 0..4 {
+                if s == e || idle == 0 || pa_hi[s] != 0 {
+                    continue;
+                }
+                let ks = l_top[s].min(ph[s].count_ones() as u8);
+                let top_rem = l_top[s].saturating_sub(ks);
+                let extra = if top_rem >= mo[s] {
+                    la[s].count_ones() as u8
+                } else {
+                    top_rem
+                };
+                if extra > 0 {
+                    let take = extra.min(idle);
+                    let rk = ks + top_rem.min(take);
+                    if rk > 0 && (p_hi[s] | opp[s]) != 0 {
+                        mr[s] = mr[s].min(nth_top_rank(lh[s], rk));
+                    }
+                    tot += take;
+                    idle -= take;
+                }
+            }
+        }
+        if tot > best {
+            for s in 0..4 {
+                mr[s] = mr[s].min(post_mr[s]);
+            }
+            best = tot;
+            best_mr = mr;
+        }
+    }
+    (best, best_mr)
 }
 
 /// Computes a provably sound lower bound on immediate tricks East/West can take
@@ -1127,5 +1793,72 @@ mod tests {
         n2.valid_shapes = n2.valid_shapes.and(ctx_n.mask_ge[dk.suit_idx()][1]);
         let un = State::with_two_branch_union(&n1, &n2, &ctx_n).unwrap();
         assert_eq!(quick_tricks_ns(&un, &ctx_n), 1);
+    }
+
+    #[test]
+    fn stop_cashout_unblock_and_round_trip_soundness() {
+        // 1. Same-suit unblock + 2-cross round-trip: S unblocks ♣A, crosses ♣2->♣K, cashes ♣Q,
+        //    then crosses ♥2->♥A and cashes ♥K (5/6 tricks: 3♣ + 2♥).
+        let p_rt = make_problem(
+            "3.2.2.KQ9",
+            "2.AK.3.A2",
+            "AKQ.QJT.AKQ.765",
+            None,
+            Player::South,
+        );
+        let (ctx_rt, mut r_rt) = RootContext::build(&p_rt).unwrap();
+        // Restrict clubs to 2-1 (`eC in {1, 2}`) so ♣A+♣K drops all opponent clubs.
+        r_rt.valid_shapes = r_rt
+            .valid_shapes
+            .and(ctx_rt.mask_ge[3][1])
+            .and(ctx_rt.mask_le[3][2]);
+        assert_eq!(quick_tricks_ns(&r_rt, &ctx_rt), 5);
+
+        // 2. Defender-on-lead NT stop-cashout: EW can run at most 2 diamonds (`eD=2, wD=2`),
+        //    while ♠A, ♥AK, and ♣A stop every other suit for 4/6 tricks (not 5/6).
+        let p_sc = make_problem(
+            "A.AK.32.2",
+            "2.43.54.A",
+            "KQJ9.QJ.AKQJ.KQ",
+            None,
+            Player::East,
+        );
+        let (ctx_sc, r_sc) = RootContext::build(&p_sc).unwrap();
+        let mut d22 = r_sc;
+        d22.valid_shapes = d22.valid_shapes.and(ctx_sc.mask_eq[2][2]);
+        assert!(ns_stop_cashout_with_ranks(&d22, &ctx_sc, 4).is_some());
+        assert!(ns_stop_cashout_with_ranks(&d22, &ctx_sc, 5).is_none());
+        // On 3-1 diamonds (`eD=3`), EW cashes 3 diamonds, so need=4 must NOT be claimed.
+        let mut d31 = r_sc;
+        d31.valid_shapes = d31.valid_shapes.and(ctx_sc.mask_eq[2][3]);
+        assert!(ns_stop_cashout_with_ranks(&d31, &ctx_sc, 4).is_none());
+        // 2-branch conditional union `[d22, d31]` must require BOTH branches (rejects need=4,
+        // accepts need=3).
+        let u_sc = State::with_two_branch_union(&d22, &d31, &ctx_sc).unwrap();
+        assert!(ns_stop_cashout_with_ranks(&u_sc, &ctx_sc, 4).is_none());
+        assert!(ns_stop_cashout_with_ranks(&u_sc, &ctx_sc, 3).is_some());
+
+        // 3. 1-round NT solid stopper (`KQ` below lone `A` caps `ew_run[♠] = 1` even when a
+        //    defender holds all 4 spades, certifying `3/5` cashers via ♥AKQ) + trump-drawn ruff.
+        let p_kq = make_problem(
+            "KQ.AKQ..",
+            "43.432..",
+            "AJT9.JT9876..",
+            None,
+            Player::West,
+        );
+        let (ctx_kq, r_kq) = RootContext::build(&p_kq).unwrap();
+        assert!(ns_stop_cashout_with_ranks(&r_kq, &ctx_kq, 3).is_some());
+        assert!(ns_stop_cashout_with_ranks(&r_kq, &ctx_kq, 4).is_none());
+
+        let p_tr = make_problem(
+            "32..AK.",
+            ".32.32.",
+            ".AKQJ.QJ98.",
+            Some(Suit::Spades),
+            Player::East,
+        );
+        let (ctx_tr, r_tr) = RootContext::build(&p_tr).unwrap();
+        assert!(ns_stop_cashout_with_ranks(&r_tr, &ctx_tr, 4).is_some());
     }
 }
