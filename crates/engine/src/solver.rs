@@ -1297,10 +1297,12 @@ impl Solver {
                     if qt >= need_ew {
                         return (false, None, mr, false);
                     }
-                    if let Some(mr) =
-                        quick_tricks::ns_stop_cashout_with_ranks(state, ctx, need_rem)
-                    {
-                        return (true, None, mr, false);
+                    if rem >= 3 {
+                        if let Some(mr) =
+                            quick_tricks::ns_stop_cashout_with_ranks(state, ctx, need_rem)
+                        {
+                            return (true, None, mr, false);
+                        }
                     }
                 }
             }
@@ -1399,7 +1401,7 @@ impl Solver {
             let saved_limit = self.config.max_nodes;
             let use_id = !locked_single
                 && self.config.use_quick_tricks
-                && state.trick_len == 0
+                && (state.trick_len == 0 || self.nodes == 1)
                 && rem >= 5
                 && rem.saturating_add(2) >= self.root_rem
                 && moves.len() >= 2
@@ -2010,6 +2012,16 @@ impl Solver {
 
         let is_decl = player.is_declarer_side();
         let trump_idx = ctx.trump.map(|t| t.index());
+        let lead_opp = if trick_info.is_none() {
+            [
+                state.pinned_e[0] | state.pinned_w[0] | state.floating[0],
+                state.pinned_e[1] | state.pinned_w[1] | state.floating[1],
+                state.pinned_e[2] | state.pinned_w[2] | state.floating[2],
+                state.pinned_e[3] | state.pinned_w[3] | state.floating[3],
+            ]
+        } else {
+            [0; 4]
+        };
         let mut scores = [0i32; 52];
         for (i, &c) in moves.iter().enumerate() {
             let score = if Some(c) == tt_best {
@@ -2069,7 +2081,7 @@ impl Solver {
                 let s = c.suit_idx();
                 let li = player.ns_index();
                 let pt = state.ns_cards[1 - li][s];
-                let opp_s = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
+                let opp_s = lead_opp[s];
                 let is_trump = trump_idx == Some(s);
                 let pt_ruffs = !is_trump
                     && pt == 0
@@ -2105,7 +2117,7 @@ impl Solver {
                 // suits where EW outranks NS to refute losing declarer lines quickly.
                 let s = c.suit_idx();
                 let ns_s = state.ns_cards[0][s] | state.ns_cards[1][s];
-                let opp_s = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
+                let opp_s = lead_opp[s];
                 if c.bit() > ns_s {
                     1_500 + c.rank() as i32 * 10
                 } else if opp_s > ns_s {

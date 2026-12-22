@@ -754,9 +754,11 @@ pub struct WorklistSymbolicSuitPlay<'a> {
     /// losing layout `(ew, ww)` consistent with any `(pe, pw)` proves `(first_lead, sidx, pe, pw)`
     /// is NOT 100% SD-winnable in O(1) bitwise ops (~1ns), skipping Phase A symbolic search!
     lead_shape_dd_losses: HashMap<(Option<Card>, usize), Vec<([SuitMask; 4], [SuitMask; 4])>>,
-    /// Deferred `(weight, src_line_idx, seed_state, leads)` conflict branches queued during primary
+    /// Deferred `(weight, src_line_id, seed_state, leads)` conflict branches queued during primary
     /// pin sweeps so existing lines harvest their core layouts before spawning conflict branches.
     deferred_spawns: Vec<(u128, usize, State, Vec<Card>)>,
+    /// Escalating per-lead discovery budget for legal root plays not yet represented in `lines`.
+    unspawned_lead_budgets: HashMap<Card, u64>,
     strictly_pruned_count: usize,
 }
 
@@ -802,6 +804,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             fused_peer_pins: HashMap::new(),
             lead_shape_dd_losses: HashMap::new(),
             deferred_spawns: Vec::new(),
+            unspawned_lead_budgets: HashMap::new(),
             strictly_pruned_count: 0,
         }
     }
@@ -1065,6 +1068,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 self.do_line_residual_step(t2);
                 did_work = true;
             }
+        }
+
+        let seed_unspawned = if self.best_layouts().saturating_mul(16) < self.total_layouts {
+            self.step_count >= 10 && self.step_count % 8 == 2
+        } else {
+            self.step_count >= 24 && self.step_count % 24 == 0
+        };
+        if seed_unspawned {
+            self.try_seed_unspawned_root_play();
         }
 
         if self.step_count % 8 == 0 {
@@ -2234,6 +2246,22 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         base_pw: &[u16; 4],
         win_ws: &[([SuitMask; 4], [SuitMask; 4])],
     ) -> Option<(State, State, bool)> {
+        self.split_by_pv_divergence_pins(state, eval_st, base_pe, base_pw, win_ws, false)
+            .map(|(l, r, _)| (l, r, true))
+    }
+
+    fn split_by_pv_divergence_pins(
+        &mut self,
+        state: &State,
+        eval_st: &State,
+        base_pe: &[u16; 4],
+        base_pw: &[u16; 4],
+        win_ws: &[([SuitMask; 4], [SuitMask; 4])],
+        obey_hints: bool,
+    ) -> Option<(State, State, Vec<([u16; 4], [u16; 4])>)> {
+        if win_ws.len() < 2 {
+            return None;
+        }
         let (mut e0, mut w0) = win_ws[0];
         let (mut e1, mut w1) = win_ws[1..]
             .iter()
@@ -2244,43 +2272,117 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     .sum::<u32>()
             })?;
         let mut cur_sym = *eval_st;
-        for _ in 0..16 {
+        for _ in 0..48 {
             if cur_sym.tricks_ns >= self.target || cur_sym.remaining_tricks_ctx(self.ctx) == 0 {
                 break;
             }
             let cp = cur_sym.current_player();
             if cp.is_declarer_side() {
-                let sh = SharedState::from_state(&cur_sym, self.ctx);
-                self.dd_concrete.reset_search_limits(Some(50_000));
-                let (ok0, mv0, _) = self
-                    .dd_concrete
-                    .can_make_full(&sh.to_dd_state(e0, w0), self.target);
-                if self.dd_concrete.aborted() || !ok0 {
-                    break;
-                }
-                let dc = mv0?;
-                let next_sym = cur_sym.apply_move(self.ctx, dc)?;
-                let nsh = SharedState::from_state(&next_sym, self.ctx);
-                self.dd_concrete.reset_search_limits(Some(50_000));
-                let (ok1, _) = self
-                    .dd_concrete
-                    .can_make(&nsh.to_dd_state(e1, w1), self.target);
-                if self.dd_concrete.aborted() {
-                    break;
-                }
-                if !ok1 {
-                    let mut diffs: Vec<(u8, usize, u16, bool)> = Vec::new();
-                    for s in 0..4 {
-                        let mut m = (e0[s] ^ e1[s]) & state.floating[s] & next_sym.floating[s];
-                        while m != 0 {
-                            let r = 15 - m.leading_zeros() as u8;
-                            let bit = 1u16 << r;
-                            m ^= bit;
-                            diffs.push((r, s, bit, (e0[s] & bit) != 0));
-                        }
+                let hinted = if obey_hints {
+                    self.solver
+                        .probe_strategy_hint(&cur_sym, self.ctx.trump)
+                        .filter(|&hc| cur_sym.apply_move(self.ctx, hc).is_some())
+                } else {
+                    None
+                };
+                let dc = if let Some(hc) = hinted {
+                    hc
+                } else {
+                    let sh = SharedState::from_state(&cur_sym, self.ctx);
+                    self.dd_concrete.reset_search_limits(Some(50_000));
+                    let (ok0, mv0, _) = self
+                        .dd_concrete
+                        .can_make_full(&sh.to_dd_state(e0, w0), self.target);
+                    if self.dd_concrete.aborted() || !ok0 {
+                        break;
                     }
-                    diffs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-                    let make_pair = |s: usize, bit: u16, win_in_e: bool| {
+                    mv0?
+                };
+                let next_sym = cur_sym.apply_move(self.ctx, dc)?;
+                if hinted.is_none() {
+                    let nsh = SharedState::from_state(&next_sym, self.ctx);
+                    self.dd_concrete.reset_search_limits(Some(50_000));
+                    let (ok1, _) = self
+                        .dd_concrete
+                        .can_make(&nsh.to_dd_state(e1, w1), self.target);
+                    if self.dd_concrete.aborted() {
+                        break;
+                    }
+                    if !ok1 {
+                        let mut diffs: Vec<(u8, usize, u16, bool)> = Vec::new();
+                        for s in 0..4 {
+                            let mut m = (e0[s] ^ e1[s]) & state.floating[s] & next_sym.floating[s];
+                            while m != 0 {
+                                let r = 15 - m.leading_zeros() as u8;
+                                let bit = 1u16 << r;
+                                m ^= bit;
+                                diffs.push((r, s, bit, (e0[s] & bit) != 0));
+                            }
+                        }
+                        diffs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                        let mut split_choice: Option<(usize, u16, bool)> = None;
+                        let mut pins: Vec<([u16; 4], [u16; 4])> = Vec::new();
+                        let make_pin = |s: usize, bit: u16, in_e: bool| {
+                            let (mut pe, mut pw) = (*base_pe, *base_pw);
+                            if in_e {
+                                pe[s] |= bit;
+                            } else {
+                                pw[s] |= bit;
+                            }
+                            (pe, pw)
+                        };
+                        // 1. Disjunctive `LOSS -> WIN` flips on `w1` (exposes standalone 1-pin rescues).
+                        for &(_, s, bit, in_e0) in &diffs {
+                            let Some((eb, wb)) =
+                                swap_floating_card(e1, w1, next_sym.floating[s], s, bit, !in_e0)
+                            else {
+                                continue;
+                            };
+                            self.dd_concrete.reset_search_limits(Some(50_000));
+                            let (okb, _) = self
+                                .dd_concrete
+                                .can_make(&nsh.to_dd_state(eb, wb), self.target);
+                            if !self.dd_concrete.aborted() && okb {
+                                if split_choice.is_none() {
+                                    split_choice = Some((s, bit, in_e0));
+                                }
+                                let p = make_pin(s, bit, in_e0);
+                                if !pins.contains(&p) {
+                                    pins.push(p);
+                                    if pins.len() >= 4 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        // 2. Conjunctive `WIN -> LOSS` flips on `w0`.
+                        if pins.len() < 4 {
+                            for &(_, s, bit, in_e0) in &diffs {
+                                let p = make_pin(s, bit, in_e0);
+                                if pins.contains(&p) {
+                                    continue;
+                                }
+                                let Some((ea, wa)) =
+                                    swap_floating_card(e0, w0, next_sym.floating[s], s, bit, in_e0)
+                                else {
+                                    continue;
+                                };
+                                self.dd_concrete.reset_search_limits(Some(50_000));
+                                let (oka, _) = self
+                                    .dd_concrete
+                                    .can_make(&nsh.to_dd_state(ea, wa), self.target);
+                                if !self.dd_concrete.aborted() && !oka {
+                                    if split_choice.is_none() {
+                                        split_choice = Some((s, bit, in_e0));
+                                    }
+                                    pins.push(p);
+                                    if pins.len() >= 4 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let (s, bit, win_in_e) = split_choice?;
                         let (mut pe_l, mut pw_r) = (*base_pe, *base_pw);
                         pe_l[s] |= bit;
                         pw_r[s] |= bit;
@@ -2298,68 +2400,58 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             base_pe,
                             &pw_r,
                         )?;
-                        Some(if win_in_e {
-                            (est, wst, true)
+                        return Some(if win_in_e {
+                            (est, wst, pins)
                         } else {
-                            (wst, est, true)
-                        })
-                    };
-                    // 1. Conjunctive flip on `w0` (`WIN -> LOSS` after `dc`).
-                    for &(_, s, bit, in_e0) in &diffs {
-                        let Some((ea, wa)) =
-                            swap_floating_card(e0, w0, next_sym.floating[s], s, bit, in_e0)
-                        else {
-                            continue;
-                        };
-                        self.dd_concrete.reset_search_limits(Some(50_000));
-                        let (oka, _) = self
-                            .dd_concrete
-                            .can_make(&nsh.to_dd_state(ea, wa), self.target);
-                        if !self.dd_concrete.aborted() && !oka {
-                            if let Some(p) = make_pair(s, bit, in_e0) {
-                                return Some(p);
-                            }
-                        }
+                            (wst, est, pins)
+                        });
                     }
-                    // 2. Dual disjunctive flip on `w1` (`LOSS -> WIN` after `dc`).
-                    for &(_, s, bit, in_e0) in &diffs {
-                        let Some((eb, wb)) =
-                            swap_floating_card(e1, w1, next_sym.floating[s], s, bit, !in_e0)
-                        else {
-                            continue;
-                        };
-                        self.dd_concrete.reset_search_limits(Some(50_000));
-                        let (okb, _) = self
-                            .dd_concrete
-                            .can_make(&nsh.to_dd_state(eb, wb), self.target);
-                        if !self.dd_concrete.aborted() && okb {
-                            if let Some(p) = make_pair(s, bit, in_e0) {
-                                return Some(p);
-                            }
-                        }
-                    }
-                    break;
                 }
                 cur_sym = next_sym;
             } else {
-                let (h0, h1) = if cp == crate::types::Player::East {
-                    (&mut e0, &mut e1)
+                let is_east = cp == crate::types::Player::East;
+                let (h0, o0, h1, o1) = if is_east {
+                    (&mut e0, &mut w0, &mut e1, &mut w1)
                 } else {
-                    (&mut w0, &mut w1)
+                    (&mut w0, &mut e0, &mut w1, &mut e1)
                 };
+                let _ = o0;
                 let cs = if cur_sym.trick_len > 0 {
                     let ls = cur_sym.trick_cards[0].suit_idx();
                     if h0[ls] != 0 && h1[ls] != 0 {
-                        (h0[ls] & h1[ls] != 0).then_some(ls)
+                        Some(ls)
                     } else if h0[ls] == 0 && h1[ls] == 0 {
-                        (0..4).find(|&s| (h0[s] & h1[s]) != 0)
+                        (0..4)
+                            .find(|&s| (h0[s] & h1[s]) != 0)
+                            .or_else(|| (0..4).find(|&s| h0[s] != 0 && h1[s] != 0))
                     } else {
                         None
                     }
                 } else {
-                    (0..4).find(|&s| (h0[s] & h1[s]) != 0)
+                    (0..4)
+                        .find(|&s| (h0[s] & h1[s]) != 0)
+                        .or_else(|| (0..4).find(|&s| h0[s] != 0 && h1[s] != 0))
                 }?;
-                let r = (h0[cs] & h1[cs]).trailing_zeros() as u8;
+                let shared_m = h0[cs] & h1[cs];
+                let r = if shared_m != 0 {
+                    shared_m.trailing_zeros() as u8
+                } else {
+                    // Disjoint extremes (e.g. `low-to-East` vs `high-to-East`): align a floating
+                    // low spot card `r0` from `o1[cs]` with `h1[cs]`'s lowest floating card `r1`,
+                    // preserving suit lengths and every high honor in `(e1, w1)`.
+                    let fl = cur_sym.floating[cs];
+                    let m0 = h0[cs] & o1[cs] & fl;
+                    let m1 = h1[cs] & fl;
+                    if m0 == 0 || m1 == 0 {
+                        return None;
+                    }
+                    let r0 = m0.trailing_zeros() as u8;
+                    let r1 = m1.trailing_zeros() as u8;
+                    let swap = (1u16 << r0) | (1u16 << r1);
+                    h1[cs] ^= swap;
+                    o1[cs] ^= swap;
+                    r0
+                };
                 let bit = 1u16 << r;
                 let card = Card::new(crate::types::Suit::from_usize(cs), r);
                 cur_sym = cur_sym.apply_move(self.ctx, card)?;
@@ -2580,10 +2672,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             explicit_pins_relative_to_root(&st, &self.root, self.ctx);
                         spe == [0; 4] && spw == [0; 4]
                     };
-                if is_unpinned_bootstrap {
-                    // Only pass a single winning witness here so truly 100%-unpinned-cold shapes
-                    // (every 1-card flip still wins DD) go straight to `can_make(&st)`, while any
-                    // shape with a 1-card DD-losing flip splits immediately without wasting nodes.
+                if self.lines.is_empty() && n_sh == 1 {
+                    // Counterfactual soundness: if flipping any single floating card in `win_ws[0]`
+                    // loses DD, `st` contains a DD-dead layout and CANNOT be 100% SD-winnable —
+                    // split immediately (~0.5ms) instead of running a doomed 1M-node solve. Passing
+                    // `&win_ws[..1]` skips PV-divergence splits so truly 100%-SD-cold shapes go
+                    // straight to `can_make(&st)`.
                     if let Some((win_c, lose_c, true)) =
                         self.split_region_causal(&st, None, &win_ws[..1], None)
                     {
@@ -2599,6 +2693,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
                 let pre_b = if is_unpinned_bootstrap {
                     item.budget.max(1_200_000)
+                } else if self.lines.is_empty() && item.budget == self.cfg.initial_dd_win_budget {
+                    // Fast first-line bootstrap on pinned single-shape regions: certify fast 1/2-pin
+                    // seeds in ~50ms and split slow multi-way junctions causally without burning 1M
+                    // nodes per intermediate split (unsplittable regions still escalate 2× to ∞).
+                    self.cfg.initial_leaf_budget.max(250_000).min(item.budget)
                 } else {
                     item.budget
                 };
@@ -2682,6 +2781,440 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
         }
         self.push_global_item(1, w, item.budget.saturating_mul(2).min(u64::MAX / 2), st);
+    }
+
+    /// Anytime root-play coverage: periodically picks the least-explored legal root move not yet
+    /// represented in `lines`, drills down causally on a top live shape, and spawns its line if a
+    /// seed certifies within the escalating budget (doubling on revisit so no lead is ever starved).
+    fn try_seed_unspawned_root_play(&mut self) -> bool {
+        if !self.root.current_player().is_declarer_side() {
+            return false;
+        }
+        let mut root_plays: Vec<Card> = Vec::new();
+        self.root.legal_moves_equiv(self.ctx, &mut root_plays);
+        let mut chosen: Option<(Card, u64)> = None;
+        for c in root_plays {
+            if self
+                .lines
+                .iter()
+                .any(|l| l.combo.leads.first().copied() == Some(c))
+            {
+                continue;
+            }
+            let prev = self.unspawned_lead_budgets.get(&c).copied().unwrap_or(0);
+            if chosen.is_none_or(|(_, best_p)| prev < best_p) {
+                chosen = Some((c, prev));
+            }
+        }
+        let Some((lead, prev_b)) = chosen else {
+            return false;
+        };
+        let base_b = self.cfg.initial_leaf_budget.max(300_000);
+        let budget = if prev_b == 0 {
+            base_b
+        } else {
+            prev_b.saturating_mul(2).min(u64::MAX / 2)
+        };
+        self.unspawned_lead_budgets.insert(lead, budget);
+
+        // Pick up to 4 heaviest non-dead root shapes and locate one with a DD-winning layout for `lead`.
+        let mut top_shapes: Vec<(u128, usize)> = Vec::new();
+        for sidx in self.root.valid_shapes.iter_ones() {
+            if self.dead_shapes.contains(sidx) {
+                continue;
+            }
+            let mut single = self.root;
+            single.valid_shapes = ShapeSet::EMPTY;
+            single.valid_shapes.set(sidx);
+            let sw = count_layouts(&single, self.ctx);
+            if sw > 0 {
+                top_shapes.push((sw, sidx));
+            }
+        }
+        top_shapes.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut start: Option<(State, Vec<([SuitMask; 4], [SuitMask; 4])>, Option<([SuitMask; 4], [SuitMask; 4])>)> =
+            None;
+        for &(_, sidx) in top_shapes.iter().take(4) {
+            let mut single = self.root;
+            single.valid_shapes = ShapeSet::EMPTY;
+            single.valid_shapes.set(sidx);
+            let Some(after) = single.apply_move(self.ctx, lead) else {
+                continue;
+            };
+            let (wins, loss) = self.sample_lead_witnesses(&after);
+            if !wins.is_empty() {
+                start = Some((single, wins, loss));
+                break;
+            }
+        }
+        let Some((mut cur_st, mut cur_wins, mut cur_loss)) = start else {
+            return false;
+        };
+
+        let max_depth = 3usize.saturating_add((budget / 500_000).min(24) as usize);
+        for depth in 0..=max_depth {
+            if cur_loss.is_none() {
+                if let Some(after) = cur_st.apply_move(self.ctx, lead) {
+                    self.solver.clear_hint_tt();
+                    self.solver.reset_search_limits(Some(budget));
+                    let (ok, _) = self.solver.can_make(&after, self.ctx, self.target);
+                    if !self.solver.aborted() && ok {
+                        let gen = self.unpin_seed(cur_st, Some(lead), budget.min(300_000));
+                        self.spawn_line(gen, vec![lead]);
+                        return true;
+                    }
+                }
+            }
+            if depth == max_depth {
+                break;
+            }
+            let Some((win_c, _, _)) =
+                self.split_region_causal(&cur_st, Some(lead), &cur_wins, cur_loss)
+            else {
+                break;
+            };
+            let Some(wc_after) = win_c.apply_move(self.ctx, lead) else {
+                break;
+            };
+            let (wins, loss) = self.sample_lead_witnesses(&wc_after);
+            if wins.is_empty() {
+                break;
+            }
+            cur_st = win_c;
+            cur_wins = wins;
+            cur_loss = loss;
+        }
+        false
+    }
+
+    fn sample_lead_witnesses(
+        &mut self,
+        after: &State,
+    ) -> (
+        Vec<([SuitMask; 4], [SuitMask; 4])>,
+        Option<([SuitMask; 4], [SuitMask; 4])>,
+    ) {
+        let sh = SharedState::from_state(after, self.ctx);
+        let mut ws = extract_up_to_two_witnesses(after, self.ctx);
+        let mut wins = Vec::new();
+        let mut loss = None;
+        for &(ew, ww) in &ws {
+            self.dd_concrete.reset_search_limits(Some(60_000));
+            let (ok, _) = self.dd_concrete.can_make(&sh.to_dd_state(ew, ww), self.target);
+            if !self.dd_concrete.aborted() {
+                if ok {
+                    wins.push((ew, ww));
+                } else if loss.is_none() {
+                    loss = Some((ew, ww));
+                }
+            }
+        }
+        if wins.is_empty() {
+            if let Some(hi) = high_to_east_witness(after, self.ctx) {
+                if !ws.contains(&hi) {
+                    ws.push(hi);
+                    self.dd_concrete.reset_search_limits(Some(60_000));
+                    let (ok, _) =
+                        self.dd_concrete.can_make(&sh.to_dd_state(hi.0, hi.1), self.target);
+                    if !self.dd_concrete.aborted() && ok {
+                        wins.push(hi);
+                    }
+                }
+            }
+        } else if loss.is_none() {
+            for cw in self.extract_covering_witnesses(after) {
+                if ws.contains(&cw) {
+                    continue;
+                }
+                self.dd_concrete.reset_search_limits(Some(60_000));
+                let (ok, _) =
+                    self.dd_concrete.can_make(&sh.to_dd_state(cw.0, cw.1), self.target);
+                if !self.dd_concrete.aborted() {
+                    if ok {
+                        if wins.len() < 4 {
+                            wins.push(cw);
+                        }
+                    } else {
+                        loss = Some(cw);
+                        break;
+                    }
+                }
+            }
+        }
+        (wins, loss)
+    }
+
+    /// Evaluates whether a concrete defender layout `(ew, ww)` of `cur_sym` wins when declarer
+    /// obeys every committed move in `self.solver`'s current `hint_tt` and plays freely (DD) only
+    /// after leaving the committed hint tree. Used strictly for heuristic causal pin discovery.
+    fn concrete_makes_under_hints(
+        &mut self,
+        cur_sym: &State,
+        ew: [SuitMask; 4],
+        ww: [SuitMask; 4],
+        depth: u8,
+        nodes: &mut u32,
+    ) -> Option<bool> {
+        if cur_sym.tricks_ns >= self.target {
+            return Some(true);
+        }
+        let rem = cur_sym.remaining_tricks_ctx(self.ctx);
+        if rem == 0 || cur_sym.tricks_ns + rem < self.target {
+            return Some(false);
+        }
+        if *nodes >= 36 {
+            return None;
+        }
+        *nodes += 1;
+
+        let cp = cur_sym.current_player();
+        if cp.is_declarer_side() {
+            if let Some(hc) = self.solver.probe_strategy_hint(cur_sym, self.ctx.trump) {
+                if let Some(next_sym) = cur_sym.apply_move(self.ctx, hc) {
+                    return self.concrete_makes_under_hints(&next_sym, ew, ww, depth + 1, nodes);
+                }
+            }
+            let sh = SharedState::from_state(cur_sym, self.ctx);
+            self.dd_concrete.reset_search_limits(Some(50_000));
+            let (ok, _) = self.dd_concrete.can_make(&sh.to_dd_state(ew, ww), self.target);
+            return (!self.dd_concrete.aborted()).then_some(ok);
+        }
+
+        let sh = SharedState::from_state(cur_sym, self.ctx);
+        self.dd_concrete.reset_search_limits(Some(50_000));
+        let (dd_ok, dd_mv, _) = self
+            .dd_concrete
+            .can_make_full(&sh.to_dd_state(ew, ww), self.target);
+        if self.dd_concrete.aborted() {
+            return None;
+        }
+        if !dd_ok {
+            return Some(false);
+        }
+        let is_east = cp == crate::types::Player::East;
+        let step_def = |c: Card| -> (Option<State>, [SuitMask; 4], [SuitMask; 4]) {
+            let (mut ne, mut nw) = (ew, ww);
+            let s = c.suit_idx();
+            let bit = 1u16 << c.rank();
+            if is_east {
+                ne[s] &= !bit;
+            } else {
+                nw[s] &= !bit;
+            }
+            (cur_sym.apply_move(self.ctx, c), ne, nw)
+        };
+        if depth >= 5 || *nodes >= 24 {
+            let dc = dd_mv?;
+            let (next_opt, ne, nw) = step_def(dc);
+            let next_sym = next_opt?;
+            return self.concrete_makes_under_hints(&next_sym, ne, nw, depth + 1, nodes);
+        }
+
+        let hand = if is_east { ew } else { ww };
+        let other = if is_east { ww } else { ew };
+        let mut cands: Vec<Card> = Vec::with_capacity(8);
+        if let Some(dc) = dd_mv {
+            cands.push(dc);
+        }
+        let suit_range = if cur_sym.trick_len > 0 {
+            let ls = cur_sym.trick_cards[0].suit_idx();
+            if hand[ls] != 0 { ls..ls + 1 } else { 0..4 }
+        } else {
+            0..4
+        };
+        for s in suit_range {
+            let h = hand[s];
+            if h == 0 {
+                continue;
+            }
+            let others_live = cur_sym.ns_cards[0][s] | cur_sym.ns_cards[1][s] | other[s];
+            let mut m = h;
+            let mut prev_r: Option<u8> = None;
+            while m != 0 {
+                let r = m.trailing_zeros() as u8;
+                let bit = 1u16 << r;
+                m ^= bit;
+                let same_run = prev_r.is_some_and(|pr| {
+                    let between = bit.wrapping_sub(1) & !((1u16 << (pr + 1)).wrapping_sub(1));
+                    (others_live & between) == 0
+                });
+                prev_r = Some(r);
+                if !same_run {
+                    let c = Card::new(crate::types::Suit::ALL[s], r);
+                    if !cands.contains(&c) {
+                        cands.push(c);
+                    }
+                }
+            }
+        }
+        let mut saw_abort = false;
+        for c in cands {
+            let (Some(next_sym), ne, nw) = step_def(c) else {
+                continue;
+            };
+            match self.concrete_makes_under_hints(&next_sym, ne, nw, depth + 1, nodes) {
+                Some(false) => return Some(false),
+                Some(true) => {}
+                None => saw_abort = true,
+            }
+        }
+        if saw_abort { None } else { Some(true) }
+    }
+
+    /// Strategy-conditioned counterfactual split for a residual region `r_st` where unconstrained
+    /// DD cannot separate the line-compatible slice (e.g. `r_st` is DD-live via an incompatible
+    /// line, yet a subset `W:♦K ∨ W:♦Q` or `E:♣A` or `E:♦K` merges cleanly into `lines[idx]`).
+    /// Finds a witness pair `(w_ok, w_bad)` that splits under `lines[idx]`'s current `hint_tt`,
+    /// tests both `WIN -> LOSS` and `LOSS -> WIN` single-card flips, and returns `(win_c, lose_c,
+    /// discovered_pins)` for immediate standalone-1-pin promotion and sweep.
+    fn split_region_strategy_causal(
+        &mut self,
+        idx: usize,
+        r_st: &State,
+        r_after: &State,
+        seed_ws: &[([SuitMask; 4], [SuitMask; 4])],
+        sweep_b: u64,
+    ) -> Option<(State, State, Vec<([u16; 4], [u16; 4])>)> {
+        if r_st.valid_shapes.iter_ones().count() != 1 || self.lines[idx].hint_overlay.is_empty() {
+            return None;
+        }
+        let mut pool: Vec<([SuitMask; 4], [SuitMask; 4])> = Vec::with_capacity(12);
+        for &w in seed_ws.iter().take(4) {
+            if !pool.contains(&w) {
+                pool.push(w);
+            }
+        }
+        if let Some(hi) = high_to_east_witness(r_after, self.ctx) {
+            if !pool.contains(&hi) {
+                pool.push(hi);
+            }
+        }
+        for cw in self.extract_covering_witnesses(r_after) {
+            if !pool.contains(&cw) {
+                pool.push(cw);
+            }
+        }
+        let (base_pe, base_pw) = explicit_pins_relative_to_root(r_st, &self.root, self.ctx);
+        let mut ok_ws: Vec<([SuitMask; 4], [SuitMask; 4])> = Vec::with_capacity(4);
+        let mut w_bad: Option<([SuitMask; 4], [SuitMask; 4])> = None;
+        for (ew, ww) in pool {
+            let mut nodes = 0;
+            match self.concrete_makes_under_hints(r_after, ew, ww, 0, &mut nodes) {
+                Some(true) => {
+                    if ok_ws.len() < 4 {
+                        ok_ws.push((ew, ww));
+                    }
+                }
+                Some(false) if w_bad.is_none() => w_bad = Some((ew, ww)),
+                _ => {}
+            }
+            if !ok_ws.is_empty() && w_bad.is_some() {
+                break;
+            }
+        }
+        let &(e_ok, w_ok_h) = ok_ws.first()?;
+        let Some((e_bad, w_bad_h)) = w_bad else {
+            // Every sampled witness succeeded when leaving `hint_tt` via free DD (e.g. a multi-way
+            // off-hint disjunction `E:♦Q ∨ W:♥K` or `W:♦K ∨ W:♦Q`): isolate the causal off-hint
+            // card where `ok_ws[0]`'s continuation diverges from an antipodal witness in `ok_ws`.
+            return self.split_by_pv_divergence_pins(
+                r_st, r_after, &base_pe, &base_pw, &ok_ws, true,
+            );
+        };
+        let mut diffs: Vec<(u8, usize, u16, bool)> = Vec::new();
+        for s in 0..4 {
+            let mut m = (e_ok[s] ^ e_bad[s]) & r_st.floating[s] & r_after.floating[s];
+            while m != 0 {
+                let r = 15 - m.leading_zeros() as u8;
+                let bit = 1u16 << r;
+                m ^= bit;
+                diffs.push((r, s, bit, (e_ok[s] & bit) != 0));
+            }
+        }
+        diffs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+
+        let mut split_choice: Option<(usize, u16, bool)> = None;
+        let mut pins: Vec<([u16; 4], [u16; 4])> = Vec::new();
+        let make_pin = |s: usize, bit: u16, in_e: bool| {
+            let (mut pe, mut pw) = (base_pe, base_pw);
+            if in_e {
+                pe[s] |= bit;
+            } else {
+                pw[s] |= bit;
+            }
+            (pe, pw)
+        };
+
+        // 1. Disjunctive `LOSS -> WIN` flips on `w_bad` (directly isolates single-card rescues `B`
+        //    in `A ∨ B`, e.g. `E:♣A`, `E:♦Q`, `E:♦A`, `E:♦K`, `W:♦Q`, `W:♦K`).
+        for &(_, s, bit, in_e_ok) in &diffs {
+            let Some((eb, wb)) =
+                swap_floating_card(e_bad, w_bad_h, r_after.floating[s], s, bit, !in_e_ok)
+            else {
+                continue;
+            };
+            let mut nodes = 0;
+            if self.concrete_makes_under_hints(r_after, eb, wb, 0, &mut nodes) == Some(true) {
+                if split_choice.is_none() {
+                    split_choice = Some((s, bit, in_e_ok));
+                }
+                let p = make_pin(s, bit, in_e_ok);
+                if !pins.contains(&p)
+                    && !self.lines[idx]
+                        .swept_pins
+                        .get(&p)
+                        .is_some_and(|&pb| pb >= sweep_b)
+                {
+                    pins.push(p);
+                    if pins.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        // 2. Conjunctive `WIN -> LOSS` flips on `w_ok` (also exposes `W:♦K` & `W:♦Q` when `w_ok`
+        //    holds `W:♦KQ` and losing either card crosses into a narrow old hint branch).
+        if pins.len() < 4 {
+            for &(_, s, bit, in_e_ok) in &diffs {
+                let p = make_pin(s, bit, in_e_ok);
+                if pins.contains(&p) {
+                    continue;
+                }
+                let Some((ea, wa)) =
+                    swap_floating_card(e_ok, w_ok_h, r_after.floating[s], s, bit, in_e_ok)
+                else {
+                    continue;
+                };
+                let mut nodes = 0;
+                if self.concrete_makes_under_hints(r_after, ea, wa, 0, &mut nodes) == Some(false) {
+                    if split_choice.is_none() {
+                        split_choice = Some((s, bit, in_e_ok));
+                    }
+                    if !self.lines[idx]
+                        .swept_pins
+                        .get(&p)
+                        .is_some_and(|&pb| pb >= sweep_b)
+                    {
+                        pins.push(p);
+                        if pins.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let (s, bit, win_in_e) = split_choice?;
+        let (mut pe_e, mut pw_w) = (base_pe, base_pw);
+        pe_e[s] |= bit;
+        pw_w[s] |= bit;
+        let est =
+            build_state_with_explicit_pins(&self.root, self.ctx, r_st.valid_shapes, &pe_e, &base_pw)?;
+        let wst =
+            build_state_with_explicit_pins(&self.root, self.ctx, r_st.valid_shapes, &base_pe, &pw_w)?;
+        let (win_c, lose_c) = if win_in_e { (est, wst) } else { (wst, est) };
+        Some((win_c, lose_c, pins))
     }
 
     /// Handles a newly proven individually SD-winnable block `seed_st` from `GlobalDdStep`:
@@ -3314,7 +3847,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let idx = self.lines.len();
         self.lines.push(line);
         self.solver.drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
-        let sweep_b = self.cfg.initial_leaf_budget.max(600_000);
+        let sweep_b = if conflict_parent.is_some() {
+            self.cfg.initial_leaf_budget.max(600_000)
+        } else {
+            self.cfg.initial_leaf_budget.max(350_000)
+        };
         self.sweep_pin_with_hints(idx, pe, pw, sweep_b, true, false, true);
         let seed_npins: u32 = pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum();
         // On a 2-pin conflict branch `a ∧ b` whose parent was narrowed via its anti-cell `¬a ∧ ¬b`,
@@ -3382,7 +3919,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
             }
         } else if (pe != [0; 4] || pw != [0; 4]) && count_layouts(&clean_seed, self.ctx) > 1 {
-            self.sweep_pin_with_hints(idx, [0; 4], [0; 4], sweep_b, false, false, true);
+            // Harvest hint-compatible unpinned shapes at spawn (~10ms); full unpinned joint
+            // warming runs on the incumbent via `try_resweep_line_active_pin`.
+            self.sweep_pin_with_hints(idx, [0; 4], [0; 4], sweep_b, false, false, false);
         }
         // E<->W defender symmetry: if a freshly spawned 1-pin line `(x in E)` has uncovered
         // complement `(x in W)` (e.g. two-way suit combination `♥J(W) ⊔ ♥J(E)` or either-side
@@ -3944,7 +4483,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             let warm_mult = if (!winners.is_empty()
                 && budget <= 800_000
                 && win_weight.saturating_mul(32) >= total_cand_weight)
-                || (run_seq && swept_n_pins >= 2 && budget <= 600_000)
+                || (run_seq
+                    && swept_n_pins >= 2
+                    && budget <= 600_000
+                    && !self.lines[idx].combo.states.is_empty())
             {
                 1
             } else if swept_n_pins >= 2 {
@@ -4320,6 +4862,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 &root_eff,
                 core0_upgrade_seed,
                 0,
+                core0_upgrade_w,
                 budget,
             ) {
                 return;
@@ -4878,8 +5421,19 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     None
                 }
             })
-        } else if swept_n_pins == 1 && budget >= 800_000 {
-            core0_upgrade_seed
+        } else if swept_n_pins == 1
+            && (budget >= 800_000 || (found_new_warm && rejected_w > merged_w.saturating_mul(8)))
+        {
+            core0_upgrade_seed.or_else(|| {
+                if found_new_warm && rejected_w > merged_w.saturating_mul(8) {
+                    rejected_winners
+                        .iter()
+                        .copied()
+                        .max_by_key(|s| count_layouts(s, self.ctx))
+                } else {
+                    None
+                }
+            })
         } else {
             None
         };
@@ -4892,6 +5446,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             &root_eff,
             upgrade_cand,
             merged_w,
+            rejected_w,
             budget,
         ) {
             return;
@@ -5559,8 +6114,27 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 // Otherwise re-queue at `tier = 1` with 2x budget so easier shapes get a fast
                 // first shot before hard shapes escalate!
                 let n_fl: u32 = r_st.floating.iter().map(|m| m.count_ones()).sum();
-                if let Some((win_child, lose_child, proved_mixed)) =
-                    self.split_region_causal(&r_st, Some(first_lead), &win_ws, loss_w)
+                let split_opt =
+                    self.split_region_causal(&r_st, Some(first_lead), &win_ws, loss_w);
+                if !split_opt.as_ref().is_some_and(|&(_, _, pm)| pm) {
+                    let sweep_b = item.budget.max(400_000);
+                    if let Some((win_c, lose_c, strat_pins)) = self.split_region_strategy_causal(
+                        idx, &r_st, &r_after, &win_ws, sweep_b,
+                    ) {
+                        let wl = count_layouts(&win_c, self.ctx);
+                        let wr = count_layouts(&lose_c, self.ctx);
+                        if wl > 0 && wr > 0 && wl + wr == w {
+                            let child_b = self.cfg.initial_leaf_budget.max(300_000);
+                            self.lines[idx].push_item(2, wl, child_b, win_c);
+                            self.lines[idx].push_item(1, wr, child_b, lose_c);
+                            self.sweep_pin_list_with_1pin_promotion(
+                                idx, first_lead, &r_st, strat_pins, sweep_b,
+                            );
+                            return;
+                        }
+                    }
+                }
+                if let Some((win_child, lose_child, proved_mixed)) = split_opt
                 {
                     if proved_mixed
                         || r_st.valid_shapes.iter_ones().count() > 1
@@ -5606,8 +6180,27 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
             let r_individually_ok = r_ok;
             if !r_ok {
-                if let Some((win_child, lose_child, proved_mixed)) =
-                    self.split_region_causal(&r_st, Some(first_lead), &win_ws, loss_w)
+                let split_opt =
+                    self.split_region_causal(&r_st, Some(first_lead), &win_ws, loss_w);
+                if !split_opt.as_ref().is_some_and(|&(_, _, pm)| pm) {
+                    let sweep_b = item.budget.max(400_000);
+                    if let Some((win_c, lose_c, strat_pins)) = self.split_region_strategy_causal(
+                        idx, &r_st, &r_after, &win_ws, sweep_b,
+                    ) {
+                        let wl = count_layouts(&win_c, self.ctx);
+                        let wr = count_layouts(&lose_c, self.ctx);
+                        if wl > 0 && wr > 0 && wl + wr == w {
+                            let child_b = self.cfg.initial_leaf_budget.max(300_000);
+                            self.lines[idx].push_item(2, wl, child_b, win_c);
+                            self.lines[idx].push_item(1, wr, child_b, lose_c);
+                            self.sweep_pin_list_with_1pin_promotion(
+                                idx, first_lead, &r_st, strat_pins, sweep_b,
+                            );
+                            return;
+                        }
+                    }
+                }
+                if let Some((win_child, lose_child, proved_mixed)) = split_opt
                 {
                     let wl = count_layouts(&win_child, self.ctx);
                     let wr = count_layouts(&lose_child, self.ctx);
@@ -5664,7 +6257,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 self.lines[idx]
                     .combo
                     .states
-                    .first()
+                    .iter()
+                    .max_by_key(|s| count_layouts(s, self.ctx))
                     .and_then(|s0| s0.apply_move(self.ctx, first_lead))
                     .map(|s0_after| {
                         let pair =
@@ -5743,6 +6337,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             r_st,
                             r_after,
                             w,
+                            w,
                             pair_b,
                             true,
                         )
@@ -5775,6 +6370,21 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         return;
                     }
                     let child_tier = self.probe_witness_merge_tier(idx, first_lead, &root_after, &r_after, win_w, item.budget);
+                    let sweep_b = item.budget.max(400_000);
+                    if let Some((win_c, lose_c, strat_pins)) = self.split_region_strategy_causal(
+                        idx, &r_st, &r_after, &win_ws, sweep_b,
+                    ) {
+                        let wl = count_layouts(&win_c, self.ctx);
+                        let wr = count_layouts(&lose_c, self.ctx);
+                        if wl > 0 && wr > 0 && wl + wr == w {
+                            self.lines[idx].push_item(2, wl, item.budget, win_c);
+                            self.lines[idx].push_item(child_tier, wr, item.budget, lose_c);
+                            self.sweep_pin_list_with_1pin_promotion(
+                                idx, first_lead, &r_st, strat_pins, sweep_b,
+                            );
+                            return;
+                        }
+                    }
                     if let Some((left, right, _)) = self.split_region_causal(&r_st, Some(first_lead), &win_ws, loss_w) {
                         let wl = count_layouts(&left, self.ctx);
                         let wr = count_layouts(&right, self.ctx);
@@ -5802,6 +6412,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             &root_after,
                             r_st,
                             r_after,
+                            w,
                             w,
                             pair_b,
                             true,
@@ -5848,6 +6459,21 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     if r_st.valid_shapes.iter_ones().count() > 1
                         || (n_fl > 16 && item.budget >= 1_000_000)
                     {
+                        let sweep_b = item.budget.max(400_000);
+                        if let Some((win_c, lose_c, strat_pins)) = self
+                            .split_region_strategy_causal(idx, &r_st, &r_after, &win_ws, sweep_b)
+                        {
+                            let wl = count_layouts(&win_c, self.ctx);
+                            let wr = count_layouts(&lose_c, self.ctx);
+                            if wl > 0 && wr > 0 && wl + wr == w {
+                                self.lines[idx].push_item(2, wl, item.budget, win_c);
+                                self.lines[idx].push_item(2, wr, item.budget, lose_c);
+                                self.sweep_pin_list_with_1pin_promotion(
+                                    idx, first_lead, &r_st, strat_pins, sweep_b,
+                                );
+                                return;
+                            }
+                        }
                         if let Some((left, right, _)) = self.split_region_causal(&r_st, Some(first_lead), &win_ws, loss_w)
                         {
                             let wl = count_layouts(&left, self.ctx);
@@ -5909,7 +6535,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         sweep_b: u64,
     ) {
         let max_pin_sweep = 2u32.saturating_add((sweep_b / 1_000_000) as u32);
-        let pre_spawn_lines = self.lines.len();
         let (c_pe, c_pw) = explicit_pins_relative_to_root(win_child, &self.root, self.ctx);
         let c_npins: u32 = c_pe.iter().chain(c_pw.iter()).map(|m| m.count_ones()).sum();
         let mut pins: Vec<([u16; 4], [u16; 4])> = Vec::new();
@@ -5934,6 +6559,27 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
             }
         }
+        self.sweep_pin_list_with_1pin_promotion(idx, first_lead, r_st, pins, sweep_b);
+    }
+
+    fn sweep_pin_list_with_1pin_promotion(
+        &mut self,
+        idx: usize,
+        first_lead: Card,
+        r_st: &State,
+        mut pins: Vec<([u16; 4], [u16; 4])>,
+        sweep_b: u64,
+    ) {
+        let max_pin_sweep = 2u32.saturating_add((sweep_b / 1_000_000) as u32);
+        pins.retain(|&(pe, pw)| {
+            pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum::<u32>() <= max_pin_sweep
+        });
+        if pins.is_empty() {
+            return;
+        }
+        let pre_spawn_lines = self.lines.len();
+        let (r_pe, r_pw) = explicit_pins_relative_to_root(r_st, &self.root, self.ctx);
+        let r_npins: u32 = r_pe.iter().chain(r_pw.iter()).map(|m| m.count_ones()).sum();
         // Disjunctive standalone 1-pin promotion: when splitting a residual `r_st` that already
         // carries context pins `(r_pe, r_pw)` (from subtracting prior clauses like `[E:Q]`), test
         // whether each newly discovered single-card delta `(add_pe, add_pw)` is DD-sufficient on
@@ -6069,6 +6715,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         root_eff: &State,
         seed: Option<State>,
         merged_w: u128,
+        rejected_w: u128,
         budget: u64,
     ) -> bool {
         if !(1..=2).contains(&swept_n_pins) || !self.lines[idx].forbidden.is_empty() {
@@ -6081,7 +6728,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             subtract_combo_from_state(&self.root, self.ctx, &u_seed, &self.lines[idx].combo)
                 .into_iter()
                 .map(|p| (count_layouts(&p, self.ctx), p))
-                .filter(|&(w, _)| w > 1 && w > merged_w.saturating_mul(4))
+                .filter(|&(w, _)| {
+                    w > 1 && w.max(rejected_w) > merged_w.saturating_mul(4)
+                })
                 .max_by_key(|&(w, _)| w)
         else {
             return false;
@@ -6090,7 +6739,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             return false;
         };
         let pre_up = self.lines[idx].lb();
-        if !self.try_monotone_sliver_upgrade(idx, c0, root_eff, u_piece, ua, uw, budget, false) {
+        if !self.try_monotone_sliver_upgrade(
+            idx,
+            c0,
+            root_eff,
+            u_piece,
+            ua,
+            uw,
+            rejected_w,
+            budget,
+            false,
+        ) {
             return false;
         }
         let gained = self.lines[idx].lb().saturating_sub(pre_up);
@@ -6117,16 +6776,23 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         r_st: State,
         r_after: State,
         r_w: u128,
+        projected_gain: u128,
         budget: u64,
         sweep_after: bool,
     ) -> bool {
         if r_w <= 1 || self.lines[idx].combo.states.is_empty() {
             return false;
         }
-        let s0 = self.lines[idx].combo.states[0];
-        if s0.valid_shapes.count_ones() <= 1 {
+        let Some(s0) = self.lines[idx]
+            .combo
+            .states
+            .iter()
+            .copied()
+            .filter(|s| s.valid_shapes.count_ones() > 1)
+            .max_by_key(|s| count_layouts(s, self.ctx))
+        else {
             return false;
-        }
+        };
         let (s0_pe, s0_pw) = explicit_pins_relative_to_root(&s0, &self.root, self.ctx);
         let Some((_, core0_after)) = s0
             .valid_shapes
@@ -6163,7 +6829,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let max_drop = if self.lines[idx].has_vc_unmergeable {
             0
         } else {
-            (old_lb / 32).max(r_w)
+            (old_lb / 32).max(r_w).max(projected_gain)
         };
         let shape_b = (warm_b / 3).max(160_000);
         let mut kept_root: Vec<State> = Vec::with_capacity(old_states.len() + 8);
@@ -6815,7 +7481,7 @@ mod tests {
         let cand_after = cand.apply_move(&ctx, c0).unwrap();
         wl.lines[0].has_vc_unmergeable = true;
         assert!(!wl.try_monotone_sliver_upgrade(
-            0, c0, &root_after, cand, cand_after, cand_w, 400_000, false,
+            0, c0, &root_after, cand, cand_after, cand_w, cand_w, 400_000, false,
         ));
         assert_eq!(wl.lines[0].lb(), old_lb);
         assert_eq!(wl.lines[0].ub(), old_ub);
@@ -6825,7 +7491,7 @@ mod tests {
         // exact, and maintains a single universal zero-fusion strategy.
         wl.lines[0].has_vc_unmergeable = false;
         assert!(wl.try_monotone_sliver_upgrade(
-            0, c0, &root_after, cand, cand_after, cand_w, 400_000, false,
+            0, c0, &root_after, cand, cand_after, cand_w, cand_w, 400_000, false,
         ));
         assert!(wl.lines[0].lb() > old_lb);
         assert_eq!(wl.lines[0].ub(), old_ub);
@@ -6863,6 +7529,71 @@ mod tests {
                 prev_ub = l0.ub();
             }
             prev_lb = wl.best_layouts();
+        }
+    }
+
+    #[test]
+    fn strategy_causal_split_and_midtrick_root_exact_zero_fusion() {
+        // Mid-trick T1.2 (`trick_len == 1`) deal combining a disjunctive rescue (`E:♣Q ∨ W:♦K`)
+        // with multiple legal dummy plays: verify strict LB/UB monotonicity, exact disjoint state
+        // sum, and zero strategy fusion against a fresh exact solver + `solve_exact_sd`.
+        let n = parse_hand("A.AQ.J6.K").unwrap();
+        let s = parse_hand("K.K2.A5.J").unwrap();
+        let mut opp = [0u16; 4];
+        opp[0] = parse_hand("Q98...").unwrap()[0];
+        opp[1] = parse_hand(".J9..").unwrap()[1];
+        opp[2] = parse_hand("..KQ8.").unwrap()[2];
+        opp[3] = parse_hand("...AQT9").unwrap()[3];
+        let (ctx, mut root) = RootContext::build(&DealProblem {
+            north: n,
+            south: s,
+            opp_cards: opp,
+            trump: None,
+            lead: Player::West,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        })
+        .unwrap();
+        root = root.apply_move(&ctx, Card::parse("D8").unwrap()).unwrap();
+        let mut wl = WorklistSymbolicSuitPlay::new(
+            &root,
+            &ctx,
+            5,
+            AnytimeSuitPlayConfig::default(),
+        );
+        let mut prev_lb = 0u128;
+        let mut prev_dead = 0u128;
+        for _ in 0..80 {
+            if !wl.step() {
+                break;
+            }
+            assert!(wl.best_layouts() >= prev_lb);
+            assert!(wl.dd_dead_layouts() >= prev_dead);
+            prev_lb = wl.best_layouts();
+            prev_dead = wl.dd_dead_layouts();
+        }
+        assert!(wl.best_layouts() > 0);
+        let mut verify = Solver::new(SolveConfig {
+            use_quick_tricks: false,
+            use_dd_upper_bound: false,
+            ..SolveConfig::default()
+        });
+        for line in &wl.lines {
+            let c0 = line.combo.leads[0];
+            let sum_w: u128 = line.combo.states.iter().map(|st| count_layouts(st, &ctx)).sum();
+            assert_eq!(sum_w, line.lb());
+            let after: Vec<State> = line
+                .combo
+                .states
+                .iter()
+                .map(|st| st.apply_move(&ctx, c0).unwrap())
+                .collect();
+            assert_eq!(
+                can_make_union(&after, &ctx, 5, &mut verify, 2_000_000),
+                Some(true),
+                "lead {c0} line must be backed by a single zero-fusion strategy"
+            );
         }
     }
 }
