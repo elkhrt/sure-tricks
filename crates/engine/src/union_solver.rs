@@ -1032,8 +1032,6 @@ impl LockedHintSet {
 trait HintWalkPolicy {
     fn memo_get(&self, key: &HintCheckKey) -> Option<bool>;
     fn memo_put(&mut self, key: HintCheckKey, val: bool, reversible_only: bool);
-    /// Whether forced singleton declarer follow in led suit should store into `memo`.
-    const MEMO_SINGLETON_DECL: bool;
     fn step_declarer(
         &mut self,
         st: &State,
@@ -1075,26 +1073,30 @@ fn walk_strict_state<P: HintWalkPolicy>(
         }
         mkey = Some(k);
     }
-    if st.trick_len == 0
-        && st.lead.is_declarer_side()
-        && rem >= 2
-        && need_rem == rem
-        && crate::solver::declarer_must_lose_first_trick(st, ctx).is_some()
-    {
-        if let Some(k) = mkey {
-            policy.memo_put(k, false, false);
+    if st.trick_len == 0 && rem >= 2 {
+        if st.lead.is_declarer_side() {
+            if need_rem == rem && crate::solver::declarer_must_lose_first_trick(st, ctx).is_some() {
+                if let Some(k) = mkey {
+                    policy.memo_put(k, false, false);
+                }
+                return false;
+            }
+        } else {
+            let need_ew = rem - need_rem + 1;
+            if crate::quick_tricks::quick_tricks_ew_makes(st, ctx, need_ew).is_some() {
+                if let Some(k) = mkey {
+                    policy.memo_put(k, false, false);
+                }
+                return false;
+            }
         }
-        return false;
-    }
-    // Sound public-hull quick-tricks cutoff: depends strictly on public state and `union_shapes`.
-    if st.trick_len == 0
-        && rem >= 2
-        && public_hull_quick_tricks_makes(st, union_shapes, ctx, need_rem)
-    {
-        if let Some(k) = mkey {
-            policy.memo_put(k, true, true);
+        // Sound public-hull quick-tricks cutoff: depends strictly on public state and `union_shapes`.
+        if public_hull_quick_tricks_makes(st, union_shapes, ctx, need_rem) {
+            if let Some(k) = mkey {
+                policy.memo_put(k, true, true);
+            }
+            return true;
         }
-        return true;
     }
 
     let player = st.current_player();
@@ -1106,7 +1108,7 @@ fn walk_strict_state<P: HintWalkPolicy>(
             if m != 0 && (m & (m - 1)) == 0 {
                 let c = Card::new(Suit::from_usize(ls), m.trailing_zeros() as u8);
                 let next = st.apply_declarer_card_unchecked(ctx, c);
-                let r = walk_strict_state(
+                return walk_strict_state(
                     policy,
                     &next,
                     ctx,
@@ -1115,12 +1117,6 @@ fn walk_strict_state<P: HintWalkPolicy>(
                     node_budget,
                     nodes,
                 );
-                if P::MEMO_SINGLETON_DECL {
-                    if let Some(k) = mkey {
-                        policy.memo_put(k, r, false);
-                    }
-                }
-                return r;
             }
         }
         policy.step_declarer(st, ctx, target, union_shapes, node_budget, nodes)
@@ -1133,7 +1129,7 @@ fn walk_strict_state<P: HintWalkPolicy>(
                 if m != 0 && (m & (m - 1)) == 0 {
                     let c = Card::new(Suit::from_usize(ls), m.trailing_zeros() as u8);
                     let next = st.apply_defender_pinned_follow_unchecked(ctx, c, is_east);
-                    let r = walk_strict_state(
+                    return walk_strict_state(
                         policy,
                         &next,
                         ctx,
@@ -1142,10 +1138,6 @@ fn walk_strict_state<P: HintWalkPolicy>(
                         node_budget,
                         nodes,
                     );
-                    if let Some(k) = mkey {
-                        policy.memo_put(k, r, false);
-                    }
-                    return r;
                 }
             }
         }
@@ -1230,8 +1222,6 @@ struct ReadOnlyStrict<'a> {
 }
 
 impl HintWalkPolicy for ReadOnlyStrict<'_> {
-    const MEMO_SINGLETON_DECL: bool = true;
-
     #[inline]
     fn memo_get(&self, key: &HintCheckKey) -> Option<bool> {
         self.memo.get(key).copied()
@@ -1359,8 +1349,6 @@ impl ExtendLocked<'_> {
 }
 
 impl HintWalkPolicy for ExtendLocked<'_> {
-    const MEMO_SINGLETON_DECL: bool = false;
-
     #[inline]
     fn memo_get(&self, key: &HintCheckKey) -> Option<bool> {
         self.memo.get(key).copied()
