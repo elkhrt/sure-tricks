@@ -1684,6 +1684,290 @@ fn can_make_union_following_hints_impl(
     (ok, nodes)
 }
 
+/// Trick-start transposition-cache probe and sound TT / quick-tricks / DD-witness pruning for
+/// `can_make_union_inner`, outlined so mid-trick recursive frames stay compact.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn union_trick_start_check(
+    states: &[State],
+    s0: &State,
+    rem: u8,
+    need_rem: u8,
+    player: Player,
+    ctx: &RootContext,
+    target: u8,
+    solver: &mut Solver,
+    node_budget: u64,
+    nodes: &mut u64,
+    memo: &FastHashMap<UnionMemoKey<'static>, bool>,
+    pending_hints: &mut Vec<(u64, Card)>,
+    follow_hints_only: bool,
+    decl_key: &mut Option<u64>,
+    decl_hint: &mut Option<Card>,
+    out_memo: &mut Option<(UnionMemoKey<'static>, [u16; 4])>,
+) -> Option<bool> {
+    let mut parts_inline: [UnionKeyPart; 8] = [([0u64; 4], ShapeSet::EMPTY); 8];
+    let mut parts_overflow: Vec<UnionKeyPart> = Vec::new();
+    let mut state_ros_inline = [[0u64; 4]; 16];
+    let mut state_ros_len = 0usize;
+    let mut state_ros_overflow: Vec<[u64; 4]> = Vec::new();
+    let mut memo_key: Option<UnionMemoKey<'_>> = None;
+    let mut live_for_memo = [0u16; 4];
+
+    if states.iter().all(|st| !st.has_cond()) {
+        let opp0 = [
+            s0.pinned_e[0] | s0.pinned_w[0] | s0.floating[0],
+            s0.pinned_e[1] | s0.pinned_w[1] | s0.floating[1],
+            s0.pinned_e[2] | s0.pinned_w[2] | s0.floating[2],
+            s0.pinned_e[3] | s0.pinned_w[3] | s0.floating[3],
+        ];
+        let (base_ro, lv) = crate::tt::encode_rel_owners(&s0.ns_cards, &[0; 4], &[0; 4], &opp0);
+        live_for_memo = lv;
+        let n_st = states.len();
+        if n_st > 8 {
+            parts_overflow.reserve(n_st);
+        }
+        if n_st > 16 {
+            state_ros_overflow.reserve(n_st);
+        }
+        for (si, st) in states.iter().enumerate() {
+            let ro =
+                crate::tt::patch_rel_owners_pins(&base_ro, &lv, &st.pinned_e, &st.pinned_w);
+            if n_st <= 16 {
+                state_ros_inline[si] = ro;
+                state_ros_len = n_st;
+            } else {
+                state_ros_overflow.push(ro);
+            }
+            if n_st <= 8 {
+                parts_inline[si] = (ro, st.valid_shapes);
+            } else {
+                parts_overflow.push((ro, st.valid_shapes));
+            }
+        }
+        let parts_slice: &[UnionKeyPart] = if n_st <= 8 {
+            let sl = &mut parts_inline[..n_st];
+            if n_st == 2 {
+                if (sl[1].0, sl[1].1 .0) < (sl[0].0, sl[0].1 .0) {
+                    sl.swap(0, 1);
+                }
+            } else if n_st > 2 {
+                sl.sort_unstable_by_key(|p| (p.0, p.1 .0));
+            }
+            sl
+        } else {
+            parts_overflow.sort_unstable_by_key(|p| (p.0, p.1 .0));
+            &parts_overflow
+        };
+        let key = UnionMemoKey::new_borrowed(
+            s0.lead,
+            s0.played_e,
+            [
+                lv[0].count_ones() as u8,
+                lv[1].count_ones() as u8,
+                lv[2].count_ones() as u8,
+                lv[3].count_ones() as u8,
+            ],
+            need_rem,
+            parts_slice,
+        );
+        if let Some((cached, best_rel)) = solver.probe_union_cache(&key) {
+            if cached {
+                if let Some((su, rel_idx)) = best_rel {
+                    let mut m = lv[su as usize];
+                    let mut k = 0u8;
+                    while m != 0 {
+                        let r = top_rank(m);
+                        if k == rel_idx {
+                            pending_hints.push((
+                                crate::solver::public_strategy_key(s0, ctx.trump),
+                                Card::new(Suit::from_usize(su as usize), r),
+                            ));
+                            break;
+                        }
+                        m &= !(1u16 << r);
+                        k += 1;
+                    }
+                }
+            }
+            return Some(cached);
+        }
+        let borrowed_memo: &FastHashMap<UnionMemoKey<'_>, bool> = memo;
+        if let Some(&cached) = borrowed_memo.get(&key) {
+            return Some(cached);
+        }
+        memo_key = Some(key);
+    }
+
+    if rem >= 3 {
+        let ros_slice: &[[u64; 4]] = if state_ros_len > 0 {
+            &state_ros_inline[..state_ros_len]
+        } else {
+            &state_ros_overflow
+        };
+        for (si, st) in states.iter().enumerate() {
+            if solver.probe_tt_proven_loss_with_ro(st, ros_slice.get(si), target) {
+                if let Some(key) = memo_key {
+                    solver.store_union_cache(key.into_owned(), false, None);
+                }
+                return Some(false);
+            }
+        }
+    }
+
+    let union_hull = || -> State {
+        let mut hull = *s0;
+        let mut common_pe = [!0u16; 4];
+        let mut common_pw = [!0u16; 4];
+        let mut shapes = ShapeSet::EMPTY;
+        for st in states {
+            shapes = shapes.or(st.valid_shapes);
+            let has_c = st.has_cond();
+            for s in 0..4 {
+                common_pe[s] &= st.pinned_e[s];
+                common_pw[s] &= st.pinned_w[s];
+                if has_c {
+                    common_pe[s] &= st.alt_e[s];
+                    common_pw[s] &= st.alt_w[s];
+                }
+            }
+        }
+        let opp0 = [
+            s0.pinned_e[0] | s0.pinned_w[0] | s0.floating[0],
+            s0.pinned_e[1] | s0.pinned_w[1] | s0.floating[1],
+            s0.pinned_e[2] | s0.pinned_w[2] | s0.floating[2],
+            s0.pinned_e[3] | s0.pinned_w[3] | s0.floating[3],
+        ];
+        hull.pinned_e = common_pe;
+        hull.pinned_w = common_pw;
+        hull.floating = [
+            opp0[0] & !(common_pe[0] | common_pw[0]),
+            opp0[1] & !(common_pe[1] | common_pw[1]),
+            opp0[2] & !(common_pe[2] | common_pw[2]),
+            opp0[3] & !(common_pe[3] | common_pw[3]),
+        ];
+        hull.valid_shapes = shapes;
+        hull.cond_shapes = ShapeSet::EMPTY;
+        hull.alt_e = [0; 4];
+        hull.alt_w = [0; 4];
+        hull.cond_e = [0; 4];
+        hull.cond_w = [0; 4];
+        hull
+    };
+
+    if s0.lead.is_declarer_side() {
+        if need_rem == rem && crate::solver::declarer_must_lose_first_trick(s0, ctx).is_some() {
+            if let Some(key) = memo_key {
+                solver.store_union_cache(key.into_owned(), false, None);
+            }
+            return Some(false);
+        }
+        let may_qt = if ctx.trump.is_some() {
+            true
+        } else {
+            let mut ub = 0u32;
+            for s in 0..4 {
+                let n0 = s0.ns_cards[0][s];
+                let n1 = s0.ns_cards[1][s];
+                let ns = n0 | n1;
+                if ns == 0 {
+                    continue;
+                }
+                let opp = s0.pinned_e[s] | s0.pinned_w[s] | s0.floating[s];
+                if opp == 0
+                    || ns > opp
+                    || ((s0.pinned_e[s] | s0.pinned_w[s]) & (1u16 << top_rank(opp))) != 0
+                {
+                    ub += n0.count_ones().max(n1.count_ones());
+                }
+            }
+            ub >= need_rem as u32
+        };
+        if may_qt && crate::quick_tricks::quick_tricks_ns_makes(&union_hull(), ctx, need_rem).is_some()
+        {
+            if let Some(key) = memo_key {
+                solver.store_union_cache(key.into_owned(), true, None);
+            }
+            return Some(true);
+        }
+        if rem >= 3 && need_rem < rem {
+            for st in states {
+                if crate::quick_tricks::ew_stop_cashout_with_ranks(st, ctx, need_rem).is_some() {
+                    if let Some(key) = memo_key {
+                        solver.store_union_cache(key.into_owned(), false, None);
+                    }
+                    return Some(false);
+                }
+            }
+        }
+    } else {
+        let need_ew = rem - need_rem + 1;
+        for st in states {
+            if crate::quick_tricks::quick_tricks_ew_makes(st, ctx, need_ew).is_some() {
+                if let Some(key) = memo_key {
+                    solver.store_union_cache(key.into_owned(), false, None);
+                }
+                return Some(false);
+            }
+        }
+        if rem >= 3
+            && crate::quick_tricks::ns_stop_cashout_with_ranks(&union_hull(), ctx, need_rem)
+                .is_some()
+        {
+            if let Some(key) = memo_key {
+                solver.store_union_cache(key.into_owned(), true, None);
+            }
+            return Some(true);
+        }
+    }
+
+    if follow_hints_only && player.is_declarer_side() && !solver.hint_tt_is_empty() {
+        let k = crate::solver::public_strategy_key(s0, ctx.trump);
+        *decl_key = Some(k);
+        *decl_hint = solver.probe_strategy_hint_key(k);
+    }
+    let skip_dd_for_locked_hint = follow_hints_only
+        && s0.lead.is_declarer_side()
+        && decl_hint.is_some_and(|h| (s0.ns_cards[player.ns_index()][h.suit_idx()] & h.bit()) != 0);
+    if !skip_dd_for_locked_hint
+        && rem >= 4
+        && states.len() >= 2
+        && node_budget.saturating_sub(*nodes) >= 16_000
+    {
+        let rem_nodes = node_budget.saturating_sub(*nodes);
+        let max_dd_total = 18_000u64.min(rem_nodes / 3);
+        let per_st_cap = if states.len() <= 2 { 10_000u64 } else { 6_000u64 };
+        let mut dd_spent = 0u64;
+        let last_i = states.len() - 1;
+        for idx_s in std::iter::once(0)
+            .chain(std::iter::once(last_i))
+            .chain((1..last_i).rev())
+        {
+            if dd_spent >= max_dd_total {
+                break;
+            }
+            let w_cap = per_st_cap.min(max_dd_total - dd_spent);
+            if w_cap < 512 {
+                break;
+            }
+            let (dead, used) = solver.dd_witness_fails(&states[idx_s], ctx, target, w_cap);
+            *nodes = nodes.saturating_add(used);
+            dd_spent = dd_spent.saturating_add(used);
+            if dead {
+                if let Some(key) = memo_key {
+                    solver.store_union_cache(key.into_owned(), false, None);
+                }
+                return Some(false);
+            }
+        }
+    }
+
+    if let Some(key) = memo_key {
+        *out_memo = Some((key.into_owned(), live_for_memo));
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn can_make_union_inner(
     arena: &mut Vec<State>,
@@ -1805,297 +2089,31 @@ fn can_make_union_inner(
     let need_rem = target - s0.tricks_ns;
     let player = s0.current_player();
 
-    // Probe persistent cross-call `UnionCache` (and local `memo` for hint-only misses) FIRST at
-    // trick starts — before quick-tricks and 24K-node DD witness checks!
-    let mut parts_inline: [UnionKeyPart; 8] = [([0u64; 4], ShapeSet::EMPTY); 8];
-    let mut parts_overflow: Vec<UnionKeyPart> = Vec::new();
-    let mut memo_key: Option<UnionMemoKey<'_>> = None;
-    let mut live_for_memo = [0u16; 4];
-    let mut state_ros_inline = [[0u64; 4]; 16];
-    let mut state_ros_len = 0usize;
-    let mut state_ros_overflow: Vec<[u64; 4]> = Vec::new();
-    let all_plain = s0.trick_len == 0 && rem >= 2 && states.iter().all(|st| !st.has_cond());
-    if all_plain {
-        let opp0 = [
-            s0.pinned_e[0] | s0.pinned_w[0] | s0.floating[0],
-            s0.pinned_e[1] | s0.pinned_w[1] | s0.floating[1],
-            s0.pinned_e[2] | s0.pinned_w[2] | s0.floating[2],
-            s0.pinned_e[3] | s0.pinned_w[3] | s0.floating[3],
-        ];
-        let (base_ro, lv) =
-            crate::tt::encode_rel_owners(&s0.ns_cards, &[0; 4], &[0; 4], &opp0);
-        live_for_memo = lv;
-        let n_st = states.len();
-        if n_st > 8 {
-            parts_overflow.reserve(n_st);
-        }
-        if n_st > 16 {
-            state_ros_overflow.reserve(n_st);
-        }
-        for (si, st) in states.iter().enumerate() {
-            let ro = crate::tt::patch_rel_owners_pins(
-                &base_ro,
-                &live_for_memo,
-                &st.pinned_e,
-                &st.pinned_w,
-            );
-            if n_st <= 16 {
-                state_ros_inline[si] = ro;
-                state_ros_len = n_st;
-            } else {
-                state_ros_overflow.push(ro);
-            }
-            if n_st <= 8 {
-                parts_inline[si] = (ro, st.valid_shapes);
-            } else {
-                parts_overflow.push((ro, st.valid_shapes));
-            }
-        }
-        let parts_slice: &[UnionKeyPart] = if n_st <= 8 {
-            let sl = &mut parts_inline[..n_st];
-            if n_st == 2 {
-                if (sl[1].0, sl[1].1 .0) < (sl[0].0, sl[0].1 .0) {
-                    sl.swap(0, 1);
-                }
-            } else if n_st > 2 {
-                sl.sort_unstable_by_key(|p| (p.0, p.1 .0));
-            }
-            sl
-        } else {
-            parts_overflow.sort_unstable_by_key(|p| (p.0, p.1 .0));
-            &parts_overflow
-        };
-        let key = UnionMemoKey::new_borrowed(
-            s0.lead,
-            s0.played_e,
-            [
-                live_for_memo[0].count_ones() as u8,
-                live_for_memo[1].count_ones() as u8,
-                live_for_memo[2].count_ones() as u8,
-                live_for_memo[3].count_ones() as u8,
-            ],
-            need_rem,
-            parts_slice,
-        );
-        if let Some((cached, best_rel)) = solver.probe_union_cache(&key) {
-            if cached && pending_hints.len() < 32_768 {
-                if let Some((su, rel_idx)) = best_rel {
-                    // Decode relative top-down index back to exact card in `live_for_memo[su]`.
-                    let mut m = live_for_memo[su as usize];
-                    let mut k = 0u8;
-                    while m != 0 {
-                        let r = top_rank(m);
-                        if k == rel_idx {
-                            pending_hints.push((
-                                crate::solver::public_strategy_key(&s0, ctx.trump),
-                                Card::new(Suit::from_usize(su as usize), r),
-                            ));
-                            break;
-                        }
-                        m &= !(1u16 << r);
-                        k += 1;
-                    }
-                }
-            }
-            return Some(cached);
-        }
-        if let Some(&cached) = {
-            let m: &FastHashMap<UnionMemoKey<'_>, bool> = &*memo;
-            m.get(&key)
-        } {
-            return Some(cached);
-        }
-        memo_key = Some(key);
-    }
-
-    // Fast sound pruning at trick starts:
-    // 1. Zero-node warm `PartitionTT` necessary-condition check across EVERY `st in states`:
-    //    if any single `st` is already proven unwinnable alone, the union is impossible!
-    // 2. O(1) sound quick-tricks lower/upper bound check (zero heap allocation).
-    // 3. Concrete DD-witness upper-bound check on boundary states.
-    let mut decl_key = 0u64;
+    // Defer `public_strategy_key` past TT/QT/DD cutoffs and skip probing when `solver.hints` is empty.
+    let mut decl_key: Option<u64> = None;
     let mut decl_hint: Option<Card> = None;
-    if player.is_declarer_side()
-        && (s0.trick_len == 0 || {
-            let ls = s0.trick_cards[0].suit_idx();
-            let m = s0.ns_cards[player.ns_index()][ls];
-            m == 0 || (m & (m - 1)) != 0
-        })
-    {
-        decl_key = crate::solver::public_strategy_key(&s0, ctx.trump);
-        decl_hint = solver.probe_strategy_hint_key(decl_key);
-    }
+    let mut memo_key: Option<(UnionMemoKey<'static>, [u16; 4])> = None;
 
     if s0.trick_len == 0 && rem >= 2 {
-        if rem >= 3 {
-            let ros_slice: &[[u64; 4]] = if state_ros_len > 0 {
-                &state_ros_inline[..state_ros_len]
-            } else {
-                &state_ros_overflow
-            };
-            for (si, st) in states.iter().enumerate() {
-                let pre_ro = ros_slice.get(si);
-                if solver.probe_tt_proven_loss_with_ro(st, pre_ro, target) {
-                    if let Some(key) = memo_key {
-                        solver.store_union_cache(key.into_owned(), false, None);
-                    }
-                    return Some(false);
-                }
-            }
-        }
-        let union_hull = || -> State {
-            let mut hull = s0;
-            let mut common_pe = [!0u16; 4];
-            let mut common_pw = [!0u16; 4];
-            let mut shapes = ShapeSet::EMPTY;
-            for st in states {
-                shapes = shapes.or(st.valid_shapes);
-                let has_c = st.has_cond();
-                for s in 0..4 {
-                    common_pe[s] &= st.pinned_e[s];
-                    common_pw[s] &= st.pinned_w[s];
-                    if has_c {
-                        common_pe[s] &= st.alt_e[s];
-                        common_pw[s] &= st.alt_w[s];
-                    }
-                }
-            }
-            let opp0 = [
-                s0.pinned_e[0] | s0.pinned_w[0] | s0.floating[0],
-                s0.pinned_e[1] | s0.pinned_w[1] | s0.floating[1],
-                s0.pinned_e[2] | s0.pinned_w[2] | s0.floating[2],
-                s0.pinned_e[3] | s0.pinned_w[3] | s0.floating[3],
-            ];
-            hull.pinned_e = common_pe;
-            hull.pinned_w = common_pw;
-            hull.floating = [
-                opp0[0] & !(common_pe[0] | common_pw[0]),
-                opp0[1] & !(common_pe[1] | common_pw[1]),
-                opp0[2] & !(common_pe[2] | common_pw[2]),
-                opp0[3] & !(common_pe[3] | common_pw[3]),
-            ];
-            hull.valid_shapes = shapes;
-            hull.cond_shapes = ShapeSet::EMPTY;
-            hull.alt_e = [0; 4];
-            hull.alt_w = [0; 4];
-            hull.cond_e = [0; 4];
-            hull.cond_w = [0; 4];
-            hull
-        };
-        if s0.lead.is_declarer_side() {
-            if need_rem == rem && crate::solver::declarer_must_lose_first_trick(&s0, ctx).is_some()
-            {
-                if let Some(key) = memo_key {
-                    solver.store_union_cache(key.into_owned(), false, None);
-                }
-                return Some(false);
-            }
-            // Exact O(1) NT quick-tricks upper bound: skips building `union_hull()` and
-            // `quick_tricks_ns_makes` when suits where NS holds the top card (or a possibly
-            // commonly pinned top defender card) have fewer total cards than `need_rem`.
-            let may_qt = if ctx.trump.is_some() {
-                true
-            } else {
-                let mut ub = 0u32;
-                for s in 0..4 {
-                    let n0 = s0.ns_cards[0][s];
-                    let n1 = s0.ns_cards[1][s];
-                    let ns = n0 | n1;
-                    if ns == 0 {
-                        continue;
-                    }
-                    let opp = s0.pinned_e[s] | s0.pinned_w[s] | s0.floating[s];
-                    if opp == 0
-                        || ns > opp
-                        || ((s0.pinned_e[s] | s0.pinned_w[s]) & (1u16 << top_rank(opp))) != 0
-                    {
-                        ub += n0.count_ones().max(n1.count_ones());
-                    }
-                }
-                ub >= need_rem as u32
-            };
-            if may_qt {
-                let hull = union_hull();
-                if crate::quick_tricks::quick_tricks_ns_makes(&hull, ctx, need_rem).is_some() {
-                    if let Some(key) = memo_key {
-                        solver.store_union_cache(key.into_owned(), true, None);
-                    }
-                    return Some(true);
-                }
-            }
-            if rem >= 3 && need_rem < rem {
-                for st in states {
-                    if crate::quick_tricks::ew_stop_cashout_with_ranks(st, ctx, need_rem).is_some()
-                    {
-                        if let Some(key) = memo_key {
-                            solver.store_union_cache(key.into_owned(), false, None);
-                        }
-                        return Some(false);
-                    }
-                }
-            }
-        } else {
-            let need_ew = rem - need_rem + 1;
-            for st in states {
-                if crate::quick_tricks::quick_tricks_ew_makes(st, ctx, need_ew).is_some() {
-                    if let Some(key) = memo_key {
-                        solver.store_union_cache(key.into_owned(), false, None);
-                    }
-                    return Some(false);
-                }
-            }
-            if rem >= 3
-                && crate::quick_tricks::ns_stop_cashout_with_ranks(&union_hull(), ctx, need_rem)
-                    .is_some()
-            {
-                if let Some(key) = memo_key {
-                    solver.store_union_cache(key.into_owned(), true, None);
-                }
-                return Some(true);
-            }
-        }
-        // Fast concrete DD-witness upper-bound pruning across ALL states (most-constrained / newest
-        // states first). Under `follow_hints_only`, skip when declarer already has a legal hint
-        // (branching factor is already 1, so walking the single hinted move is far cheaper than
-        // solving `k` DD witnesses and avoids burning Phase B's node budget).
-        let skip_dd_for_locked_hint = follow_hints_only
-            && s0.lead.is_declarer_side()
-            && decl_hint.is_some_and(|h| {
-                (s0.ns_cards[player.ns_index()][h.suit_idx()] & h.bit()) != 0
-            });
-        if !skip_dd_for_locked_hint
-            && rem >= 4
-            && states.len() >= 2
-            && node_budget.saturating_sub(*nodes) >= 16_000
-        {
-            let rem_nodes = node_budget.saturating_sub(*nodes);
-            let max_dd_total = 18_000u64.min(rem_nodes / 3);
-            let per_st_cap = if states.len() <= 2 { 10_000u64 } else { 6_000u64 };
-            let mut dd_spent = 0u64;
-            // Probe `states[0]` and `states[last]` first, then any interior states `1..len-1`
-            // (in reverse order so newest/most-constrained pin families fail fast!).
-            let last_i = states.len() - 1;
-            for idx_s in std::iter::once(0)
-                .chain(std::iter::once(last_i))
-                .chain((1..last_i).rev())
-            {
-                if dd_spent >= max_dd_total {
-                    break;
-                }
-                let w_cap = per_st_cap.min(max_dd_total - dd_spent);
-                if w_cap < 512 {
-                    break;
-                }
-                let (dead, used) = solver.dd_witness_fails(&states[idx_s], ctx, target, w_cap);
-                *nodes = nodes.saturating_add(used);
-                dd_spent = dd_spent.saturating_add(used);
-                if dead {
-                    if let Some(key) = memo_key {
-                        solver.store_union_cache(key.into_owned(), false, None);
-                    }
-                    return Some(false);
-                }
-            }
+        if let Some(outcome) = union_trick_start_check(
+            states,
+            &s0,
+            rem,
+            need_rem,
+            player,
+            ctx,
+            target,
+            solver,
+            node_budget,
+            nodes,
+            memo,
+            pending_hints,
+            follow_hints_only,
+            &mut decl_key,
+            &mut decl_hint,
+            &mut memo_key,
+        ) {
+            return Some(outcome);
         }
     }
 
@@ -2135,6 +2153,11 @@ fn can_make_union_inner(
             }
         }
         // Declarer OR node: must play the EXACT SAME card across all active `states[i]`.
+        if decl_key.is_none() && !solver.hint_tt_is_empty() {
+            let k = crate::solver::public_strategy_key(&s0, ctx.trump);
+            decl_key = Some(k);
+            decl_hint = solver.probe_strategy_hint_key(k);
+        }
         let mut moves = crate::state::MoveBuf::new();
         let hint = decl_hint;
         let mut locked_single = false;
@@ -2230,7 +2253,10 @@ fn can_make_union_inner(
                         decl_killers[ply][1] = decl_killers[ply][0];
                         decl_killers[ply][0] = Some(c);
                     }
-                    pending_hints.push((decl_key, c));
+                    let k = *decl_key.get_or_insert_with(|| {
+                        crate::solver::public_strategy_key(&s0, ctx.trump)
+                    });
+                    pending_hints.push((k, c));
                     chosen_decl_card = Some(c);
                     found = true;
                     break;
@@ -2302,7 +2328,10 @@ fn can_make_union_inner(
                             decl_killers[ply][1] = decl_killers[ply][0];
                             decl_killers[ply][0] = Some(c);
                         }
-                        pending_hints.push((decl_key, c));
+                        let k = *decl_key.get_or_insert_with(|| {
+                        crate::solver::public_strategy_key(&s0, ctx.trump)
+                    });
+                    pending_hints.push((k, c));
                         chosen_decl_card = Some(c);
                         found = true;
                         break;
@@ -2457,7 +2486,7 @@ fn can_make_union_inner(
         all_ok
     };
 
-    if let (Some(val), Some(key)) = (res, memo_key) {
+    if let (Some(val), Some((key, live_for_memo))) = (res, memo_key) {
         // `val == true` (from either hint-only or full search) and `val == false` (from full
         // search only!) are 100%-exact universal union truths -> persist in `solver.union_cache`!
         if val || !follow_hints_only {
@@ -2471,9 +2500,9 @@ fn can_make_union_inner(
                 };
                 (su as u8, higher)
             });
-            solver.store_union_cache(key.into_owned(), val, best_rel);
+            solver.store_union_cache(key, val, best_rel);
         } else if memo.len() < union_memo_limit(node_budget) {
-            memo.insert(key.into_owned(), false);
+            memo.insert(key, false);
         }
     }
     res

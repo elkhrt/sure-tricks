@@ -1686,10 +1686,11 @@ impl Solver {
                 }
             }
         }
-        let mut decl_key = 0u64;
-        let decl_hint = if player.is_declarer_side() {
-            decl_key = public_strategy_key(state, ctx.trump);
-            self.probe_strategy_hint_key(decl_key)
+        let mut decl_key: Option<u64> = None;
+        let decl_hint = if player.is_declarer_side() && !self.hints.is_empty() {
+            let k = public_strategy_key(state, ctx.trump);
+            decl_key = Some(k);
+            self.probe_strategy_hint_key(k)
         } else {
             None
         };
@@ -1766,7 +1767,9 @@ impl Solver {
                     }
                     if ok {
                         self.record_killer(ply, player.index(), h);
-                        self.pending_hints.push((decl_key, h));
+                        let k = *decl_key
+                            .get_or_insert_with(|| public_strategy_key(state, ctx.trump));
+                        self.pending_hints.push((k, h));
                         if let Some((key, rel_owners, live)) = tt_info {
                             let rel_k = min_rank_to_rel_k(&child_mr, &live);
                             self.tt
@@ -1954,7 +1957,9 @@ impl Solver {
                     }
                     if ok {
                         self.record_killer(ply, player.index(), c);
-                        self.pending_hints.push((decl_key, c));
+                        let k = *decl_key
+                            .get_or_insert_with(|| public_strategy_key(state, ctx.trump));
+                        self.pending_hints.push((k, c));
                         if let Some((key, rel_owners, live)) = tt_info {
                             let rel_k = min_rank_to_rel_k(&child_min_rank, &live);
                             self.tt
