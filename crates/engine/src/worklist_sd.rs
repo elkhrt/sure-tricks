@@ -665,6 +665,9 @@ struct CandidateLine {
     /// True once any layout was added to `unmergeable_layouts` via `C`-conditional exclusion
     /// (rather than `C`-independent post-lead DD refutation).
     has_vc_unmergeable: bool,
+    /// Last `warm_b` at which `try_same_family_chunked_core_upgrade` failed to improve `LB`;
+    /// retries escalate strictly (`warm_b >= prev * 2`, reset to `0` on improvement).
+    core_synth_fail_budget: u64,
 }
 
 impl CandidateLine {
@@ -4106,6 +4109,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             hint_overlay: crate::exact_sd::FastHashMap::default(),
             vc_pruned_moves: HashSet::new(),
             has_vc_unmergeable: false,
+            core_synth_fail_budget: 0,
         };
         // Initialize exact per-shape disjoint partition of `U = root \ (C ∪ D)` (excluding known
         // `dead_shapes`) so residual steps operate on clean single-shape regions immediately!
@@ -7569,6 +7573,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             self.solver.finish_hint_tx(tx, false);
             return false;
         }
+        let mut seed_pair_sh = pair[0].valid_shapes;
+        let can_chunk_core = same_fam
+            && r_npins == 0
+            && self.lines[idx].forbidden.is_empty()
+            && !self.lines[idx].has_vc_unmergeable;
         let old_states = self.lines[idx].combo.states.clone();
         let old_lb = self.lines[idx].lb();
         // Capture the true pre-upgrade UB: when called from Case B (`sweep_after == true`), `r_st`
@@ -7693,8 +7702,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             // Counterexample-guided same-family upgrade: if `{core0, r_after}` picked a shortcut
             // failing on a counterexample shape `cex ∈ old_states`, solve `{core0, cex, r_after}`
             // jointly (a single 3-shape native `State`) to synthesize the universal safety play.
-            self.solver.finish_hint_tx(tx, false);
             if !cegis_tried {
+                self.solver.finish_hint_tx(tx, false);
                 cegis_tried = true;
                 let cex_opt = dropped
                     .iter()
@@ -7719,11 +7728,48 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         warm_b.saturating_mul(2),
                     ) == Some(true)
                     {
+                        seed_pair_sh = triple[0].valid_shapes;
                         continue 'keep_scan;
+                    }
+                    if can_chunk_core
+                        && self.try_same_family_chunked_core_upgrade(
+                            idx,
+                            first_lead,
+                            pe,
+                            pw,
+                            seed_pair_sh,
+                            &r_st,
+                            r_w,
+                            warm_b,
+                            old_lb,
+                            sweep_after,
+                            tx,
+                        )
+                    {
+                        return true;
                     }
                     self.solver.finish_hint_tx(tx, false);
                 }
+                return false;
             }
+            if can_chunk_core
+                && self.try_same_family_chunked_core_upgrade(
+                    idx,
+                    first_lead,
+                    pe,
+                    pw,
+                    seed_pair_sh,
+                    &r_st,
+                    r_w,
+                    warm_b,
+                    old_lb,
+                    sweep_after,
+                    tx,
+                )
+            {
+                return true;
+            }
+            self.solver.finish_hint_tx(tx, false);
             return false;
         };
         kept_root.push(r_st);
@@ -7814,6 +7860,23 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         }
         if added_w <= dropped_w {
             self.solver.finish_hint_tx(sib_tx, false);
+            if can_chunk_core
+                && self.try_same_family_chunked_core_upgrade(
+                    idx,
+                    first_lead,
+                    pe,
+                    pw,
+                    seed_pair_sh,
+                    &r_st,
+                    r_w,
+                    warm_b,
+                    old_lb,
+                    sweep_after,
+                    tx,
+                )
+            {
+                return true;
+            }
             self.solver.finish_hint_tx(tx, false);
             return false;
         }
@@ -7946,6 +8009,23 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
             }
             if !salvaged {
+                if can_chunk_core
+                    && self.try_same_family_chunked_core_upgrade(
+                        idx,
+                        first_lead,
+                        pe,
+                        pw,
+                        seed_pair_sh,
+                        &r_st,
+                        r_w,
+                        warm_b,
+                        old_lb,
+                        sweep_after,
+                        tx,
+                    )
+                {
+                    return true;
+                }
                 self.solver.finish_hint_tx(tx, false);
                 return false;
             }
@@ -7968,6 +8048,52 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             self.solver.finish_hint_tx(tx, false);
             return false;
         }
+        // If a single-state unpinned core upgrade gained only a small slice (`< old_lb / 4`) while
+        // substantial uncovered weight remains (e.g. a universal safety play absorbed 1 `4-1` shape
+        // instead of the full `3-2 ∪ 4-1 ∪ 1-4` core), try escalating multi-shape core synthesis
+        // to harvest all major breaks in one pass; keep the standard `new_combo` if not strictly larger.
+        let std_gain = new_combo.layouts.saturating_sub(old_lb);
+        if can_chunk_core
+            && old_states.len() == 1
+            && std_gain.saturating_mul(4) < old_lb
+            && self.total_layouts.saturating_sub(new_combo.layouts) > old_lb / 5
+            && self.try_same_family_chunked_core_upgrade(
+                idx,
+                first_lead,
+                pe,
+                pw,
+                seed_pair_sh,
+                &r_st,
+                r_w,
+                warm_b,
+                new_combo.layouts,
+                sweep_after,
+                tx,
+            )
+        {
+            return true;
+        }
+        let std_gain = new_combo.layouts.saturating_sub(old_lb);
+        if can_chunk_core
+            && old_states.len() == 1
+            && std_gain.saturating_mul(8) < old_lb
+            && self.total_layouts.saturating_sub(new_combo.layouts) > old_lb / 6
+            && self.try_same_family_chunked_core_upgrade(
+                idx,
+                first_lead,
+                pe,
+                pw,
+                seed_pair_sh,
+                &r_st,
+                r_w,
+                warm_b,
+                new_combo.layouts,
+                sweep_after,
+                tx,
+            )
+        {
+            return true;
+        }
         self.solver.finish_hint_tx(tx, true);
         self.lines[idx].combo = new_combo;
         self.lines[idx].vc_pruned_moves.clear();
@@ -7988,6 +8114,376 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             // Every `ea ∈ extra_added` was subtracted from `pending` above and `r_st` was popped
             // on entry (both disjoint from `old_combo`), so returning `dst ⊆ old_combo \ new_combo`
             // keeps `combo.layouts + pending_layouts` (`UB`) exact and unchanged!
+            self.lines[idx].push_item(1, dw, ret_b, dst);
+        }
+        debug_assert_eq!(self.lines[idx].ub(), old_ub);
+        if sweep_after {
+            self.sweep_pin_with_hints(idx, pe, pw, warm_b, true, true, true);
+        }
+        true
+    }
+
+    /// Escalating single-`State` multi-shape core synthesis and chunked certification for
+    /// same-family `<= 1`-pin upgrades. Caller passes an active hint transaction `tx` (already
+    /// warmed on `seed_sh ⊇ r_st.valid_shapes`); on `true` the upgraded line and `tx` are
+    /// committed (with exact `UB` preservation), and on `false` `tx` is left intact so the caller
+    /// can fall back to the general multi-state upgrade path.
+    #[allow(clippy::too_many_arguments)]
+    fn try_same_family_chunked_core_upgrade(
+        &mut self,
+        idx: usize,
+        first_lead: Card,
+        pe: [u16; 4],
+        pw: [u16; 4],
+        seed_sh: ShapeSet,
+        r_st: &State,
+        r_w: u128,
+        warm_b: u64,
+        min_beat_lb: u128,
+        sweep_after: bool,
+        tx: (usize, usize),
+    ) -> bool {
+        debug_assert!(self.lines[idx].forbidden.is_empty());
+        debug_assert!(!self.lines[idx].has_vc_unmergeable);
+        let prev_fail = self.lines[idx].core_synth_fail_budget;
+        if prev_fail > 0 && warm_b < prev_fail.saturating_mul(2) {
+            return false;
+        }
+        let old_lb = self.lines[idx].lb().max(min_beat_lb);
+        let old_ub = self.lines[idx]
+            .ub()
+            .saturating_add(if sweep_after { r_w } else { 0 });
+
+        // Rank all DD-live shapes of `(pe, pw)` heaviest-first, skipping O(1) cached DD losses.
+        let live_sh = self.root.valid_shapes.and_not(self.dead_shapes);
+        let lead_key = Some(first_lead);
+        let mut ranked: Vec<(u128, usize)> = Vec::new();
+        let mut max_possible = 0u128;
+        for si in live_sh.iter_ones() {
+            let mut one = ShapeSet::EMPTY;
+            one.set(si);
+            let Some(st) = build_state_with_explicit_pins(&self.root, self.ctx, one, &pe, &pw)
+            else {
+                continue;
+            };
+            let Some(probe) = st.apply_move(self.ctx, first_lead) else {
+                continue;
+            };
+            let cached_dead = !seed_sh.contains(si)
+                && self
+                    .lead_shape_dd_losses
+                    .get(&(lead_key, si))
+                    .is_some_and(|losses| {
+                        losses.iter().any(|&(ew, ww)| {
+                            (0..4).all(|s| {
+                                (ew[s] & probe.pinned_e[s]) == probe.pinned_e[s]
+                                    && (ww[s] & probe.pinned_w[s]) == probe.pinned_w[s]
+                            })
+                        })
+                    });
+            if cached_dead {
+                continue;
+            }
+            // Fast dual-polarity concrete DD filter (~0.02ms/shape): removes shapes that cannot
+            // make unanimously (e.g. `5-0` trumps or shapes requiring an honor finesse) so they
+            // never poison multi-shape doubling or 8-shape extension chunks, and caches any loss.
+            if !seed_sh.contains(si) {
+                let mut dd_failed = false;
+                let mut low_pair = None;
+                for high_to_east in [false, true] {
+                    let Some((ew, ww)) =
+                        probe.extract_witness_for_shape_polarity(self.ctx, si, high_to_east)
+                    else {
+                        continue;
+                    };
+                    if high_to_east && low_pair == Some((ew, ww)) {
+                        continue;
+                    }
+                    if !high_to_east {
+                        low_pair = Some((ew, ww));
+                    }
+                    let dd = crate::dd::DdState::from_concrete(&probe, self.ctx, ew, ww);
+                    self.dd_concrete.reset_search_limits(Some(3_000));
+                    let (ok, _) = self.dd_concrete.can_make(&dd, self.target);
+                    if !self.dd_concrete.aborted() && !ok {
+                        let list = self
+                            .lead_shape_dd_losses
+                            .entry((lead_key, si))
+                            .or_default();
+                        if list.len() < 4 && !list.contains(&(ew, ww)) {
+                            list.push((ew, ww));
+                        }
+                        dd_failed = true;
+                        break;
+                    }
+                }
+                if dd_failed {
+                    continue;
+                }
+            }
+            let w = count_layouts(&st, self.ctx);
+            if w > 0 {
+                max_possible = max_possible.saturating_add(w);
+                ranked.push((w, si));
+            }
+        }
+        if max_possible <= old_lb || ranked.len() <= seed_sh.count_ones() as usize {
+            return false;
+        }
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let build_after = |shapes: ShapeSet| -> Option<State> {
+            let st = build_state_with_explicit_pins(&self.root, self.ctx, shapes, &pe, &pw)?;
+            st.apply_move(self.ctx, first_lead)
+        };
+
+        let core_tx = self.solver.begin_hint_tx();
+        let synth_b = warm_b.saturating_mul(2).max(1_000_000);
+        let mut cert_sh = seed_sh;
+        let mut cert_w: u128 = ranked
+            .iter()
+            .filter(|&&(_, si)| cert_sh.contains(si))
+            .map(|&(w, _)| w)
+            .sum();
+
+        let try_synth = |shapes: ShapeSet, solver: &mut Solver, b: u64| -> bool {
+            let Some(cand_a) = build_after(shapes) else {
+                return false;
+            };
+            let step_tx = solver.begin_hint_tx();
+            solver.reset_search_limits(Some(b));
+            let (ok, _) = solver.can_make(&cand_a, self.ctx, self.target);
+            let won = ok && !solver.aborted();
+            solver.finish_hint_tx(step_tx, won);
+            won
+        };
+        let try_follow = |shapes: ShapeSet, solver: &mut Solver, b: u64| -> (bool, u64, bool) {
+            let Some(cand_a) = build_after(shapes) else {
+                return (false, 0, false);
+            };
+            let step_tx = solver.begin_hint_tx();
+            solver.reset_search_limits(Some(b));
+            let ok = solver.can_make_following_hints(&cand_a, self.ctx, self.target);
+            let used = solver.nodes();
+            let retryable = solver.last_hint_restricted() || solver.aborted();
+            solver.finish_hint_tx(step_tx, ok);
+            (ok, used, retryable)
+        };
+
+        // Stage 1: Doubling multi-shape core synthesis (`8 -> 16 -> 32 -> 64 -> ...`).
+        // Solving the heaviest shapes jointly in one native `State` forces the strategy to handle
+        // every mainstream trump and side-suit break simultaneously (guided by `pair`'s hints).
+        let prefix_with_cert = |n: usize, base: ShapeSet, base_w: u128| -> (ShapeSet, u128) {
+            let mut sh = base;
+            let mut w = base_w;
+            for &(sw, si) in &ranked[..n.min(ranked.len())] {
+                if !sh.contains(si) {
+                    sh.set(si);
+                    w = w.saturating_add(sw);
+                }
+            }
+            (sh, w)
+        };
+        let mut last_ok_k = 0usize;
+        let mut k = 8usize;
+        loop {
+            let kk = k.min(ranked.len());
+            let (cand_sh, cand_w) = prefix_with_cert(kk, cert_sh, cert_w);
+            if cand_sh != cert_sh {
+                if !try_synth(cand_sh, &mut self.solver, synth_b) {
+                    // One midpoint probe (e.g. `k = 24` or `48`) when `k` narrowly overflows.
+                    let mid = (last_ok_k + kk) / 2;
+                    if last_ok_k >= 8 && mid > last_ok_k + 2 {
+                        let (m_sh, m_w) = prefix_with_cert(mid, cert_sh, cert_w);
+                        if m_sh != cert_sh && try_synth(m_sh, &mut self.solver, synth_b) {
+                            cert_sh = m_sh;
+                            cert_w = m_w;
+                        }
+                    }
+                    break;
+                }
+                cert_sh = cand_sh;
+                cert_w = cand_w;
+            }
+            last_ok_k = kk;
+            if kk >= ranked.len() {
+                break;
+            }
+            k = k.saturating_mul(2);
+        }
+
+        // Stage 2: Heaviest-first `8 -> 4 -> 1` chunked extension across remaining DD-live shapes.
+        // Bounds wasted work by `fail_cap` so capped/non-safety lines exit fast (~0.7s), while
+        // genuinely expanding universal safety plays keep harvesting compatible breaks up to
+        // `tot_cap` (with targeted `can_make` adaptation when a heavy shape hits a narrow hint).
+        // Every accepted step proves `cert_sh | add` as ONE single `State` (zero strategy fusion).
+        let rem: Vec<(u128, usize)> = ranked
+            .into_iter()
+            .filter(|&(_, si)| !cert_sh.contains(si))
+            .collect();
+        let mut rem_left: u128 = rem.iter().map(|&(w, _)| w).sum();
+        let chunk_b = warm_b.max(400_000);
+        let one_b = (warm_b / 2).max(250_000);
+        let fail_cap = synth_b.saturating_mul(4);
+        let tot_cap = synth_b.saturating_mul(16);
+        let resynth_cap = synth_b.saturating_mul(5);
+        let mut fail_nodes = 0u64;
+        let mut tot_nodes = 0u64;
+        let mut resynth_nodes = 0u64;
+
+        'grow: for chunk in rem.chunks(8) {
+            if fail_nodes >= fail_cap
+                || tot_nodes >= tot_cap
+                || cert_w.saturating_add(rem_left) <= old_lb
+            {
+                break;
+            }
+            if chunk.len() >= 2 {
+                let mut cand_sh = cert_sh;
+                let mut add_w = 0u128;
+                for &(w, si) in chunk {
+                    cand_sh.set(si);
+                    add_w = add_w.saturating_add(w);
+                }
+                let (ok, used, _) = try_follow(cand_sh, &mut self.solver, chunk_b);
+                tot_nodes = tot_nodes.saturating_add(used);
+                if ok {
+                    cert_sh = cand_sh;
+                    cert_w = cert_w.saturating_add(add_w);
+                    rem_left = rem_left.saturating_sub(add_w);
+                    continue;
+                }
+                // Charge only a fraction of exploratory 8-batch probes against `fail_cap` so
+                // one outlier shape per batch doesn't halt per-shape harvesting prematurely.
+                fail_nodes = fail_nodes.saturating_add(used / 3);
+            }
+            for sub in chunk.chunks(4) {
+                if sub.len() >= 2
+                    && chunk.len() > 4
+                    && fail_nodes < fail_cap
+                    && tot_nodes < tot_cap
+                {
+                    let mut sub_sh = cert_sh;
+                    let mut sub_w = 0u128;
+                    for &(w, si) in sub {
+                        sub_sh.set(si);
+                        sub_w = sub_w.saturating_add(w);
+                    }
+                    let (ok, used, _) = try_follow(sub_sh, &mut self.solver, chunk_b);
+                    tot_nodes = tot_nodes.saturating_add(used);
+                    if ok {
+                        cert_sh = sub_sh;
+                        cert_w = cert_w.saturating_add(sub_w);
+                        rem_left = rem_left.saturating_sub(sub_w);
+                        continue;
+                    }
+                    fail_nodes = fail_nodes.saturating_add(used / 3);
+                }
+                for &(w, si) in sub {
+                    if fail_nodes >= fail_cap
+                        || tot_nodes >= tot_cap
+                        || cert_w.saturating_add(rem_left) <= old_lb
+                    {
+                        break 'grow;
+                    }
+                    rem_left = rem_left.saturating_sub(w);
+                    let mut cand_sh = cert_sh;
+                    cand_sh.set(si);
+                    let (mut ok, used, retryable) = try_follow(cand_sh, &mut self.solver, one_b);
+                    tot_nodes = tot_nodes.saturating_add(used);
+                    if !ok
+                        && retryable
+                        && resynth_nodes < resynth_cap
+                        && fail_nodes < fail_cap
+                        && tot_nodes < tot_cap
+                        && w.saturating_mul(160) >= old_lb.max(cert_w)
+                    {
+                        ok = try_synth(cand_sh, &mut self.solver, synth_b);
+                        let rnodes = self.solver.nodes();
+                        resynth_nodes = resynth_nodes.saturating_add(rnodes);
+                        tot_nodes = tot_nodes.saturating_add(rnodes);
+                        if !ok {
+                            fail_nodes = fail_nodes.saturating_add(rnodes);
+                        }
+                    } else if !ok {
+                        fail_nodes = fail_nodes.saturating_add(used);
+                    }
+                    if ok {
+                        cert_sh = cand_sh;
+                        cert_w = cert_w.saturating_add(w);
+                    }
+                }
+            }
+        }
+
+        if cert_w <= old_lb {
+            self.lines[idx].core_synth_fail_budget = warm_b;
+            self.solver.finish_hint_tx(core_tx, false);
+            return false;
+        }
+        let Some(core_root) =
+            build_state_with_explicit_pins(&self.root, self.ctx, cert_sh, &pe, &pw)
+        else {
+            self.solver.finish_hint_tx(core_tx, false);
+            return false;
+        };
+        let mut new_combo = SingleDummyCombination {
+            layouts: 0,
+            prob_pct: 0.0,
+            leads: self.lines[idx].combo.leads.clone(),
+            states: Vec::new(),
+            clauses: Vec::new(),
+        };
+        insert_merged_states_into_combo(
+            &self.root,
+            self.ctx,
+            self.total_layouts,
+            &mut new_combo,
+            std::slice::from_ref(&core_root),
+        );
+        if new_combo.layouts <= old_lb {
+            self.lines[idx].core_synth_fail_budget = warm_b;
+            self.solver.finish_hint_tx(core_tx, false);
+            return false;
+        }
+        self.lines[idx].core_synth_fail_budget = 0;
+
+        // Exact disjoint redistribution: `old_combo \ new_combo` returns to `pending_live`, while
+        // `new_combo` is subtracted from `pending_live` (and any unabsorbed piece of popped `r_st`
+        // returns too), keeping `LB + pending == UB` bit-for-bit identical to `old_ub`!
+        let mut returned: Vec<(u128, State)> = Vec::new();
+        for old_st in &self.lines[idx].combo.states {
+            for dst in subtract_combo_from_state(&self.root, self.ctx, old_st, &new_combo) {
+                let dw = count_layouts(&dst, self.ctx);
+                if dw > 0 {
+                    returned.push((dw, dst));
+                }
+            }
+        }
+        if sweep_after {
+            for rst_rem in subtract_combo_from_state(&self.root, self.ctx, r_st, &new_combo) {
+                let rw = count_layouts(&rst_rem, self.ctx);
+                if rw > 0 {
+                    returned.push((rw, rst_rem));
+                }
+            }
+        }
+
+        self.solver.finish_hint_tx(core_tx, true);
+        self.solver.finish_hint_tx(tx, true);
+        self.lines[idx].combo = new_combo;
+        self.lines[idx].vc_pruned_moves.clear();
+        self.solver
+            .drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
+        self.lines[idx].subtract_from_pending(&self.root, self.ctx, &core_root);
+        let ret_b = self.cfg.initial_leaf_budget.max(300_000);
+        for (dw, dst) in returned {
+            let (dpe, dpw) = explicit_pins_relative_to_root(&dst, &self.root, self.ctx);
+            if let Some(pb) = self.lines[idx].swept_pins.get_mut(&(dpe, dpw)) {
+                if *pb == u64::MAX {
+                    *pb = warm_b;
+                }
+            }
             self.lines[idx].push_item(1, dw, ret_b, dst);
         }
         debug_assert_eq!(self.lines[idx].ub(), old_ub);
@@ -8563,5 +9059,126 @@ mod tests {
         let mut qt_sv = Solver::new(SolveConfig::default());
         let lds = crate::exact_sd::extract_line_leads(&qt_root, &qt_ctx, 3, &mut qt_sv, 50_000);
         assert!(!lds.is_empty(), "0-node quick-tricks win must return a winning lead");
+    }
+
+    #[test]
+    fn test_same_family_chunked_core_upgrade_preserves_exact_ub_and_zero_fusion() {
+        // Multi-break trump safety-play position: leading a low trump caters simultaneously to
+        // `2-2`, `3-1`, and `1-3` breaks as a single unpinned `State`, upgrading past a partial
+        // `2-2`-only core while keeping `LB + pending == UB` exact and zero-fusion certified.
+        let north = parse_hand("A2.A982..").unwrap();
+        let south = parse_hand("3.K763.A.").unwrap();
+        let opp_cards = parse_hand("KQ54.QJT4.5432.").unwrap();
+        let (ctx, root) = RootContext::build(&DealProblem {
+            north,
+            south,
+            opp_cards,
+            trump: Some(Suit::Hearts),
+            lead: Player::North,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        })
+        .unwrap();
+
+        let mut wl =
+            WorklistSymbolicSuitPlay::new(&root, &ctx, 5, AnytimeSuitPlayConfig::default());
+        wl.step();
+        wl.step();
+        assert!(!wl.lines.is_empty());
+
+        // Seed the first line covering only two `♥2-2` shapes plus a tiny pinned sliver, then
+        // invoke `try_same_family_chunked_core_upgrade` directly with an uncovered `♥3-1` shape.
+        let mut s22 = ShapeSet::EMPTY;
+        let mut r31 = ShapeSet::EMPTY;
+        let mut s_pin = ShapeSet::EMPTY;
+        for (si, sh) in ctx.shapes.iter().enumerate() {
+            if !root.valid_shapes.contains(si) {
+                continue;
+            }
+            if sh[1] == 2 && s22.count_ones() < 2 {
+                s22.set(si);
+            } else if sh[1] == 3 && r31.is_empty() {
+                r31.set(si);
+            } else if sh[1] == 1 && s_pin.is_empty() {
+                s_pin.set(si);
+            }
+        }
+        let base_st = build_state_with_explicit_pins(&root, &ctx, s22, &[0; 4], &[0; 4]).unwrap();
+        let r_st = build_state_with_explicit_pins(&root, &ctx, r31, &[0; 4], &[0; 4]).unwrap();
+        let mut pe_q = [0u16; 4];
+        pe_q[1] = 1u16 << 10; // ♥Q in East
+        let pin_st = build_state_with_explicit_pins(&root, &ctx, s_pin, &pe_q, &[0; 4]).unwrap();
+
+        let idx = 0;
+        let c0 = wl.lines[0].combo.leads[0];
+        // Reset line `idx` cleanly to `combo = {base_st, pin_st}` with exact complement pending.
+        let mut fresh_pending = vec![root];
+        let mut combo = SingleDummyCombination {
+            layouts: 0,
+            prob_pct: 0.0,
+            leads: vec![c0],
+            states: Vec::new(),
+            clauses: Vec::new(),
+        };
+        insert_merged_states_into_combo(&root, &ctx, wl.total_layouts, &mut combo, &[base_st, pin_st]);
+        fresh_pending = fresh_pending
+            .into_iter()
+            .flat_map(|p| subtract_combo_from_state(&root, &ctx, &p, &combo))
+            .collect();
+        wl.lines[idx].combo = combo;
+        wl.lines[idx].pending_live.clear();
+        wl.lines[idx].pending_dead.clear();
+        wl.lines[idx].pending_layouts = 0;
+        wl.lines[idx].unmergeable_layouts = 0;
+        wl.lines[idx].has_vc_unmergeable = false;
+        wl.lines[idx].core_synth_fail_budget = 0;
+        for p in fresh_pending {
+            let pw = count_layouts(&p, &ctx);
+            if pw > 0 {
+                wl.lines[idx].push_item(1, pw, 200_000, p);
+            }
+        }
+        let old_lb = wl.lines[idx].lb();
+        let old_ub = wl.lines[idx].ub();
+        assert_eq!(old_ub, wl.total_layouts);
+
+        let r_w = count_layouts(&r_st, &ctx);
+        let mut seed_sh = r31;
+        seed_sh.set(s22.iter_ones().next().unwrap());
+        let tx = wl.solver.begin_hint_tx();
+        let upgraded = wl.try_same_family_chunked_core_upgrade(
+            idx, c0, [0; 4], [0; 4], seed_sh, &r_st, r_w, 300_000, old_lb, false, tx,
+        );
+        assert!(upgraded, "chunked core upgrade must expand across multi-break trump shapes");
+        assert!(wl.lines[idx].lb() > old_lb, "LB must strictly increase");
+        assert_eq!(wl.lines[idx].ub(), old_ub, "UB must stay bit-for-bit exact (including returned pin_st)");
+        assert_eq!(wl.lines[idx].combo.states.len(), 1);
+        assert_eq!(
+            count_layouts(&wl.lines[idx].combo.states[0], &ctx),
+            wl.lines[idx].lb()
+        );
+        // Verify zero overlap between `combo` and `pending` and exact zero-fusion strategy.
+        let pending_sum: u128 = wl.lines[idx]
+            .pending_live
+            .iter()
+            .chain(wl.lines[idx].pending_dead.iter())
+            .map(|it| {
+                let rem: u128 = subtract_combo_from_state(&root, &ctx, &it.state, &wl.lines[idx].combo)
+                    .iter()
+                    .map(|s| count_layouts(s, &ctx))
+                    .sum();
+                let w = count_layouts(&it.state, &ctx);
+                assert_eq!(rem, w, "pending item must be disjoint from upgraded combo");
+                w
+            })
+            .sum();
+        assert_eq!(pending_sum, wl.lines[idx].pending_layouts);
+        assert_eq!(wl.lines[idx].lb() + pending_sum, wl.total_layouts);
+
+        let core_after = wl.lines[idx].combo.states[0].apply_move(&ctx, c0).unwrap();
+        let mut fresh = Solver::new(SolveConfig::default());
+        let (ok, _) = fresh.can_make(&core_after, &ctx, 5);
+        assert!(ok && !fresh.aborted(), "upgraded single-State core must be 100% zero-fusion SD-winnable");
     }
 }
