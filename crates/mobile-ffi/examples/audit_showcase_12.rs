@@ -1,9 +1,8 @@
 use serde_json::Value;
 use std::collections::HashSet;
 use std::time::Instant;
-use sure_tricks_engine::{
+use sure_tricks_engine::{AnytimeSuitPlayConfig, 
     parse_hand, solve_symbolic_suitplay_anytime, Card, DealProblem, Player, RootContext, Suit,
-    SymbolicSuitPlayConfig,
 };
 
 fn parse_suit(s: &str) -> Option<Suit> {
@@ -87,21 +86,13 @@ fn main() {
         }
 
         let cards_left = ctx.cards_per_hand.saturating_sub(state.tricks_played);
-        let is_large = cards_left >= 9;
-        let cfg = SymbolicSuitPlayConfig {
-            root_sure_tricks_budget: Some(if is_large { 600_000 } else { 400_000 }),
-            max_splits: if cards_left >= 10 { 96 } else { 256 },
-            dd_win_node_budget: 250_000,
-            dd_dead_node_budget: 120_000,
-            dd_time_budget: None,
-            flatten_time_budget: None,
-            max_regions: None,
-            dp_leaf_node_budget: 250_000,
-            dp_node_budget: 6_000_000,
-            dp_time_budget: None,
-            max_front_size: 24,
-            max_dp_tricks: if cards_left <= 8 { u8::MAX } else { 0 },
+        let cfg = AnytimeSuitPlayConfig {
+            max_steps: Some(((if cards_left >= 10 { 96 } else { 256 }) as u64).saturating_mul(4).max(250)),
+            initial_dd_win_budget: 250_000,
+            initial_dd_dead_budget: 120_000,
+            initial_leaf_budget: 250_000,
             tt_mb: 16,
+            ..AnytimeSuitPlayConfig::default()
         };
 
         let t0 = Instant::now();

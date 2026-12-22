@@ -4,9 +4,9 @@ use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use sure_tricks_engine::{
+use sure_tricks_engine::{AnytimeSuitPlayConfig, 
     compute_fail_clauses, parse_hand, solve_symbolic_suitplay, Card, DealProblem, Player,
-    RootContext, SolveConfig, Solver, Suit, SymbolicSuitPlayConfig,
+    RootContext, SolveConfig, Solver, Suit,
 };
 
 const FULL_SUIT_MASK: u16 = 0x1FFF;
@@ -229,21 +229,15 @@ fn solve_one(cand: &DivCandidate) -> SolvedDivDeal {
         }
     }
 
-    let cfg = SymbolicSuitPlayConfig {
-        root_sure_tricks_budget: Some(if is_large { 500_000 } else { 400_000 }),
-        max_splits: if is_large { 96 } else { 192 },
-        dd_win_node_budget: if is_large { 120_000 } else { 180_000 },
-        dd_dead_node_budget: if is_large { 60_000 } else { 100_000 },
-        dd_time_budget: Some(Duration::from_millis(5000)),
-        flatten_time_budget: Some(Duration::from_millis(800)),
-        max_regions: None,
-        dp_leaf_node_budget: if is_large { 100_000 } else { 180_000 },
-        dp_node_budget: if is_large { 900_000 } else { 1_500_000 },
-        dp_time_budget: Some(Duration::from_millis(4000)),
-        max_front_size: 16,
-        max_dp_tricks: if is_large { 1 } else { u8::MAX },
-        tt_mb: 8,
-    };
+    let cfg = AnytimeSuitPlayConfig {
+            max_steps: Some(((if is_large { 96 } else { 192 }) as u64).saturating_mul(4).max(250)),
+            initial_dd_win_budget: if is_large { 120_000 } else { 180_000 },
+            initial_dd_dead_budget: if is_large { 60_000 } else { 100_000 },
+            initial_leaf_budget: if is_large { 100_000 } else { 180_000 },
+            time_budget: Some(Duration::from_millis(4000)),
+            tt_mb: 8,
+            ..AnytimeSuitPlayConfig::default()
+        };
 
     let res = solve_symbolic_suitplay(&state, &ctx, cand.target, &cfg);
     let total = res.total_layouts.max(1) as f64;

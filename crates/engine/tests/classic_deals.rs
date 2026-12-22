@@ -12,8 +12,8 @@
 use std::time::Instant;
 
 use sure_tricks_engine::types::{SuitMask, FULL_SUIT_MASK};
-use sure_tricks_engine::{
-    solve_symbolic_suitplay, SymbolicSuitPlayConfig,
+use sure_tricks_engine::{AnytimeSuitPlayConfig, 
+    solve_symbolic_suitplay,
     parse_hand, Card, DealProblem, Player, RootContext, SolveConfig, SolveResult, Solver, Suit,
 };
 
@@ -705,10 +705,9 @@ fn deal_11_helgemo_2011_hand_of_the_year() {
 
 #[test]
 fn deal_12_symbolic_suitplay_guarantees_sure_tricks() {
-    let exact_sure_cfg = SymbolicSuitPlayConfig {
-        root_sure_tricks_budget: None, // Unlimited root pre-check -> 100% sure-tricks guarantee!
-        ..SymbolicSuitPlayConfig::default()
-    };
+    let exact_sure_cfg = AnytimeSuitPlayConfig {
+            ..AnytimeSuitPlayConfig::default()
+        };
 
     // 1. Kelsey Safety Play (AK95/32 opposite QT632/A, target 6/6 tricks)
     let p1 = make_endgame("AK95.32..", "QT632.A..", "J874.KQJT9876..", Some(Suit::Spades), Player::South);
@@ -818,21 +817,14 @@ fn helgemo_25_shapes_ha_target_12_exact() {
     );
 
     // Verify target 13 with the live anytime WASM config: no bogus truncated alts, monotonic refinement!
-    let wasm_cfg = SymbolicSuitPlayConfig {
-        root_sure_tricks_budget: Some(600_000),
-        max_splits: 96,
-        dd_win_node_budget: 250_000,
-        dd_dead_node_budget: 120_000,
-        dd_time_budget: None,
-        flatten_time_budget: None,
-        max_regions: None,
-        dp_leaf_node_budget: 250_000,
-        dp_node_budget: 6_000_000,
-        dp_time_budget: None,
-        max_front_size: 24,
-        max_dp_tricks: 0,
-        tt_mb: 16,
-    };
+    let wasm_cfg = AnytimeSuitPlayConfig {
+            max_steps: Some((96 as u64).saturating_mul(4).max(250)),
+            initial_dd_win_budget: 250_000,
+            initial_dd_dead_budget: 120_000,
+            initial_leaf_budget: 250_000,
+            tt_mb: 16,
+            ..AnytimeSuitPlayConfig::default()
+        };
     let mut snap_idx = 0usize;
     let r13 = sure_tricks_engine::solve_symbolic_suitplay_anytime(&st, &ctx, 13, &wasm_cfg, |snap, is_ref, label| {
         snap_idx += 1;
@@ -852,7 +844,7 @@ fn helgemo_25_shapes_ha_target_12_exact() {
         r13.dd_win_layouts,
         r13.dd_dead_layouts,
         r13.dd_unknown_layouts,
-        r13.dd_win_leaves,
+        r13.regions_count,
         r13.dd_splits_used,
         r13.best_combination.leads,
         r13.best_combination.prob_pct,
@@ -883,21 +875,14 @@ fn repro_deal2_c4_c8_soundness_invariant() {
     ] {
         st = st.apply_move(&ctx, c).unwrap();
     }
-    let wasm_cfg = SymbolicSuitPlayConfig {
-        root_sure_tricks_budget: Some(600_000),
-        max_splits: 96,
-        dd_win_node_budget: 250_000,
-        dd_dead_node_budget: 120_000,
-        dd_time_budget: None,
-        flatten_time_budget: None,
-        max_regions: None,
-        dp_leaf_node_budget: 250_000,
-        dp_node_budget: 6_000_000,
-        dp_time_budget: None,
-        max_front_size: 24,
-        max_dp_tricks: 0,
-        tt_mb: 16,
-    };
+    let wasm_cfg = AnytimeSuitPlayConfig {
+            max_steps: Some((96 as u64).saturating_mul(4).max(250)),
+            initial_dd_win_budget: 250_000,
+            initial_dd_dead_budget: 120_000,
+            initial_leaf_budget: 250_000,
+            tt_mb: 16,
+            ..AnytimeSuitPlayConfig::default()
+        };
     let res = sure_tricks_engine::solve_symbolic_suitplay_anytime(&st, &ctx, 10, &wasm_cfg, |_, _, _| {});
     let dd_ceil = res.total_layouts.saturating_sub(res.dd_dead_layouts);
     println!(

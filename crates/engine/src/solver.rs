@@ -2,7 +2,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::dd::{DdSolver, DdState};
-use crate::exact_sd::{FastHashMap, FastHashSet, UnionCache, UnionMemoKey};
+use crate::hash::{FastHashMap, FastHashSet};
+use crate::union_solver::{UnionCache, UnionMemoKey};
 use crate::quick_tricks;
 use crate::state::{MoveBuf, RootContext, State};
 use crate::tt::{
@@ -3106,7 +3107,7 @@ mod tests {
                 return false;
             }
             if st.trick_len == 0
-                && crate::exact_sd::public_hull_quick_tricks_makes(
+                && crate::union_solver::public_hull_quick_tricks_makes(
                     st,
                     hull,
                     ctx,

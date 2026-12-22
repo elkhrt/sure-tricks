@@ -48,6 +48,13 @@ char *sure_tricks_shape_matrix_json(const char *req_json);
  */
 char *sure_tricks_specify_json(const char *req_json);
 
+/*
+ * Solves a Single-Dummy Maximum-Probability deal described by a UTF-8 JSON
+ * `MaxProbRequest`. Returns a heap-allocated NUL-terminated JSON `MaxProbResponse`
+ * string that must be freed with `sure_tricks_free_string`.
+ */
+char *sure_tricks_max_prob_json(const char *req_json);
+
 /**
  * Frees a C string previously returned by sure_tricks_solve_json(),
  * sure_tricks_validate_json(), sure_tricks_compare_json(),

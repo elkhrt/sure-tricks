@@ -13,7 +13,8 @@
 //!   root line `A` is proven to win all layouts `B` wins or could still win
 //!   (`Covered(B) ∪ Pending(B) ⊆ Covered(A)` and `LB(A) > LB(B)`).
 
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::BinaryHeap;
+use crate::hash::{FastHashMap, FastHashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
@@ -804,7 +805,7 @@ struct CandidateLine {
     pending_dead: BinaryHeap<LineWorkItem>,
     pending_layouts: u128,
     unmergeable_layouts: u128,
-    swept_pins: HashMap<([u16; 4], [u16; 4]), u64>,
+    swept_pins: FastHashMap<([u16; 4], [u16; 4]), u64>,
     /// Deterministic queue of discovered 2-pin refinements (including Boolean 2-variable cells)
     /// awaiting promotion once primary 1-pin sweeps complete.
     queued_2pins: std::collections::BTreeMap<([u16; 4], [u16; 4]), u128>,
@@ -812,10 +813,10 @@ struct CandidateLine {
     seq: u32,
     /// Per-line strategy hint overlay: preserves this line's own proven Trick 2–12 hints across
     /// interleaved steps of other lines without wiping shared endgame hints in `solver.hint_tt`.
-    hint_overlay: crate::exact_sd::FastHashMap<u64, Card>,
+    hint_overlay: FastHashMap<u64, Card>,
     /// Monotonic cache of `(public_path_after_first_lead, move)` proven non-viable for this
     /// line's covered set `C` (used by anytime Lazy Viable-Move Pruning `V_C`).
-    vc_pruned_moves: HashSet<(Vec<Card>, Card)>,
+    vc_pruned_moves: FastHashSet<(Vec<Card>, Card)>,
     /// True once any layout was added to `unmergeable_layouts` via `C`-conditional exclusion
     /// (rather than `C`-independent post-lead DD refutation).
     has_vc_unmergeable: bool,
@@ -900,8 +901,7 @@ impl CandidateLine {
     }
 }
 
-/// Unified priority-queue single-dummy solver with the same public API as
-/// `AnytimeSymbolicSuitPlay` for direct side-by-side comparison.
+/// Anytime exact zero-fusion single-dummy solver over symbolic layout partitions.
 pub struct WorklistSymbolicSuitPlay<'a> {
     root: State,
     ctx: &'a RootContext,
@@ -933,11 +933,11 @@ pub struct WorklistSymbolicSuitPlay<'a> {
     next_line_id: usize,
     /// Tracks `(line_a_id, pe, pw)` pairs already attempted by `try_fuse_same_lead_peer` at a
     /// given budget so we never repeat the same peer fusion at the same budget.
-    fused_peer_pins: HashMap<(usize, [u16; 4], [u16; 4]), u64>,
+    fused_peer_pins: FastHashMap<(usize, [u16; 4], [u16; 4]), u64>,
     /// Sound concrete DD-loss witness cache keyed by `(first_lead, shape_idx)`: a concrete
     /// losing layout `(ew, ww)` consistent with any `(pe, pw)` proves `(first_lead, sidx, pe, pw)`
     /// is NOT 100% SD-winnable in O(1) bitwise ops (~1ns), skipping Phase A symbolic search!
-    lead_shape_dd_losses: HashMap<(Option<Card>, usize), Vec<([SuitMask; 4], [SuitMask; 4])>>,
+    lead_shape_dd_losses: FastHashMap<(Option<Card>, usize), Vec<([SuitMask; 4], [SuitMask; 4])>>,
     /// Deferred `(weight, src_line_id, seed_state, leads)` conflict branches queued during primary
     /// pin sweeps so existing lines harvest their core layouts before spawning conflict branches.
     deferred_spawns: Vec<(u128, usize, State, Vec<Card>)>,
@@ -945,7 +945,7 @@ pub struct WorklistSymbolicSuitPlay<'a> {
     /// on proven live global blocks, drained one spawn per step to avoid multi-lead step stalls.
     pending_alt_leads: std::collections::VecDeque<(u128, State, Card)>,
     /// Escalating per-lead discovery budget for legal root plays not yet represented in `lines`.
-    unspawned_lead_budgets: HashMap<Card, u64>,
+    unspawned_lead_budgets: FastHashMap<Card, u64>,
     strictly_pruned_count: usize,
 }
 
@@ -988,11 +988,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             live_regions_count: 0,
             lines: Vec::new(),
             next_line_id: 0,
-            fused_peer_pins: HashMap::new(),
-            lead_shape_dd_losses: HashMap::new(),
+            fused_peer_pins: FastHashMap::default(),
+            lead_shape_dd_losses: FastHashMap::default(),
             deferred_spawns: Vec::new(),
             pending_alt_leads: std::collections::VecDeque::new(),
-            unspawned_lead_budgets: HashMap::new(),
+            unspawned_lead_budgets: FastHashMap::default(),
             strictly_pruned_count: 0,
         }
     }
@@ -1087,17 +1087,21 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // Top distinct-opening-lead non-strictly-dominated lines for UI display.
         let mut sorted: Vec<&CandidateLine> = self.lines.iter().collect();
         sorted.sort_by(|a, b| b.lb().cmp(&a.lb()).then_with(|| a.id.cmp(&b.id)));
-        let best_lead = best_combo.leads.first().copied();
+        let canon = |c: Card| self.root.canonicalize_touching_card(c);
         let mut seen_leads: Vec<Card> = Vec::new();
-        if let Some(bl) = best_lead {
-            seen_leads.push(bl);
+        if let Some(bl) = best_combo.leads.first().copied() {
+            seen_leads.push(canon(bl));
         }
         let mut alts = Vec::new();
         for l in sorted {
-            if let Some(c0) = l.combo.leads.first().copied() {
+            if let Some(c0) = l.combo.leads.first().copied().map(canon) {
                 if !seen_leads.contains(&c0) && l.lb() > 0 {
                     seen_leads.push(c0);
-                    alts.push(l.combo.clone());
+                    let mut c = l.combo.clone();
+                    if let Some(first) = c.leads.first_mut() {
+                        *first = c0;
+                    }
+                    alts.push(c);
                 }
             }
         }
@@ -1119,7 +1123,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         AnytimeSuitPlaySnapshot {
             phase,
             done: self.done,
-            rounds_completed: (self.step_count / 16) as u32,
+            steps_completed: self.step_count,
             total_layouts: self.total_layouts,
             dd_splits_used: self.dd_splits_used,
             dd_win_layouts: eff_dd_win,
@@ -1609,7 +1613,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 best_fam = Some((tier, prev_b, w, pe, pw));
             }
         };
-        let mut active_set: HashSet<([u16; 4], [u16; 4])> = HashSet::new();
+        let mut active_set: FastHashSet<([u16; 4], [u16; 4])> = FastHashSet::default();
         if !conj_only {
         for st in &self.lines[bi].combo.states {
             let n_fl: u32 = st.floating.iter().map(|m| m.count_ones()).sum();
@@ -4445,12 +4449,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             pending_dead: BinaryHeap::new(),
             pending_layouts: 0,
             unmergeable_layouts: 0,
-            swept_pins: HashMap::new(),
+            swept_pins: FastHashMap::default(),
             queued_2pins: std::collections::BTreeMap::new(),
             steps_taken: 0,
             seq: 0,
-            hint_overlay: crate::exact_sd::FastHashMap::default(),
-            vc_pruned_moves: HashSet::new(),
+            hint_overlay: FastHashMap::default(),
+            vc_pruned_moves: FastHashSet::default(),
             has_vc_unmergeable: false,
             core_synth_fail_budget: 0,
         };
@@ -7337,7 +7341,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     &root_after,
                     self.ctx,
                     self.target,
-                    first_lead,
+                    Some(first_lead),
                     &self.lines[idx].combo,
                     r_st,
                     &mut self.solver,
@@ -7568,7 +7572,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         &root_after,
                         self.ctx,
                         self.target,
-                        first_lead,
+                        Some(first_lead),
                         &self.lines[idx].combo,
                         r_st,
                         &mut self.solver,
@@ -9566,15 +9570,38 @@ mod tests {
             "Expected best line to prove exact LB == UB, got {:?}",
             summary[0]
         );
-        // Both fixed-direction finesse lines (1236/1716 = 72.03% and 1230/1716 = 71.68%) are
-        // non-strictly-dominated and must survive with exact LB == UB!
+        // Either the solver reaches the exact SD optimum on `♥A` (1365/1716 = 79.55%, discovering
+        // East's ♥ length on Tricks 1–3 and finessing ♣Q against the hand with more vacant spaces,
+        // which legitimately B&B-prunes the same-lead `!forbidden.is_empty()` 1230/1716 branch),
+        // or both fixed-direction lines (1236/1716 and 1230/1716) survive with exact LB == UB.
+        // In all cases, independently certify the best line is 100% zero-fusion.
+        let mut verify = Solver::new(SolveConfig {
+            tt_mb: 8,
+            max_nodes: None,
+            use_quick_tricks: false,
+            use_dd_upper_bound: false,
+        });
+        let c0 = snap.best_combination.leads[0];
+        let after: Vec<State> = snap
+            .best_combination
+            .states
+            .iter()
+            .map(|s| s.apply_move(&ctx, c0).unwrap())
+            .collect();
+        assert_eq!(
+            can_make_union(&after, &ctx, 7, &mut verify, 5_000_000),
+            Some(true),
+            "best line must be certified zero-fusion by a fresh solver"
+        );
+        let reached_exact_opt = snap.best_combination.layouts == exact.best_win_layouts;
         let has_line_b = summary.iter().any(|&(_, lb, ub, _, _)| {
             (lb - (1230.0 / 1716.0 * 100.0)).abs() < 0.05
                 && (ub - (1230.0 / 1716.0 * 100.0)).abs() < 0.05
         });
         assert!(
-            has_line_b,
-            "Expected non-strictly-dominated Line B (1230/1716 = 71.68% exact LB == UB) to survive, got {:?}",
+            reached_exact_opt || has_line_b,
+            "Expected exact SD optimum ({}/1716) or non-dominated Line B (1230/1716) to survive, got {:?}",
+            exact.best_win_layouts,
             summary
         );
     }

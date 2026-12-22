@@ -1,8 +1,5 @@
-use std::collections::{BinaryHeap, HashMap};
-use std::time::Duration;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Instant;
-
+use crate::exact_oracle::extract_up_to_two_witnesses;
+use crate::hash::{FastHashMap, FastHashSet};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -126,7 +123,7 @@ const OPTIMISTIC_MEMO_LIMIT: usize = 65_536;
 /// - If `node_budget` is exceeded, conservatively returns `true` (never false-prunes).
 pub fn can_ever_make(state: &State, ctx: &RootContext, target: u8, node_budget: u64) -> bool {
     let mut nodes = 0u64;
-    let mut memo: HashMap<OptimisticKey, bool> = HashMap::new();
+    let mut memo: FastHashMap<OptimisticKey, bool> = FastHashMap::default();
     let (res, _aborted) = can_ever_make_inner(state, ctx, target, node_budget, &mut nodes, &mut memo);
     res
 }
@@ -139,7 +136,7 @@ fn can_ever_make_inner(
     target: u8,
     node_budget: u64,
     nodes: &mut u64,
-    memo: &mut HashMap<OptimisticKey, bool>,
+    memo: &mut FastHashMap<OptimisticKey, bool>,
 ) -> (bool, bool) {
     if state.tricks_ns >= target {
         return (true, false);
@@ -364,7 +361,7 @@ fn order_moves_optimistic(
 /// - Returns `DominanceResult::Counterexample` with an exact concrete remaining layout `(east, west)`
 ///   and exact double-dummy trick counts `dd_a < target <= dd_b` if such a layout exists.
 /// - Returns `DominanceResult::Aborted` if `cfg.max_splits` or node budgets prevent completion.
-pub fn check_dd_dominance(
+pub(crate) fn check_dd_dominance(
     state: &State,
     ctx: &RootContext,
     play_a: Card,
@@ -561,42 +558,6 @@ fn run_can_make_bounded(
 
 /// Extracts up to 2 diverse concrete witness layouts from `sub_state`
 /// (from the first and last active shapes when multiple shapes remain).
-fn extract_up_to_two_witnesses(
-    sub_state: &State,
-    ctx: &RootContext,
-) -> Vec<([SuitMask; 4], [SuitMask; 4])> {
-    let mut first_idx = None;
-    let mut last_idx = None;
-    for idx in sub_state.valid_shapes.iter_ones() {
-        if first_idx.is_none() {
-            first_idx = Some(idx);
-        }
-        last_idx = Some(idx);
-    }
-
-    let mut out = Vec::with_capacity(2);
-    if let Some(i1) = first_idx {
-        if let Some(w1) = sub_state.extract_witness_for_shape(ctx, i1) {
-            out.push(w1);
-        }
-    }
-    if let Some(i2) = last_idx {
-        if Some(i2) != first_idx {
-            if let Some(w2) = sub_state.extract_witness_for_shape(ctx, i2) {
-                out.push(w2);
-            }
-        }
-    }
-    if out.is_empty() {
-        if let Some(w) = sub_state.extract_witness_layout(ctx) {
-            out.push(w);
-        }
-    }
-    out
-}
-
-/// Builds a concrete `State` (with `floating == [0; 4]`) from `sub_state` and a valid
-/// `(east_remaining, west_remaining)` layout.
 fn pin_concrete_layout(
     sub_state: &State,
     ctx: &RootContext,
@@ -619,7 +580,7 @@ fn pin_concrete_layout(
 /// Picks the best floating card to branch on:
 /// 1. Highest floating trump card
 /// 2. Highest remaining floating card across all suits
-fn pick_split_card(state: &State, ctx: &RootContext) -> Option<Card> {
+pub(crate) fn pick_split_card(state: &State, ctx: &RootContext) -> Option<Card> {
     if let Some(trump) = ctx.trump {
         let ts = trump.index();
         if state.floating[ts] != 0 {
@@ -640,7 +601,7 @@ fn pick_split_card(state: &State, ctx: &RootContext) -> Option<Card> {
     best_card.map(|(r, s)| Card::new(Suit::from_usize(s), r))
 }
 
-fn pin_card_to_east(state: &State, ctx: &RootContext, card: Card) -> Option<State> {
+pub(crate) fn pin_card_to_east(state: &State, ctx: &RootContext, card: Card) -> Option<State> {
     let s = card.suit_idx();
     let bit = card.bit();
     if (state.floating[s] & bit) == 0 {
@@ -661,7 +622,7 @@ fn pin_card_to_east(state: &State, ctx: &RootContext, card: Card) -> Option<Stat
     Some(next)
 }
 
-fn pin_card_to_west(state: &State, ctx: &RootContext, card: Card) -> Option<State> {
+pub(crate) fn pin_card_to_west(state: &State, ctx: &RootContext, card: Card) -> Option<State> {
     let s = card.suit_idx();
     let bit = card.bit();
     if (state.floating[s] & bit) == 0 {
@@ -787,7 +748,7 @@ struct VcContext<'a> {
     solver: &'a mut crate::solver::Solver,
     /// Monotonic per-line cache of `(public_path, move)` proven non-viable for `C`.
     /// Because `C ⊆ C' ⇒ V_{C'}(p) ⊆ V_C(p)`, pruned moves remain 100% sound forever as `C` grows.
-    pruned_moves: &'a mut std::collections::HashSet<(Vec<Card>, Card)>,
+    pruned_moves: &'a mut FastHashSet<(Vec<Card>, Card)>,
     /// Current public play path from the root of this `can_ever_make_fast_with_vc` call.
     path: Vec<Card>,
     /// Anytime node budget remaining for lazy `V_C` viability checks (zero fixed depth cap).
@@ -947,7 +908,7 @@ fn ordered_suit_list(ctx: &RootContext, hint_cards: &[Option<Card>]) -> [usize; 
 ///    added on top of `total_leader` (excluding suit `s`) or `total_leader + total_partner`
 ///    (when partner has `min_rem_partner[s] >= 1` in an uncashed suit `s`).
 #[inline]
-pub(crate) fn universal_quick_tricks_ew(state: &State, ctx: &RootContext) -> (u8, [u8; 4]) {
+fn universal_quick_tricks_ew(state: &State, ctx: &RootContext) -> (u8, [u8; 4]) {
     let leader_is_e = state.lead == Player::East;
     let (pinned_leader, pinned_partner) = if leader_is_e {
         (&state.pinned_e, &state.pinned_w)
@@ -1189,32 +1150,12 @@ pub fn can_ever_make_fast(
     dd_solver: &mut DdSolver,
 ) -> (bool, bool) {
     let mut tt = TranspositionTable::new_mb(4);
-    can_ever_make_fast_with_tt(state, ctx, target, node_budget, dd_solver, &mut tt, None)
+    let (ok, ab, _) = can_ever_make_fast_with_tt_nodes(state, ctx, target, node_budget, dd_solver, &mut tt, None);
+    (ok, ab)
 }
 
 /// Fast, 100%-sound DD-dead check with a reusable winning-ranks `TranspositionTable`
 /// and optional witness defender refutation hint `witness_def_move`.
-pub fn can_ever_make_fast_with_tt(
-    state: &State,
-    ctx: &RootContext,
-    target: u8,
-    node_budget: u64,
-    dd_solver: &mut DdSolver,
-    tt: &mut TranspositionTable,
-    witness_def_move: Option<Card>,
-) -> (bool, bool) {
-    let (ok, ab, _) = can_ever_make_fast_with_tt_nodes(
-        state,
-        ctx,
-        target,
-        node_budget,
-        dd_solver,
-        tt,
-        witness_def_move,
-    );
-    (ok, ab)
-}
-
 /// Same as `can_ever_make_fast_with_tt`, also returning the exact number of search nodes spent.
 pub fn can_ever_make_fast_with_tt_nodes(
     state: &State,
@@ -1264,7 +1205,7 @@ pub fn can_ever_make_fast_with_vc(
     solver: &mut crate::solver::Solver,
     dd_solver: &mut DdSolver,
     tt: &mut TranspositionTable,
-    pruned_moves: &mut std::collections::HashSet<(Vec<Card>, Card)>,
+    pruned_moves: &mut FastHashSet<(Vec<Card>, Card)>,
 ) -> (bool, bool, u64) {
     let root_ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
     let mut fctx = FastDeadCtx {
@@ -2379,34 +2320,6 @@ fn can_ever_make_fast_inner(
 }
 
 /// Configuration for symbolic partitioning of the complete DD-solvable layout set.
-#[derive(Clone, Debug)]
-pub struct SymbolicDdConfig {
-    /// Maximum number of symbolic splits (default: 4096).
-    pub max_splits: u32,
-    /// Per-check node budget for `Solver::can_make` win certification (default: 150_000).
-    pub win_node_budget: u64,
-    /// Per-check node budget for `can_ever_make_fast` dead certification (default: 100_000).
-    pub dead_node_budget: u64,
-    /// Optional wall-clock time budget.
-    pub time_budget: Option<Duration>,
-    /// TT size in MB for the internal `Solver` (default: 16).
-    pub tt_mb: usize,
-}
-
-impl Default for SymbolicDdConfig {
-    fn default() -> Self {
-        Self {
-            max_splits: 4_096,
-            win_node_budget: 150_000,
-            dead_node_budget: 100_000,
-            time_budget: None,
-            tt_mb: 16,
-        }
-    }
-}
-
-/// A clean, human-readable predicate over opponent hands used for symbolic DD splitting
-/// and exact Boolean formula simplification.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum DdSplitPred {
     /// East's original length in `suit` belongs to bitmask `east_lengths` (bit `k` = East has `k`).
@@ -2474,219 +2387,6 @@ impl DdSplitPred {
 }
 
 /// Exact simplified Boolean formula over `DdSplitPred` representing the DD-solvable layout set.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DdFormula {
-    True,
-    False,
-    Atom { pred: DdSplitPred, negated: bool },
-    And(Vec<DdFormula>),
-    Or(Vec<DdFormula>),
-    /// `base AND NOT (exc_1) AND NOT (exc_2) ...`
-    AndNot {
-        base: Box<DdFormula>,
-        exceptions: Vec<DdFormula>,
-    },
-}
-
-impl DdFormula {
-    /// Evaluate this formula on a concrete deal `(east_orig_lens, east_rem)`.
-    pub fn eval(&self, east_orig_lens: &[u8; 4], east_rem: &[SuitMask; 4]) -> bool {
-        match self {
-            DdFormula::True => true,
-            DdFormula::False => false,
-            DdFormula::Atom { pred, negated } => {
-                let v = pred.eval(east_orig_lens, east_rem);
-                if *negated { !v } else { v }
-            }
-            DdFormula::And(parts) => parts.iter().all(|p| p.eval(east_orig_lens, east_rem)),
-            DdFormula::Or(parts) => parts.iter().any(|p| p.eval(east_orig_lens, east_rem)),
-            DdFormula::AndNot { base, exceptions } => {
-                base.eval(east_orig_lens, east_rem)
-                    && exceptions.iter().all(|e| !e.eval(east_orig_lens, east_rem))
-            }
-        }
-    }
-
-    /// Format this formula concisely in human-readable bridge notation.
-    pub fn format(&self, ctx: &RootContext) -> String {
-        match self {
-            DdFormula::True => "always".to_string(),
-            DdFormula::False => "never".to_string(),
-            DdFormula::Atom { pred, negated } => pred.format(ctx, *negated),
-            DdFormula::And(parts) => {
-                let strs: Vec<String> = parts
-                    .iter()
-                    .map(|p| match p {
-                        DdFormula::Or(_) | DdFormula::AndNot { .. } => {
-                            format!("({})", p.format(ctx))
-                        }
-                        _ => p.format(ctx),
-                    })
-                    .collect();
-                strs.join(" and ")
-            }
-            DdFormula::Or(parts) => {
-                let strs: Vec<String> = parts
-                    .iter()
-                    .map(|p| match p {
-                        DdFormula::And(_) | DdFormula::AndNot { .. } => {
-                            format!("({})", p.format(ctx))
-                        }
-                        _ => p.format(ctx),
-                    })
-                    .collect();
-                strs.join(" or ")
-            }
-            DdFormula::AndNot { base, exceptions } => {
-                let mut out = match base.as_ref() {
-                    DdFormula::True => String::new(),
-                    DdFormula::Or(_) => format!("({})", base.format(ctx)),
-                    other => other.format(ctx),
-                };
-                for exc in exceptions {
-                    let e_str = match exc {
-                        DdFormula::Atom { pred, negated } => pred.format(ctx, !*negated),
-                        other => format!("not ({})", other.format(ctx)),
-                    };
-                    if out.is_empty() {
-                        out = e_str;
-                    } else {
-                        out.push_str(" and ");
-                        out.push_str(&e_str);
-                    }
-                }
-                if out.is_empty() {
-                    "always".to_string()
-                } else {
-                    out
-                }
-            }
-        }
-    }
-
-    /// Format top-level branches as concise bullet points (one bullet per top-level disjunct).
-    pub fn format_bullets(&self, ctx: &RootContext) -> Vec<String> {
-        match self {
-            DdFormula::Or(parts) => parts.iter().map(|p| format!("- {}", p.format(ctx))).collect(),
-            other => vec![format!("- {}", other.format(ctx))],
-        }
-    }
-
-    fn make_and(mut parts: Vec<DdFormula>) -> DdFormula {
-        let mut flat = Vec::new();
-        // Combine multiple `SuitLength` atoms on the same suit by intersecting their bitmasks!
-        let mut suit_masks: [Option<u16>; 4] = [None; 4];
-        const FULL_LEN_MASK: u16 = (1u16 << 14) - 1;
-
-        for p in parts.drain(..) {
-            match p {
-                DdFormula::False => return DdFormula::False,
-                DdFormula::True => {}
-                DdFormula::And(inner) => {
-                    for sub in inner {
-                        match sub {
-                            DdFormula::Atom {
-                                pred: DdSplitPred::SuitLength { suit, east_lengths },
-                                negated,
-                            } => {
-                                let m = if negated {
-                                    FULL_LEN_MASK & !east_lengths
-                                } else {
-                                    east_lengths
-                                };
-                                let slot = &mut suit_masks[suit.index()];
-                                *slot = Some(slot.map_or(m, |old| old & m));
-                            }
-                            other => flat.push(other),
-                        }
-                    }
-                }
-                DdFormula::Atom {
-                    pred: DdSplitPred::SuitLength { suit, east_lengths },
-                    negated,
-                } => {
-                    let m = if negated {
-                        FULL_LEN_MASK & !east_lengths
-                    } else {
-                        east_lengths
-                    };
-                    let slot = &mut suit_masks[suit.index()];
-                    *slot = Some(slot.map_or(m, |old| old & m));
-                }
-                other => flat.push(other),
-            }
-        }
-        // Emit intersected suit-length atoms first (cleanest reading order: ♠, ♥, ♦, ♣)
-        let mut merged = Vec::with_capacity(flat.len() + 4);
-        for (s, slot) in suit_masks.iter().enumerate() {
-            if let Some(m) = *slot {
-                if m == 0 {
-                    return DdFormula::False;
-                }
-                merged.push(DdFormula::Atom {
-                    pred: DdSplitPred::SuitLength {
-                        suit: Suit::from_usize(s),
-                        east_lengths: m,
-                    },
-                    negated: false,
-                });
-            }
-        }
-        merged.extend(flat);
-        match merged.len() {
-            0 => DdFormula::True,
-            1 => merged.pop().unwrap(),
-            _ => DdFormula::And(merged),
-        }
-    }
-
-    fn make_or(mut parts: Vec<DdFormula>) -> DdFormula {
-        let mut flat = Vec::new();
-        for p in parts.drain(..) {
-            match p {
-                DdFormula::True => return DdFormula::True,
-                DdFormula::False => {}
-                DdFormula::Or(inner) => flat.extend(inner),
-                other => flat.push(other),
-            }
-        }
-        match flat.len() {
-            0 => DdFormula::False,
-            1 => flat.pop().unwrap(),
-            _ => DdFormula::Or(flat),
-        }
-    }
-
-    fn make_and_not(base: DdFormula, mut exceptions: Vec<DdFormula>) -> DdFormula {
-        exceptions.retain(|e| !matches!(e, DdFormula::False));
-        if exceptions.iter().any(|e| matches!(e, DdFormula::True)) {
-            return DdFormula::False;
-        }
-        if exceptions.is_empty() {
-            return base;
-        }
-        match base {
-            DdFormula::False => DdFormula::False,
-            DdFormula::AndNot {
-                base: inner_base,
-                exceptions: mut inner_exc,
-            } => {
-                inner_exc.extend(exceptions);
-                DdFormula::AndNot {
-                    base: inner_base,
-                    exceptions: inner_exc,
-                }
-            }
-            other => DdFormula::AndNot {
-                base: Box::new(other),
-                exceptions,
-            },
-        }
-    }
-}
-
-/// A single un-nested conjunction of suit-length and card-location constraints:
-/// e.g. `♠ 2-3 and not (♥ 5-0) and ♥Q in East`.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct FlatClause {
     /// Allowed East original lengths per suit (bit `k` set = East has `k` cards in suit `s`).
@@ -2698,66 +2398,6 @@ pub struct FlatClause {
 }
 
 impl FlatClause {
-    pub(crate) fn unconstrained(ctx: &RootContext) -> Self {
-        let mut suit_masks = [0u16; 4];
-        for s in 0..4 {
-            suit_masks[s] = ((1u32 << (ctx.opp_counts[s] + 1)) - 1) as u16;
-        }
-        Self {
-            suit_masks,
-            card_east: [0; 4],
-            card_west: [0; 4],
-        }
-    }
-
-    pub(crate) fn with_pred(&self, pred: DdSplitPred, holds: bool, ctx: &RootContext) -> Self {
-        let mut next = self.clone();
-        match pred {
-            DdSplitPred::SuitLength { suit, east_lengths } => {
-                let s = suit.index();
-                let all_m = ((1u32 << (ctx.opp_counts[s] + 1)) - 1) as u16;
-                let m = if holds {
-                    east_lengths & all_m
-                } else {
-                    all_m & !east_lengths
-                };
-                next.suit_masks[s] &= m;
-            }
-            DdSplitPred::CardInEast(c) => {
-                let s = c.suit_idx();
-                if holds {
-                    next.card_east[s] |= c.bit();
-                } else {
-                    next.card_west[s] |= c.bit();
-                }
-            }
-        }
-        next
-    }
-
-    /// Number of explicitly pinned cards in this clause.
-    pub fn pin_count(&self) -> u32 {
-        (0..4)
-            .map(|s| self.card_east[s].count_ones() + self.card_west[s].count_ones())
-            .sum()
-    }
-
-    /// If this clause explicitly pins exactly one card, returns `Some((card, is_east))`.
-    pub fn single_pin(&self) -> Option<(Card, bool)> {
-        if self.pin_count() != 1 {
-            return None;
-        }
-        for s in 0..4 {
-            if self.card_east[s] != 0 {
-                return Some((Card::new(Suit::from_usize(s), self.card_east[s].trailing_zeros() as u8), true));
-            }
-            if self.card_west[s] != 0 {
-                return Some((Card::new(Suit::from_usize(s), self.card_west[s].trailing_zeros() as u8), false));
-            }
-        }
-        None
-    }
-
     /// Evaluate this flat conjunction on a concrete deal `(east_orig_lens, east_rem)`.
     pub fn eval(&self, east_orig_lens: &[u8; 4], east_rem: &[SuitMask; 4]) -> bool {
         for s in 0..4 {
@@ -2894,298 +2534,6 @@ pub fn coalesce_flat_clauses(mut clauses: Vec<FlatClause>) -> Vec<FlatClause> {
     clauses
 }
 
-#[derive(Clone, Debug)]
-enum DdArenaNode {
-    Win { weight: u128 },
-    Dead { weight: u128 },
-    Unknown { weight: u128 },
-    Split {
-        pred: DdSplitPred,
-        left: usize,
-        right: usize,
-        weight: u128,
-    },
-}
-
-/// Exact simplified binary decision tree of DD-solvable vs DD-unsolvable regions.
-#[derive(Clone, Debug)]
-pub struct DdDecisionTree {
-    nodes: Vec<DdArenaNode>,
-    root: usize,
-}
-
-impl DdDecisionTree {
-    fn weights(&self, id: usize) -> (u128, u128, u128) {
-        match self.nodes[id] {
-            DdArenaNode::Win { weight } => (weight, 0, 0),
-            DdArenaNode::Dead { weight } => (0, weight, 0),
-            DdArenaNode::Unknown { weight } => (0, 0, weight),
-            DdArenaNode::Split { left, right, .. } => {
-                let (wl, dl, ul) = self.weights(left);
-                let (wr, dr, ur) = self.weights(right);
-                (wl + wr, dl + dr, ul + ur)
-            }
-        }
-    }
-
-    /// Bottom-up sibling merge: collapses any split where both children are pure `Win`,
-    /// pure `Dead`, or pure `Unknown` into a single leaf!
-    fn simplify(&mut self) {
-        fn rec(nodes: &mut [DdArenaNode], id: usize) {
-            if let DdArenaNode::Split { left, right, weight, .. } = nodes[id] {
-                rec(nodes, left);
-                rec(nodes, right);
-                match (&nodes[left], &nodes[right]) {
-                    (DdArenaNode::Win { .. }, DdArenaNode::Win { .. }) => {
-                        nodes[id] = DdArenaNode::Win { weight };
-                    }
-                    (DdArenaNode::Dead { .. }, DdArenaNode::Dead { .. }) => {
-                        nodes[id] = DdArenaNode::Dead { weight };
-                    }
-                    (DdArenaNode::Unknown { .. }, DdArenaNode::Unknown { .. }) => {
-                        nodes[id] = DdArenaNode::Unknown { weight };
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if !self.nodes.is_empty() {
-            rec(&mut self.nodes, self.root);
-        }
-    }
-
-    /// Count how many simplified leaf nodes remain in the tree.
-    pub fn leaf_count(&self) -> usize {
-        fn rec(nodes: &[DdArenaNode], id: usize) -> usize {
-            match nodes[id] {
-                DdArenaNode::Split { left, right, .. } => rec(nodes, left) + rec(nodes, right),
-                _ => 1,
-            }
-        }
-        if self.nodes.is_empty() { 0 } else { rec(&self.nodes, self.root) }
-    }
-
-    /// Extract a flat, coalesced list of positive winning conjunctions (DNF).
-    /// Every clause is a single un-nested line like `♠ 2-3 and not (♥ 5-0) and ♥Q in East`.
-    pub fn to_flat_win_clauses(&self, ctx: &RootContext, treat_unknown_as_win: bool) -> Vec<FlatClause> {
-        self.collect_flat_clauses(ctx, true, treat_unknown_as_win)
-    }
-
-    /// Extract a flat, coalesced list of exception (non-winning) conjunctions.
-    /// Useful when >50% of layouts make ("always makes EXCEPT: ...").
-    pub fn to_flat_exception_clauses(
-        &self,
-        ctx: &RootContext,
-        treat_unknown_as_win: bool,
-    ) -> Vec<FlatClause> {
-        self.collect_flat_clauses(ctx, false, treat_unknown_as_win)
-    }
-
-    fn collect_flat_clauses(
-        &self,
-        ctx: &RootContext,
-        want_win: bool,
-        unk_is_win: bool,
-    ) -> Vec<FlatClause> {
-        if self.nodes.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        fn rec(
-            nodes: &[DdArenaNode],
-            id: usize,
-            cur: &FlatClause,
-            ctx: &RootContext,
-            want_win: bool,
-            unk_is_win: bool,
-            out: &mut Vec<FlatClause>,
-        ) {
-            match nodes[id] {
-                DdArenaNode::Win { .. } => {
-                    if want_win {
-                        out.push(cur.clone());
-                    }
-                }
-                DdArenaNode::Dead { .. } => {
-                    if !want_win {
-                        out.push(cur.clone());
-                    }
-                }
-                DdArenaNode::Unknown { .. } => {
-                    if unk_is_win == want_win {
-                        out.push(cur.clone());
-                    }
-                }
-                DdArenaNode::Split { pred, left, right, .. } => {
-                    let l_cl = cur.with_pred(pred, true, ctx);
-                    let r_cl = cur.with_pred(pred, false, ctx);
-                    rec(nodes, left, &l_cl, ctx, want_win, unk_is_win, out);
-                    rec(nodes, right, &r_cl, ctx, want_win, unk_is_win, out);
-                }
-            }
-        }
-        let base = FlatClause::unconstrained(ctx);
-        rec(&self.nodes, self.root, &base, ctx, want_win, unk_is_win, &mut out);
-        coalesce_flat_clauses(out)
-    }
-
-    /// Format a concise flat summary with zero nested parentheses: automatically picks
-    /// whichever is shorter — positive clauses (`Makes when:`) or exception clauses (`Makes except:`).
-    pub fn format_flat_summary(&self, ctx: &RootContext, treat_unknown_as_win: bool) -> (bool, Vec<String>) {
-        let wins = self.to_flat_win_clauses(ctx, treat_unknown_as_win);
-        let excs = self.to_flat_exception_clauses(ctx, treat_unknown_as_win);
-        if excs.is_empty() {
-            return (true, vec!["always".to_string()]);
-        }
-        if wins.is_empty() {
-            return (true, vec!["never".to_string()]);
-        }
-        if excs.len() < wins.len() {
-            (false, excs.iter().map(|c| c.format(ctx)).collect())
-        } else {
-            (true, wins.iter().map(|c| c.format(ctx)).collect())
-        }
-    }
-
-    /// Extract a concise, 100%-exact `DdFormula` for all proven `Win` leaves.
-    /// When `treat_unknown_as_win == false` (default), represents the exact proven DD-makeable set.
-    /// Uses majority-polarity ("`base and not (exception)`") whenever `win_weight > non_win_weight`!
-    pub fn to_win_formula(&self, treat_unknown_as_win: bool) -> DdFormula {
-        if self.nodes.is_empty() {
-            return DdFormula::False;
-        }
-        self.extract_formula(self.root, true, treat_unknown_as_win)
-    }
-
-    fn extract_formula(&self, id: usize, want_win: bool, unk_is_win: bool) -> DdFormula {
-        match self.nodes[id] {
-            DdArenaNode::Win { .. } => {
-                if want_win { DdFormula::True } else { DdFormula::False }
-            }
-            DdArenaNode::Dead { .. } => {
-                if want_win { DdFormula::False } else { DdFormula::True }
-            }
-            DdArenaNode::Unknown { .. } => {
-                let is_win = unk_is_win;
-                if is_win == want_win { DdFormula::True } else { DdFormula::False }
-            }
-            DdArenaNode::Split { pred, left, right, .. } => {
-                let (wl, dl, ul) = self.weights(left);
-                let (wr, dr, ur) = self.weights(right);
-                let l_pos = if unk_is_win { wl + ul } else { wl };
-                let l_neg = if unk_is_win { dl } else { dl + ul };
-                let r_pos = if unk_is_win { wr + ur } else { wr };
-                let r_neg = if unk_is_win { dr } else { dr + ur };
-
-                let pos_w = if want_win { l_pos + r_pos } else { l_neg + r_neg };
-                let neg_w = if want_win { l_neg + r_neg } else { l_pos + r_pos };
-
-                if pos_w == 0 {
-                    return DdFormula::False;
-                }
-                if neg_w == 0 {
-                    return DdFormula::True;
-                }
-
-                let p_true = DdFormula::Atom { pred, negated: false };
-                let p_false = DdFormula::Atom { pred, negated: true };
-
-                // If `pos_w > neg_w`, express concisely as `not (exceptions)`!
-                if pos_w > neg_w {
-                    let l_exc = self.extract_formula(left, !want_win, unk_is_win);
-                    let r_exc = self.extract_formula(right, !want_win, unk_is_win);
-                    if l_exc == r_exc {
-                        return DdFormula::make_and_not(DdFormula::True, vec![l_exc]);
-                    }
-                    let mut excs = Vec::new();
-                    if !matches!(l_exc, DdFormula::False) {
-                        excs.push(DdFormula::make_and(vec![p_true.clone(), l_exc]));
-                    }
-                    if !matches!(r_exc, DdFormula::False) {
-                        excs.push(DdFormula::make_and(vec![p_false.clone(), r_exc]));
-                    }
-                    DdFormula::make_and_not(DdFormula::True, excs)
-                } else {
-                    let l_ok = self.extract_formula(left, want_win, unk_is_win);
-                    let r_ok = self.extract_formula(right, want_win, unk_is_win);
-                    if l_ok == r_ok {
-                        return l_ok;
-                    }
-                    let mut disj = Vec::new();
-                    if !matches!(l_ok, DdFormula::False) {
-                        let clause = match l_ok {
-                            DdFormula::AndNot { base, exceptions } => {
-                                DdFormula::make_and_not(
-                                    DdFormula::make_and(vec![p_true.clone(), *base]),
-                                    exceptions,
-                                )
-                            }
-                            other => DdFormula::make_and(vec![p_true.clone(), other]),
-                        };
-                        disj.push(clause);
-                    }
-                    if !matches!(r_ok, DdFormula::False) {
-                        let clause = match r_ok {
-                            DdFormula::AndNot { base, exceptions } => {
-                                DdFormula::make_and_not(
-                                    DdFormula::make_and(vec![p_false.clone(), *base]),
-                                    exceptions,
-                                )
-                            }
-                            other => DdFormula::make_and(vec![p_false.clone(), other]),
-                        };
-                        disj.push(clause);
-                    }
-                    DdFormula::make_or(disj)
-                }
-            }
-        }
-    }
-}
-
-/// Complete (or anytime partial) 100%-sound symbolic partition of `Layouts(root)` into:
-/// - `dd_win_regions`: proven `∀ L ∈ R, DD(L) >= target`
-/// - `dd_dead_regions`: proven `∀ L ∈ R, DD(L) < target`
-/// - `unknown_regions`: remaining unclassified regions (empty when exact!)
-#[derive(Clone, Debug)]
-pub struct SymbolicDdPartition {
-    pub total_layouts: u128,
-    pub dd_win_layouts: u128,
-    pub dd_dead_layouts: u128,
-    pub unknown_layouts: u128,
-    pub dd_win_regions: Vec<State>,
-    pub dd_dead_regions: Vec<State>,
-    pub unknown_regions: Vec<State>,
-    /// Simplified exact decision tree of the partition (supports `.to_win_formula()`).
-    pub tree: DdDecisionTree,
-    pub splits: u32,
-}
-
-#[derive(Clone)]
-struct DdQueueItem {
-    weight: u128,
-    seq: u32,
-    node_id: usize,
-    state: State,
-}
-
-impl Eq for DdQueueItem {}
-impl PartialEq for DdQueueItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.weight == other.weight && self.seq == other.seq
-    }
-}
-impl Ord for DdQueueItem {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.weight.cmp(&other.weight).then_with(|| other.seq.cmp(&self.seq))
-    }
-}
-impl PartialOrd for DdQueueItem {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 fn pin_card_side(state: &State, ctx: &RootContext, c: Card, to_east: bool) -> Option<State> {
     let s = c.suit_idx();
     let bit = c.bit();
@@ -3244,11 +2592,6 @@ fn is_isolated_floating(state: &State, c: Card) -> bool {
 }
 
 /// Splits `state` into `(pred, left, right)` where `left` satisfies `pred`, `right` satisfies `!pred`,
-/// and `count_layouts(left) + count_layouts(right) == count_layouts(state)`.
-pub(crate) fn split_dd_region(state: &State, ctx: &RootContext) -> Option<(DdSplitPred, State, State)> {
-    split_dd_region_guided(state, ctx, None)
-}
-
 #[cfg(test)]
 fn enumerate_concrete_layouts_exact(
     state: &State,
@@ -3594,170 +2937,6 @@ pub(crate) fn split_dd_region_guided(
 }
 
 /// Anytime 100%-sound symbolic partition of `Layouts(root)` into DD-solvable (`DD >= target`)
-/// and DD-unsolvable (`DD < target`) regions, along with a simplified exact `DdDecisionTree`.
-pub fn solve_symbolic_dd_partition(
-    root: &State,
-    ctx: &RootContext,
-    target: u8,
-    config: &SymbolicDdConfig,
-) -> SymbolicDdPartition {
-    let total_layouts = count_layouts(root, ctx);
-    let mut part = SymbolicDdPartition {
-        total_layouts,
-        dd_win_layouts: 0,
-        dd_dead_layouts: 0,
-        unknown_layouts: 0,
-        dd_win_regions: Vec::new(),
-        dd_dead_regions: Vec::new(),
-        unknown_regions: Vec::new(),
-        tree: DdDecisionTree {
-            nodes: Vec::new(),
-            root: 0,
-        },
-        splits: 0,
-    };
-    if total_layouts == 0 {
-        return part;
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    let deadline = config.time_budget.map(|d| Instant::now() + d);
-    #[cfg(not(target_arch = "wasm32"))]
-    let expired = || deadline.is_some_and(|d| Instant::now() >= d);
-    #[cfg(target_arch = "wasm32")]
-    let expired = || false;
-
-    let mut solver = Solver::new(SolveConfig {
-        tt_mb: config.tt_mb,
-        max_nodes: Some(config.win_node_budget),
-        use_quick_tricks: true,
-        use_dd_upper_bound: false,
-    });
-    let mut dd_solver = DdSolver::new(config.tt_mb.clamp(4, 16));
-
-    part.tree.nodes.push(DdArenaNode::Unknown { weight: total_layouts });
-    let mut heap: BinaryHeap<DdQueueItem> = BinaryHeap::new();
-    let mut seq = 0u32;
-    heap.push(DdQueueItem {
-        weight: total_layouts,
-        seq,
-        node_id: 0,
-        state: *root,
-    });
-    seq += 1;
-
-    while let Some(item) = heap.pop() {
-        let st = item.state;
-        let w = item.weight;
-        let node_id = item.node_id;
-
-        // Concrete leaf: classify immediately with unlimited exact `DdSolver` (100% exact, never aborts)!
-        if st.floating == [0; 4] {
-            let dd = DdState::from_concrete(&st, ctx, st.pinned_e, st.pinned_w);
-            dd_solver.reset_search_limits(None);
-            let (ok, _, _) = dd_solver.can_make_full(&dd, target);
-            if ok {
-                part.dd_win_layouts += w;
-                part.dd_win_regions.push(st);
-                part.tree.nodes[node_id] = DdArenaNode::Win { weight: w };
-            } else {
-                part.dd_dead_layouts += w;
-                part.dd_dead_regions.push(st);
-                part.tree.nodes[node_id] = DdArenaNode::Dead { weight: w };
-            }
-            continue;
-        }
-
-        if expired() || part.splits >= config.max_splits {
-            part.unknown_layouts += w;
-            part.unknown_regions.push(st);
-            part.tree.nodes[node_id] = DdArenaNode::Unknown { weight: w };
-            continue;
-        }
-
-        // 1. Try certifying ALL of `st` as DD-winnable via `Solver::can_make`!
-        let n_sh = st.valid_shapes.0.iter().map(|w| w.count_ones()).sum::<u32>();
-        let eff_win_budget = if n_sh > 32 {
-            (config.win_node_budget / 5).max(20_000)
-        } else if n_sh > 8 {
-            (config.win_node_budget / 2).max(50_000)
-        } else {
-            config.win_node_budget
-        };
-        solver.reset_search_limits(Some(eff_win_budget));
-        let (ok, _) = solver.can_make(&st, ctx, target);
-        if !solver.aborted() && ok {
-            part.dd_win_layouts += w;
-            part.dd_win_regions.push(st);
-            part.tree.nodes[node_id] = DdArenaNode::Win { weight: w };
-            continue;
-        }
-
-        // 2. Fast concrete witness check: if a concrete layout `L ∈ st` is DD-winnable,
-        //    `st` CANNOT be DD-dead, so skip `can_ever_make_fast` and split immediately!
-        let mut witness_dead = false;
-        if let Some((ew, ww)) = st.extract_witness_layout(ctx) {
-            let dd = DdState::from_concrete(&st, ctx, ew, ww);
-            dd_solver.reset_search_limits(Some(100_000));
-            let (w_ok, _, _) = dd_solver.can_make_full(&dd, target);
-            if !dd_solver.aborted() && !w_ok {
-                witness_dead = true;
-            }
-        }
-
-        // 3. Only if witness was DD-dead, try certifying ALL of `st` as DD-dead!
-        if witness_dead {
-            let (ever_ok, ever_ab) =
-                can_ever_make_fast(&st, ctx, target, config.dead_node_budget, &mut dd_solver);
-            if !ever_ab && !ever_ok {
-                part.dd_dead_layouts += w;
-                part.dd_dead_regions.push(st);
-                part.tree.nodes[node_id] = DdArenaNode::Dead { weight: w };
-                continue;
-            }
-        }
-
-        // 4. Split `st` into two disjoint children with a named bridge predicate!
-        if let Some((pred, left, right)) = split_dd_region(&st, ctx) {
-            part.splits += 1;
-            let wl = count_layouts(&left, ctx);
-            let wr = count_layouts(&right, ctx);
-            debug_assert_eq!(wl + wr, w);
-            let left_id = part.tree.nodes.len();
-            part.tree.nodes.push(DdArenaNode::Unknown { weight: wl });
-            let right_id = part.tree.nodes.len();
-            part.tree.nodes.push(DdArenaNode::Unknown { weight: wr });
-            part.tree.nodes[node_id] = DdArenaNode::Split {
-                pred,
-                left: left_id,
-                right: right_id,
-                weight: w,
-            };
-            heap.push(DdQueueItem {
-                weight: wl,
-                seq,
-                node_id: left_id,
-                state: left,
-            });
-            seq += 1;
-            heap.push(DdQueueItem {
-                weight: wr,
-                seq,
-                node_id: right_id,
-                state: right,
-            });
-            seq += 1;
-        } else {
-            part.unknown_layouts += w;
-            part.unknown_regions.push(st);
-            part.tree.nodes[node_id] = DdArenaNode::Unknown { weight: w };
-        }
-    }
-
-    part.tree.simplify();
-    part
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4191,164 +3370,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_solve_symbolic_dd_partition_exact_on_40_random_deals() {
-        let mut rng = Rng(0x5555_AAAA_1234_9876);
-        let mut dd_solver = DdSolver::new(2);
-        let mut exact_count = 0usize;
-
-        for deal_idx in 0..40 {
-            let n_cards = if deal_idx < 25 { 3 } else { 4 };
-            let mut deck: Vec<u8> = (0..52u8).collect();
-            for i in (1..deck.len()).rev() {
-                let j = rng.gen_range(i + 1);
-                deck.swap(i, j);
-            }
-            let mut north = [0u16; 4];
-            let mut south = [0u16; 4];
-            let mut opp_cards = [0u16; 4];
-            for &id in &deck[0..n_cards] {
-                north[(id / 13) as usize] |= 1 << (id % 13);
-            }
-            for &id in &deck[n_cards..2 * n_cards] {
-                south[(id / 13) as usize] |= 1 << (id % 13);
-            }
-            for &id in &deck[2 * n_cards..4 * n_cards] {
-                opp_cards[(id / 13) as usize] |= 1 << (id % 13);
-            }
-            let problem = DealProblem {
-                north,
-                south,
-                opp_cards,
-                trump: if deal_idx % 2 == 0 { Some(Suit::Spades) } else { None },
-                lead: Player::South,
-                pinned_east: [0; 4],
-                pinned_west: [0; 4],
-                allowed_east_shapes: None,
-            };
-            let (ctx, state) = RootContext::build(&problem).unwrap();
-            let target = if n_cards == 3 { 2 } else { 3 };
-
-            // Ground truth via exact enumeration of weighted equivalence classes!
-            let worlds = crate::exact_sd::enumerate_weighted_worlds(&state, &ctx);
-            let mut true_dd_win = 0u128;
-            let mut true_dd_dead = 0u128;
-            for w in &worlds {
-                let dd = DdState::from_concrete(&state, &ctx, w.east, w.west);
-                dd_solver.reset_search_limits(None);
-                let (ok, _, _) = dd_solver.can_make_full(&dd, target);
-                if ok {
-                    true_dd_win += w.weight;
-                } else {
-                    true_dd_dead += w.weight;
-                }
-            }
-
-            let part = solve_symbolic_dd_partition(
-                &state,
-                &ctx,
-                target,
-                &SymbolicDdConfig {
-                    max_splits: 2_048,
-                    win_node_budget: 200_000,
-                    dead_node_budget: 200_000,
-                    time_budget: None,
-                    tt_mb: 2,
-                },
-            );
-            assert_eq!(
-                part.dd_win_layouts + part.dd_dead_layouts + part.unknown_layouts,
-                part.total_layouts
-            );
-            assert!(
-                part.dd_win_layouts <= true_dd_win,
-                "deal {}: dd_win {} > true {}",
-                deal_idx,
-                part.dd_win_layouts,
-                true_dd_win
-            );
-            assert!(
-                part.dd_dead_layouts <= true_dd_dead,
-                "deal {}: dd_dead {} > true {}",
-                deal_idx,
-                part.dd_dead_layouts,
-                true_dd_dead
-            );
-            if part.unknown_layouts == 0 {
-                assert_eq!(part.dd_win_layouts, true_dd_win);
-                assert_eq!(part.dd_dead_layouts, true_dd_dead);
-                // Exhaustively verify that the simplified `DdFormula` AND the coalesced `FlatClause`s
-                // match exact `DD >= target` on EVERY SINGLE concrete layout in `worlds`!
-                let formula = part.tree.to_win_formula(false);
-                let flat_wins = part.tree.to_flat_win_clauses(&ctx, false);
-                let flat_excs = part.tree.to_flat_exception_clauses(&ctx, false);
-                for w in &worlds {
-                    let east_lens = [
-                        w.east[0].count_ones() as u8,
-                        w.east[1].count_ones() as u8,
-                        w.east[2].count_ones() as u8,
-                        w.east[3].count_ones() as u8,
-                    ];
-                    let dd = DdState::from_concrete(&state, &ctx, w.east, w.west);
-                    dd_solver.reset_search_limits(None);
-                    let (true_ok, _, _) = dd_solver.can_make_full(&dd, target);
-                    assert_eq!(
-                        formula.eval(&east_lens, &w.east),
-                        true_ok,
-                        "deal {}: formula '{}' disagreed with exact DD on E={:?}",
-                        deal_idx,
-                        formula.format(&ctx),
-                        w.east
-                    );
-                    let flat_win_ok = flat_wins.iter().any(|c| c.eval(&east_lens, &w.east));
-                    let flat_exc_ok = !flat_excs.iter().any(|c| c.eval(&east_lens, &w.east));
-                    assert_eq!(flat_win_ok, true_ok, "deal {}: flat_wins disagreed", deal_idx);
-                    assert_eq!(flat_exc_ok, true_ok, "deal {}: flat_excs disagreed", deal_idx);
-                }
-                exact_count += 1;
-            }
-        }
-        assert_eq!(exact_count, 40, "all 40 small deals should partition exactly");
-    }
-
-    /// Regression test (Bug #6): On a single-shape region (`n_shapes == 1`), `split_dd_region`
-    /// previously preferred ANY barrier-isolated low spot card (`rank < 8`) over touching honors
-    /// (`rank >= 8`). It must split on an honor (`rank >= 8`) first.
-    #[test]
-    fn test_regression_split_dd_region_prefers_honors_over_isolated_spot_on_single_shape() {
-        // 4-card NT, single shape [2, 1, 1, 0]:
-        // Spades: N=A2, S=34, Opp=KQ (touching honors, rank >= 8)
-        // Hearts: N=5,  S=6,  Opp=87 (spots)
-        // Diamonds: N=A, S=K, Opp=53 (isolated spot ♦5 separated by ♦4? Make ♦4 isolated between N=♦5 and S=♦3)
-        let prob = DealProblem {
-            north: hand("A2.A.5."),
-            south: hand("34.K.3."),
-            opp_cards: hand("KQ.76.42.98"),
-            trump: None,
-            lead: Player::South,
-            pinned_east: [0; 4],
-            pinned_west: [0; 4],
-            allowed_east_shapes: Some(vec![[1, 1, 1, 1]]),
-        };
-        let (ctx, state) = RootContext::build(&prob).unwrap();
-        assert_eq!(state.valid_shapes.iter_ones().count(), 1);
-        let (pred, left, right) = split_dd_region(&state, &ctx).expect("should split");
-        assert!(count_layouts(&left, &ctx) > 0 && count_layouts(&right, &ctx) > 0);
-        match pred {
-            DdSplitPred::CardInEast(c) => {
-                assert!(
-                    c.rank() >= 8,
-                    "expected honor split (rank >= 8), got spot card {:?}",
-                    c
-                );
-            }
-            other => panic!("expected CardInEast honor split on single shape, got {:?}", other),
-        }
-    }
-
-    /// Regression test (Bug #3): Covering-Set defender search must respect `partner_can_compare`
-    /// on touching floating runs when `trick_len <= 1` (never falsely certifying a DD-makeable
-    /// region as DD-dead by collapsing `{top, bottom}` of a floating run).
     #[test]
     fn test_regression_covering_set_partner_can_compare_soundness() {
         // 4-card NT where NS leads a low spade and EW holds a 3-card touching floating run `♠QJT`.

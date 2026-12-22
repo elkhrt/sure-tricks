@@ -5,9 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use sure_tricks_engine::{
-    parse_hand, solve_symbolic_suitplay, AnytimeSuitPlayConfig, AnytimeSymbolicSuitPlay, Card,
+    parse_hand, solve_symbolic_suitplay, AnytimeSuitPlayConfig, WorklistSymbolicSuitPlay, Card,
     DealProblem, Player, RootContext, SingleDummyCombination, SolveConfig, Solver, State, Suit,
-    SymbolicSuitPlayConfig,
 };
 
 const FULL_SUIT_MASK: u16 = 0x1FFF;
@@ -302,7 +301,7 @@ fn solve_one(d: &RawDeal) -> SolvedDeal {
                 best_combo,
                 alt_combos,
             ) = if is_large {
-                let mut anytime = AnytimeSymbolicSuitPlay::new(
+                let mut anytime = WorklistSymbolicSuitPlay::new(
                     &state,
                     &ctx,
                     d.target,
@@ -319,21 +318,15 @@ fn solve_one(d: &RawDeal) -> SolvedDeal {
                     snap.alt_combinations,
                 )
             } else {
-                let cfg = SymbolicSuitPlayConfig {
-                    root_sure_tricks_budget: Some(400_000),
-                    max_splits: 256,
-                    dd_win_node_budget: 150_000,
-                    dd_dead_node_budget: 80_000,
-                    dd_time_budget: Some(Duration::from_secs(3)),
-                    flatten_time_budget: Some(Duration::from_secs(1)),
-                    max_regions: None,
-                    dp_leaf_node_budget: 150_000,
-                    dp_node_budget: 1_500_000,
-                    dp_time_budget: Some(Duration::from_secs(3)),
-                    max_front_size: 20,
-                    max_dp_tricks: u8::MAX,
-                    tt_mb: 8,
-                };
+                let cfg = AnytimeSuitPlayConfig {
+            max_steps: Some((256 as u64).saturating_mul(4).max(250)),
+            initial_dd_win_budget: 150_000,
+            initial_dd_dead_budget: 80_000,
+            initial_leaf_budget: 150_000,
+            time_budget: Some(Duration::from_secs(3)),
+            tt_mb: 8,
+            ..AnytimeSuitPlayConfig::default()
+        };
                 let res = solve_symbolic_suitplay(&state, &ctx, d.target, &cfg);
                 (
                     res.total_layouts,

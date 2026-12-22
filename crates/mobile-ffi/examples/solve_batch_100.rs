@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use sure_tricks_engine::{
+use sure_tricks_engine::{AnytimeSuitPlayConfig, 
     compute_fail_clauses, count_layouts, parse_hand, solve_symbolic_suitplay_anytime,
     types::ShapeSet, Card, DealProblem, Player, RootContext, SingleDummyCombination, SolveConfig,
-    Solver, State, Suit, SymbolicSuitPlayConfig,
+    Solver, State, Suit,
 };
 
 const FULL_SUIT_MASK: u16 = 0x1FFF;
@@ -319,53 +319,27 @@ fn compute_shape_wins(
     shape_wins
 }
 
-fn build_primary_cfg(cards_left: u8) -> SymbolicSuitPlayConfig {
-    let is_large = cards_left >= 9;
-    SymbolicSuitPlayConfig {
-        root_sure_tricks_budget: Some(if is_large { 500_000 } else { 400_000 }),
-        max_splits: if cards_left >= 10 {
-            96
-        } else if is_large {
-            192
-        } else {
-            256
-        },
-        dd_win_node_budget: if is_large { 180_000 } else { 250_000 },
-        dd_dead_node_budget: if is_large { 100_000 } else { 120_000 },
-        dd_time_budget: Some(Duration::from_millis(if is_large { 4000 } else { 5000 })),
-        flatten_time_budget: Some(Duration::from_millis(800)),
-        max_regions: None,
-        dp_leaf_node_budget: if is_large { 180_000 } else { 250_000 },
-        dp_node_budget: if is_large { 2_500_000 } else { 5_000_000 },
-        dp_time_budget: Some(Duration::from_millis(if is_large { 4000 } else { 5000 })),
-        max_front_size: if is_large { 16 } else { 24 },
-        max_dp_tricks: if cards_left <= 8 { u8::MAX } else { 0 },
+fn build_primary_cfg(cards_left: u8) -> AnytimeSuitPlayConfig {
+    let splits: u64 = if cards_left >= 10 { 220 } else { 320 };
+    AnytimeSuitPlayConfig {
+        initial_dd_win_budget: 200_000,
+        initial_dd_dead_budget: 100_000,
+        initial_leaf_budget: 180_000,
         tt_mb: 16,
+        max_steps: Some(splits * 4),
+        time_budget: Some(Duration::from_millis(8_000)),
     }
 }
 
-fn build_sub_eval_cfg(cards_left: u8) -> SymbolicSuitPlayConfig {
-    let is_large = cards_left >= 9;
-    SymbolicSuitPlayConfig {
-        root_sure_tricks_budget: Some(300_000),
-        max_splits: if cards_left >= 10 {
-            64
-        } else if is_large {
-            128
-        } else {
-            192
-        },
-        dd_win_node_budget: 140_000,
-        dd_dead_node_budget: 80_000,
-        dd_time_budget: Some(Duration::from_millis(2500)),
-        flatten_time_budget: Some(Duration::from_millis(500)),
-        max_regions: None,
-        dp_leaf_node_budget: 140_000,
-        dp_node_budget: 1_500_000,
-        dp_time_budget: Some(Duration::from_millis(2500)),
-        max_front_size: 12,
-        max_dp_tricks: if cards_left <= 8 { u8::MAX } else { 0 },
+fn build_sub_eval_cfg(cards_left: u8) -> AnytimeSuitPlayConfig {
+    let splits: u64 = if cards_left >= 10 { 80 } else { 140 };
+    AnytimeSuitPlayConfig {
+        initial_dd_win_budget: 140_000,
+        initial_dd_dead_budget: 80_000,
+        initial_leaf_budget: 140_000,
         tt_mb: 8,
+        max_steps: Some(splits * 4),
+        time_budget: Some(Duration::from_millis(2_500)),
     }
 }
 

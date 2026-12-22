@@ -4,9 +4,8 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use sure_tricks_engine::{
+use sure_tricks_engine::{AnytimeSuitPlayConfig, 
     parse_hand, solve_symbolic_suitplay_anytime, Card, DealProblem, Player, RootContext, Suit,
-    SymbolicSuitPlayConfig,
 };
 
 fn parse_suit(s: &str) -> Option<Suit> {
@@ -189,41 +188,29 @@ fn main() {
                 let cards_left = ctx.cards_per_hand.saturating_sub(state.tricks_played);
 
                 // 1. Baseline (live WASM config)
-                let base_cfg = SymbolicSuitPlayConfig {
-                    root_sure_tricks_budget: Some(if cards_left >= 9 { 600_000 } else { 400_000 }),
-                    max_splits: if cards_left >= 10 { 192 } else { 256 },
-                    dd_win_node_budget: 600_000,
-                    dd_dead_node_budget: 250_000,
-                    dd_time_budget: Some(Duration::from_secs(15)),
-                    flatten_time_budget: Some(Duration::from_secs(8)),
-                    max_regions: None,
-                    dp_leaf_node_budget: 250_000,
-                    dp_node_budget: 6_000_000,
-                    dp_time_budget: Some(Duration::from_secs(20)),
-                    max_front_size: 24,
-                    max_dp_tricks: if cards_left <= 8 { u8::MAX } else { 0 },
-                    tt_mb: 16,
-                };
+                let base_cfg = AnytimeSuitPlayConfig {
+            max_steps: Some(((if cards_left >= 10 { 192 } else { 256 }) as u64).saturating_mul(4).max(250)),
+            initial_dd_win_budget: 600_000,
+            initial_dd_dead_budget: 250_000,
+            initial_leaf_budget: 250_000,
+            time_budget: Some(Duration::from_secs(20)),
+            tt_mb: 16,
+            ..AnytimeSuitPlayConfig::default()
+        };
                 let t0 = Instant::now();
                 let base_res = solve_symbolic_suitplay_anytime(&state, &ctx, target, &base_cfg, |_, _, _| {});
                 let base_ms = t0.elapsed().as_millis() as u64;
 
                 // 2. Deep search (4x-10x more splits, 4x DD & leaf budgets, monotonic anytime + deep 1-trick pass)
-                let deep_cfg = SymbolicSuitPlayConfig {
-                    root_sure_tricks_budget: Some(1_500_000),
-                    max_splits: 1024,
-                    dd_win_node_budget: 1_000_000,
-                    dd_dead_node_budget: 500_000,
-                    dd_time_budget: Some(Duration::from_secs(25)),
-                    flatten_time_budget: Some(Duration::from_secs(12)),
-                    max_regions: None,
-                    dp_leaf_node_budget: 1_000_000,
-                    dp_node_budget: 40_000_000,
-                    dp_time_budget: Some(Duration::from_secs(30)),
-                    max_front_size: 24,
-                    max_dp_tricks: if cards_left <= 8 { u8::MAX } else { 1 },
-                    tt_mb: 32,
-                };
+                let deep_cfg = AnytimeSuitPlayConfig {
+            max_steps: Some(((1024) as u64).saturating_mul(4).max(250)),
+            initial_dd_win_budget: 1_000_000,
+            initial_dd_dead_budget: 500_000,
+            initial_leaf_budget: 1_000_000,
+            time_budget: Some(Duration::from_secs(30)),
+            tt_mb: 32,
+            ..AnytimeSuitPlayConfig::default()
+        };
                 let t1 = Instant::now();
                 let deep_res = solve_symbolic_suitplay_anytime(&state, &ctx, target, &deep_cfg, |_, _, _| {});
                 let deep_ms = t1.elapsed().as_millis() as u64;

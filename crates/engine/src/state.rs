@@ -1125,6 +1125,48 @@ impl State {
         }
     }
 
+    /// Canonicalizes a declarer-side `card` to the highest touching equivalent card in the
+    /// current player's hand relative to all other remaining cards AND cards already played to the
+    /// current trick (`self.trick_cards[..self.trick_len]`).
+    ///
+    /// Already-completed tricks' cards are omitted so e.g. `♠K` and `♠J` become equivalent once
+    /// `♠Q` was played on an earlier trick, while if `♠Q` is currently on the table in the active
+    /// trick, `♠J` (duck) and `♠K` (cover) remain strictly distinct.
+    #[inline]
+    pub fn canonicalize_touching_card(&self, card: Card) -> Card {
+        let player = self.current_player();
+        if !player.is_declarer_side() {
+            return card;
+        }
+        let p_idx = player.ns_index();
+        let s_idx = card.suit_idx();
+        let hand_mask = self.ns_cards[p_idx][s_idx];
+        if (hand_mask & card.bit()) == 0 {
+            return card;
+        }
+        let mut other_mask = self.ns_cards[1 - p_idx][s_idx]
+            | self.pinned_e[s_idx]
+            | self.pinned_w[s_idx]
+            | self.floating[s_idx];
+        for i in 0..(self.trick_len as usize) {
+            let tc = self.trick_cards[i];
+            if tc.suit_idx() == s_idx {
+                other_mask |= tc.bit();
+            }
+        }
+        let mut top = card.rank();
+        for r in (top + 1)..13 {
+            let bit = 1u16 << r;
+            if (other_mask & bit) != 0 {
+                break;
+            }
+            if (hand_mask & bit) != 0 {
+                top = r;
+            }
+        }
+        Card::new(card.suit(), top)
+    }
+
     /// Generates all legal moves without equivalence collapsing (useful for UI and oracle tests).
     pub fn legal_moves_all(&self, ctx: &RootContext, out: &mut Vec<Card>) {
         out.clear();
