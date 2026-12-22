@@ -25,7 +25,7 @@ flowchart LR
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/engine` | Pure-Rust, zero-IO solver core: card/hand bitmasks (`types.rs`), symbolic E/W state (`state.rs`), combinatorial layout counter (`count.rs`), double-dummy solver (`dd.rs`), quick-tricks bound (`quick_tricks.rs`), transposition table (`tt.rs`), exact sure-tricks minimax (`solver.rs`), symbolic DD partition (`dominance.rs`), symbolic single-dummy Pareto & anytime solver (`exact_sd.rs`), and clause formatting (`spec.rs`). |
+| `crates/engine` | Pure-Rust, zero-IO solver core: card/hand bitmasks (`types.rs`), deterministic hashing (`hash.rs`), symbolic E/W state (`state.rs`), layout counter (`count.rs`), double-dummy solver (`dd.rs`), quick-tricks bound (`quick_tricks.rs`), partition transposition table (`tt.rs`), exact sure-tricks minimax + lossless `HintTable` (`solver.rs`), symbolic DD & `V_C` refutation (`dominance.rs`), symbolic set algebra (`region_algebra.rs`), multi-state union & locked-domain strategy verifier (`union_solver.rs`), unified anytime single-dummy solver (`worklist_sd/`, `exact_sd.rs`), small-deal exact oracle (`exact_oracle.rs`), shared JSON/FFI driver (`api.rs`), and clause formatting (`spec.rs`). |
 | `crates/wasm` | `wasm-bindgen` exports (`solve_deal`, `solve_max_prob`, `solve_max_prob_with_progress`, `compare_plays`) serialized via `serde-wasm-bindgen`. Built into `web/pkg/`. |
 | `crates/mobile-ffi` | Native FFI entrypoints for mobile embedding plus offline batch evaluation binaries (`examples/eval_deep_100.rs`). |
 

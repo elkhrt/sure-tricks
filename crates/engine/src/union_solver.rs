@@ -119,11 +119,21 @@ impl std::hash::Hash for UnionMemoKey<'_> {
     }
 }
 
-const UNION_MEMO_LIMIT: usize = 65_536;
+#[cfg(target_arch = "wasm32")]
+const UNION_MEMO_MAX: usize = 262_144;
+#[cfg(not(target_arch = "wasm32"))]
+const UNION_MEMO_MAX: usize = 1_048_576;
 #[cfg(target_arch = "wasm32")]
 const UNION_CACHE_CAP: usize = 32_768;
 #[cfg(not(target_arch = "wasm32"))]
 const UNION_CACHE_CAP: usize = 65_536;
+
+/// Scales per-call memoization capacity smoothly with `node_budget` instead of freezing at a fixed
+/// low ceiling during deep anytime escalations, while bounding peak memory on `wasm32`.
+#[inline]
+fn union_memo_limit(node_budget: u64) -> usize {
+    ((node_budget / 4).min(UNION_MEMO_MAX as u64) as usize).max(65_536)
+}
 
 /// Persistent cross-call exact transposition table for multi-state unions (`can_make_union_inner`).
 /// Stores `(is_winnable, winning_declarer_card)` keyed by `UnionMemoKey` for the active `RootContext`.
@@ -1214,6 +1224,7 @@ fn single_forced_equiv_move(st: &State, ctx: &RootContext) -> Option<Card> {
 
 struct ReadOnlyStrict<'a> {
     solver: &'a Solver,
+    memo_limit: usize,
     memo: FastHashMap<HintCheckKey, bool>,
     locks: Option<(FastHashSet<u64>, Vec<u64>)>,
 }
@@ -1228,7 +1239,7 @@ impl HintWalkPolicy for ReadOnlyStrict<'_> {
 
     #[inline]
     fn memo_put(&mut self, key: HintCheckKey, val: bool, _reversible_only: bool) {
-        if self.memo.len() < UNION_MEMO_LIMIT {
+        if self.memo.len() < self.memo_limit {
             self.memo.insert(key, val);
         }
     }
@@ -1275,6 +1286,7 @@ pub(crate) fn can_make_union_strict_hints_with_hull(
     let mut nodes = 0u64;
     let mut policy = ReadOnlyStrict {
         solver,
+        memo_limit: union_memo_limit(node_budget),
         memo: FastHashMap::default(),
         locks: None,
     };
@@ -1304,6 +1316,7 @@ pub(crate) fn strict_hints_with_hull_and_locks(
     let mut nodes = 0u64;
     let mut policy = ReadOnlyStrict {
         solver,
+        memo_limit: union_memo_limit(node_budget),
         memo: FastHashMap::default(),
         locks: Some((FastHashSet::default(), Vec::new())),
     };
@@ -1329,6 +1342,7 @@ struct ExtendLocked<'a> {
     locked: &'a mut LockedHintSet,
     per_fill_cap: u64,
     repairs_left: usize,
+    memo_limit: usize,
     memo: FastHashMap<HintCheckKey, bool>,
     memo_undo: Vec<HintCheckKey>,
 }
@@ -1354,7 +1368,7 @@ impl HintWalkPolicy for ExtendLocked<'_> {
 
     #[inline]
     fn memo_put(&mut self, key: HintCheckKey, val: bool, reversible_only: bool) {
-        if self.memo.len() < UNION_MEMO_LIMIT {
+        if self.memo.len() < self.memo_limit {
             if !reversible_only || self.per_fill_cap > 0 {
                 self.memo_undo.push(key.clone());
             }
@@ -1536,6 +1550,7 @@ pub(crate) fn extend_strict_hints_with_hull(
         locked,
         per_fill_cap,
         repairs_left: max_stale_repairs,
+        memo_limit: union_memo_limit(node_budget),
         memo: FastHashMap::default(),
         memo_undo: Vec::new(),
     };
@@ -2457,7 +2472,7 @@ fn can_make_union_inner(
                 (su as u8, higher)
             });
             solver.store_union_cache(key.into_owned(), val, best_rel);
-        } else if memo.len() < UNION_MEMO_LIMIT {
+        } else if memo.len() < union_memo_limit(node_budget) {
             memo.insert(key.into_owned(), false);
         }
     }

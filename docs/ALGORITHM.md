@@ -28,38 +28,19 @@ Given a `State` and trick target `T`, `Solver::can_make` answers: *does declarer
   - Transposition table (`tt.rs`) keyed by canonicalized `State` hash.
 - **Budget safety in WASM:** `solve_deal` caps nodes on large hands (`2.5M` for `10+` cards, `4.5M` for `9` cards) and sets `aborted = true` if reached, returning the highest proven lower bound (`≥N sure`).
 
-## 3. Symbolic Single-Dummy Solver (`exact_sd.rs`, `dominance.rs`)
+## 3. Unified Anytime Symbolic Single-Dummy Solver (`worklist_sd/`, `union_solver.rs`, `dominance.rs`)
 
-To find the highest-probability single-dummy lines for a target `T` (and distinct competing alternatives), `solve_symbolic_suitplay` runs a six-stage pipeline:
+To find the highest-probability exact single-dummy strategies for a target `T` (and distinct competing root plays), `solve_symbolic_suitplay` and `solve_symbolic_suitplay_anytime` drive `WorklistSymbolicSuitPlay`:
 
-### Stage 1–2: Symbolic Double-Dummy Partition (`dominance.rs`)
-The root `State` is recursively split on high-information predicates (honour location `card in East/West`, or suit split `East suit length`) into disjoint leaves classified as:
-- **`dd_win`**: proven double-dummy makeable on every layout in the leaf.
-- **`dd_dead`**: proven double-dummy unmakeable on every layout in the leaf.
-- **`dd_unknown`**: unresolved within the per-leaf DD node budget.
+### Global DD Partition & Per-Line `(C, D, U)` Worklists
+- **Global DD heaps (`worklist_sd/global_dd.rs`, `dominance.rs`):** classify and split symbolic regions into `dd_win`, `dd_dead`, and unresolved blocks via causal single-card flips and PV-divergence splitting, establishing a sound DD ceiling `100% - ddDeadPct` and seeding distinct legal root plays.
+- **Unified `CandidateLine` branches (`worklist_sd/mod.rs`, `line_step.rs`):** each candidate branch maintains a certified disjoint covered set `C` (with `LB = |C|`), a conflict-excluded set `D`, a residual queue `U = pending_live ∪ pending_dead` (with `UB = |C| + |U|`), and a per-line public-information strategy overlay backed by `solver.rs`'s lossless transactional `HintTable`. Aborted probes re-queue at `2×` budget under a deterministic smooth weighted-deficit scheduler.
+- **Conflict-driven branching & strict dominance:** regions proven DD-dead drop from every same-lead line's `UB`; regions incompatible with a line's `C` (or refuted by existential viable-move pruning `V_C`) seed conflict branches `(C', D', U')` with `D' ⊋ D`. Distinct root opening leads are pruned only by exact strict dominance (`DD_live(B) ⊆ Covered(A)` and `LB(A) > LB(B)`).
 
-This yields a **guaranteed double-dummy ceiling range**:
-- `ddLow = max(bestProbPct, ddWinPct)` (proven makeable lower bound)
-- `ddHigh = 100% - ddDeadPct` (true double-dummy upper bound)
-
-When `ddUnknownPct == 0`, the DD ceiling is exact.
-
-### Stage 3: Coalescing & Pareto Dynamic Programming (`exact_sd.rs`)
-Adjacent `dd_win` leaves that share winning structure are coalesced into regions.
-- **On `≤ 8` cards remaining (`max_dp_tricks = u8::MAX`):** the solver runs exact full-depth Pareto DP over the region set, tracking non-dominated strategies (Pareto frontier of subsets of regions won) at every declarer decision point.
-- **On `9+` cards remaining:** the solver runs an **anytime progressive search** (`solve_symbolic_suitplay_anytime`), starting with fast 0-trick region evaluation to stream verified results immediately, then deepening with larger split/node budgets and 1-trick lookahead DP.
-
-### Stage 4–5: Cross-Region Strategy Union & Soundness Invariant
-Because Stage 1–2 region boundaries are chosen double-dummy, a strong single-dummy strategy often spans *across* multiple regions. Stages 4 and 5 test whether a candidate strategy from one region also wins on peer regions using `State::with_cond_union(base, other)`:
-
-> **Critical Soundness Invariant (`State::with_cond_union` in `state.rs`):**
-> Merging two states `s1` and `s2` with different shape sets must never silently drop shapes from `s2` that conflict with shape-forced auto-pins on `s1`. `with_cond_union` verifies that every shape in `s2` survives the merge (returning `None` otherwise), and callers construct an unforced base state over `s1.valid_shapes ∪ s2.valid_shapes` before testing whether a single strategy wins the union. This prevents "strategy fusion" overclaims where two incompatible strategies get falsely credited as one.
-
-### Stage 6: Peer-Leaf Equalization & Fixed-Strategy Verification
-To ensure displayed competing lines are compared fairly on the same layout set:
-- `equalize_displayed_lines_on_peer_leaves` evaluates each displayed line (Best + top alternatives) on every leaf won by its peers.
-- `Solver::can_make_following_hints` verifies whether a line's fixed opening play (and strategy hints) makes on a candidate region without letting the verifier switch to a different opening move.
-- Exact `Gains` / `Gives up` percentages between an alternative line and the Best line are computed via exact symbolic `State` intersection (`|Alt ∩ Best|`), and alternatives with `0%` unique gain over Best are filtered out.
+### Zero-Fusion Union Certification, Pin Sweeps & Monotone Upgrades
+- **Native conditional unions (`state.rs`, `tt.rs`) & multi-state union solver (`union_solver.rs`):** certify that a *single* public-information declarer strategy (never conditioning on hidden E/W ownership or unrevealed shapes) wins every layout in `C` simultaneously — preventing strategy fusion. `State::with_cond_union` rejects any merge that would drop shapes via shape-forced auto-pins.
+- **Pin-family sweeps & locked-domain extension (`worklist_sd/pin_sweep.rs`, `upgrade.rs`):** generalize proven pin families `(pe, pw)`, cross-suit conjunctions, and monotone multi-shape upgrades by locking every consulted public-strategy key across the union's shape hull and verifying new shapes decomposably in `O(1)` states per shape.
+- **Exact small-deal oracle (`exact_oracle.rs`):** independent public-information AND/OR minimax over weighted concrete worlds, used in tests to cross-check zero-fusion exactness.
 
 ## 4. Soundness Guarantee & Honest Limitations
 

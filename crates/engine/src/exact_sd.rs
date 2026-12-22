@@ -28,8 +28,6 @@ pub(crate) use crate::union_solver::{
     can_make_union_following_hints_nodes, can_make_union_strict_hints_with_hull,
     compress_union_states, extend_strict_hints_with_hull, LockedHintSet,
 };
-#[cfg(any(test, not(target_arch = "wasm32")))]
-pub(crate) use crate::union_solver::strict_hints_with_hull_and_locks;
 
 /// A proven zero-fusion single-dummy line: a collection of pairwise-disjoint symbolic `State`s
 /// guaranteed winnable under a single universal public-information declarer strategy.
@@ -757,6 +755,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::union_solver::strict_hints_with_hull_and_locks;
     use crate::dominance::{pin_card_to_east, pin_card_to_west};
     use crate::region_algebra::subtract_states_from_regions;
     use crate::types::{ShapeSet, SuitMask};
