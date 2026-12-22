@@ -1866,8 +1866,8 @@ impl Solver {
                     // Exact concrete-witness pruning at shallow declarer OR-nodes:
                     // - First pass on 2-branch conditional unions (`has_cond()`): prunes moves
                     //   that fail double-dummy on either branch before symbolic search.
-                    // - Escalated iterative-deepening passes (`slice == 8_192` or `65_536`) on any
-                    //   unresolved floating state (`rem >= 6`): tests opposite-polarity concrete
+                    // - Escalated iterative-deepening passes (`slice == 8_192`/`16_384` or
+                    //   `32_768`/`65_536`) on any unresolved floating state (`rem >= 6`): tests opposite-polarity concrete
                     //   witnesses (low-to-East and high-to-East, plus conditional branch) before
                     //   committing 8K..500K+ symbolic nodes to a losing tempo play or one-sided
                     //   unpinned finesse.
@@ -1877,11 +1877,11 @@ impl Solver {
                         && !self.follow_hints_only
                         && !state.has_cond()
                         && rem >= 6
-                        && ((mi > 0 && slice == 16_384)
-                            || ((mi == 0 || high_slack) && slice == 65_536))
+                        && ((mi > 0 && (slice == 8_192 || slice == 16_384))
+                            || ((mi == 0 || high_slack) && (slice == 32_768 || slice == 65_536)))
                         && next.floating != [0; 4];
                     if (cond_dd_now || dual_dd_now) && next.tricks_ns < target_total_ns {
-                        let max_dd = if dual_dd_now && high_slack && slice >= 65_536 {
+                        let max_dd = if dual_dd_now && high_slack && slice >= 32_768 {
                             32_000
                         } else if dual_dd_now {
                             12_000
