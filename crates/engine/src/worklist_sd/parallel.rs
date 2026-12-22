@@ -5,6 +5,7 @@ use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod parallel_phase_a {
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::OnceLock;
 
     use rayon::prelude::*;
@@ -21,6 +22,7 @@ pub(super) mod parallel_phase_a {
         dd: DdSolver,
         solver: Solver,
         dead_tt: TranspositionTable,
+        loaded_hint_epoch: u64,
     }
 
     impl PhaseAWorker {
@@ -34,8 +36,16 @@ pub(super) mod parallel_phase_a {
                     use_dd_upper_bound: true,
                 }),
                 dead_tt: TranspositionTable::new_mb(2),
+                loaded_hint_epoch: 0,
             }
         }
+    }
+
+    static NEXT_HINT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+    #[inline]
+    pub(in super::super) fn next_hint_epoch() -> u64 {
+        NEXT_HINT_EPOCH.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Fixed chunk and wave sizes independent of thread count so every parallel Phase A scan is
@@ -88,6 +98,7 @@ pub(super) mod parallel_phase_a {
         phase_a_b: u64,
         full_covering: bool,
         active_hints: &[(u64, Card)],
+        hint_epoch: u64,
     ) -> Vec<PhaseAOutcome> {
         let chunks: Vec<Vec<PhaseAOutcome>> = pool().install(|| {
             to_check
@@ -127,7 +138,9 @@ pub(super) mod parallel_phase_a {
                                 continue;
                             }
                             if !solver_ready {
-                                w.solver.reset_worker_with_hints(active_hints);
+                                let reload = w.loaded_hint_epoch != hint_epoch;
+                                w.solver.reset_worker_with_hints(active_hints, reload);
+                                w.loaded_hint_epoch = hint_epoch;
                                 solver_ready = true;
                             }
                             w.solver.clear_hint_write_log();
@@ -161,6 +174,7 @@ pub(super) mod parallel_phase_a {
         target: u8,
         phase_a_b: u64,
         active_hints: &[(u64, Card)],
+        hint_epoch: u64,
     ) -> Vec<Result<Vec<HintWrite>, u64>> {
         let chunks: Vec<Vec<Result<Vec<HintWrite>, u64>>> = pool().install(|| {
             remaining
@@ -169,7 +183,9 @@ pub(super) mod parallel_phase_a {
                     WORKER.with(|cell| {
                         let mut borrow = cell.borrow_mut();
                         let w = borrow.get_or_insert_with(PhaseAWorker::new);
-                        w.solver.reset_worker_with_hints(active_hints);
+                        let reload = w.loaded_hint_epoch != hint_epoch;
+                        w.solver.reset_worker_with_hints(active_hints, reload);
+                        w.loaded_hint_epoch = hint_epoch;
                         let mut out = Vec::with_capacity(chunk.len());
                         for &(_, _, _, probe) in chunk {
                             w.solver.clear_hint_write_log();

@@ -872,11 +872,12 @@ impl Solver {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn reset_worker_with_hints(&mut self, active: &[(u64, Card)]) {
+    pub(crate) fn reset_worker_with_hints(&mut self, active: &[(u64, Card)], reload_hints: bool) {
         self.tt.clear();
         self.dd_solver.clear();
-        self.union_cache.clear();
-        self.hints.load_entries(active);
+        if reload_hints {
+            self.hints.load_entries(active);
+        }
         self.pending_hints.clear();
         self.killers = [[[None; 2]; 4]; 52];
         self.nodes = 0;
@@ -3556,7 +3557,7 @@ mod tests {
         {
             let active = solver.active_hint_entries();
             assert_eq!(active.len(), 5);
-            rev_solver.reset_worker_with_hints(&active);
+            rev_solver.reset_worker_with_hints(&active, true);
             for (&k, &c) in &overlay {
                 assert_eq!(rev_solver.probe_strategy_hint_key(k), Some(c));
             }

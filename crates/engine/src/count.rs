@@ -58,7 +58,7 @@ pub fn count_layouts(state: &State, ctx: &RootContext) -> u128 {
         state.floating[3].count_ones() as usize,
     ];
 
-    let mut total = 0u128;
+    let mut total = 0u64;
     for idx in state.valid_shapes.iter_ones() {
         let shape = ctx.shapes[idx];
         if shape[0] < fixed_e[0]
@@ -75,13 +75,13 @@ pub fn count_layouts(state: &State, ctx: &RootContext) -> u128 {
         if k0 > fl_cnt[0] || k1 > fl_cnt[1] || k2 > fl_cnt[2] || k3 > fl_cnt[3] {
             continue;
         }
-        let ways = (BINOM[fl_cnt[0]][k0] as u128)
-            * (BINOM[fl_cnt[1]][k1] as u128)
-            * (BINOM[fl_cnt[2]][k2] as u128)
-            * (BINOM[fl_cnt[3]][k3] as u128);
+        let ways = (BINOM[fl_cnt[0]][k0] as u64)
+            * (BINOM[fl_cnt[1]][k1] as u64)
+            * (BINOM[fl_cnt[2]][k2] as u64)
+            * (BINOM[fl_cnt[3]][k3] as u64);
         total += ways;
     }
-    total
+    total as u128
 }
 
 #[cfg(test)]

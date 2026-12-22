@@ -609,6 +609,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             let mut strict_base = 0usize;
             let mut strict_cache: Vec<bool> = Vec::new();
             let mut active_hints: Vec<(u64, Card)> = Vec::new();
+            let mut hint_epoch = 0u64;
             let mut wave: Vec<(u32, u128, State, State)> =
                 Vec::with_capacity(parallel_phase_a::WAVE_SIZE);
             let mut cursor = 0usize;
@@ -686,6 +687,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
                 if phase_a_b > 0 && hints_dirty {
                     active_hints = self.solver.active_hint_entries();
+                    hint_epoch = parallel_phase_a::next_hint_epoch();
                     hints_dirty = false;
                 }
                 let outcomes = parallel_phase_a::run_phase_a(
@@ -695,6 +697,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     phase_a_b,
                     swept_n_pins <= 1,
                     &active_hints,
+                    hint_epoch,
                 );
                 for (&(n_fl, uncov, sh_st, probe), outcome) in wave.iter().zip(outcomes) {
                     let sidx = sh_st.valid_shapes.iter_ones().next().unwrap_or(0);
@@ -1218,6 +1221,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                 let mut h_strict_base = 0usize;
                                 let mut h_strict_cache: Vec<bool> = Vec::new();
                                 let mut active_hints: Vec<(u64, Card)> = Vec::new();
+                                let mut h_hint_epoch = 0u64;
                                 let mut h_wave: Vec<(u32, u128, State, State)> =
                                     Vec::with_capacity(parallel_phase_a::WAVE_SIZE);
                                 let mut hc = 0usize;
@@ -1288,6 +1292,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                     }
                                     if h_dirty {
                                         active_hints = self.solver.active_hint_entries();
+                                        h_hint_epoch = parallel_phase_a::next_hint_epoch();
                                         h_dirty = false;
                                     }
                                     let h_res = parallel_phase_a::run_hint_harvest(
@@ -1296,6 +1301,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                         self.target,
                                         harvest_b,
                                         &active_hints,
+                                        h_hint_epoch,
                                     );
                                     for (&rem_item, res_i) in h_wave.iter().zip(h_res) {
                                         let rsi =
