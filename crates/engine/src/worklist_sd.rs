@@ -269,6 +269,72 @@ mod parallel_phase_a {
         flat
     }
 
+    /// Deterministic fixed-chunk parallel Phase B read-only strict-hint verification (preserving
+    /// exact consulted `LockedHintSet` keys for every passing state).
+    pub(super) fn run_phase_b_strict_batch(
+        items: &[State],
+        hull: crate::types::ShapeSet,
+        ctx: &RootContext,
+        target: u8,
+        solver: &Solver,
+        per_state_budget: u64,
+    ) -> Vec<(bool, u64, Vec<u64>)> {
+        let chunks: Vec<Vec<(bool, u64, Vec<u64>)>> = pool().install(|| {
+            items
+                .par_chunks(4)
+                .map(|chunk| {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for probe in chunk {
+                        out.push(crate::exact_sd::strict_hints_with_hull_and_locks(
+                            probe,
+                            hull,
+                            ctx,
+                            target,
+                            solver,
+                            per_state_budget,
+                        ));
+                    }
+                    out
+                })
+                .collect()
+        });
+        let mut flat = Vec::with_capacity(items.len());
+        for c in chunks {
+            flat.extend(c);
+        }
+        flat
+    }
+
+    /// Deterministic fixed-chunk parallel concrete DD pre-filter for multi-shape core synthesis.
+    pub(super) fn run_core_dd_batch(
+        items: &[(usize, u128, State)],
+        ctx: &RootContext,
+        target: u8,
+    ) -> Vec<super::CoreDdResult> {
+        let chunks: Vec<Vec<super::CoreDdResult>> = pool().install(|| {
+            items
+                .par_chunks(4)
+                .map(|chunk| {
+                    WORKER.with(|cell| {
+                        let mut borrow = cell.borrow_mut();
+                        let w = borrow.get_or_insert_with(PhaseAWorker::new);
+                        w.dd.clear();
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for &(si, _, ref probe) in chunk {
+                            out.push(super::core_dd_screen(&mut w.dd, probe, si, ctx, target));
+                        }
+                        out
+                    })
+                })
+                .collect()
+        });
+        let mut flat = Vec::with_capacity(items.len());
+        for c in chunks {
+            flat.extend(c);
+        }
+        flat
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(super) enum DdDeadOutcome {
         ProvenDead,
@@ -533,6 +599,68 @@ fn phase_a_dd_loss(
         }
     }
     (None, total_nodes, any_abort)
+}
+
+enum CoreDdResult {
+    Clean,
+    Aborted,
+    Failed(([SuitMask; 4], [SuitMask; 4])),
+}
+
+/// Shared 1-core/WASM and deterministic multi-core dual-polarity + covering concrete DD screen for
+/// `try_same_family_chunked_core_upgrade`.
+fn core_dd_screen(
+    dd_concrete: &mut DdSolver,
+    probe: &State,
+    si: usize,
+    ctx: &RootContext,
+    target: u8,
+) -> CoreDdResult {
+    let mut dd_sum = 0u64;
+    let mut low_pair = None;
+    let mut hi_pair = None;
+    for high_to_east in [false, true] {
+        let Some((ew, ww)) = probe.extract_witness_for_shape_polarity(ctx, si, high_to_east) else {
+            continue;
+        };
+        if high_to_east && low_pair == Some((ew, ww)) {
+            continue;
+        }
+        if !high_to_east {
+            low_pair = Some((ew, ww));
+        } else {
+            hi_pair = Some((ew, ww));
+        }
+        let dd = crate::dd::DdState::from_concrete(probe, ctx, ew, ww);
+        dd_concrete.reset_search_limits(Some(6_000));
+        let (ok, _) = dd_concrete.can_make(&dd, target);
+        dd_sum = dd_sum.saturating_add(dd_concrete.nodes());
+        if dd_concrete.aborted() {
+            return CoreDdResult::Aborted;
+        } else if !ok {
+            return CoreDdResult::Failed((ew, ww));
+        }
+    }
+    if dd_sum <= 4_000 {
+        for (ew, ww) in covering_witnesses_for(probe, ctx) {
+            if low_pair == Some((ew, ww)) || hi_pair == Some((ew, ww)) {
+                continue;
+            }
+            let dd = crate::dd::DdState::from_concrete(probe, ctx, ew, ww);
+            dd_concrete.reset_search_limits(Some(5_000));
+            let (ok, _) = dd_concrete.can_make(&dd, target);
+            dd_sum = dd_sum.saturating_add(dd_concrete.nodes());
+            if dd_concrete.aborted() {
+                return CoreDdResult::Aborted;
+            } else if !ok {
+                return CoreDdResult::Failed((ew, ww));
+            }
+            if dd_sum > 12_000 {
+                break;
+            }
+        }
+    }
+    CoreDdResult::Clean
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -1208,22 +1336,63 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             if let Some(bi) = self.best_line_idx() {
                 let best_lb = self.lines[bi].lb();
                 let best_lead = self.lines[bi].combo.leads.first().copied();
-                let peer_1pins: Vec<([u16; 4], [u16; 4])> = if !full_alt {
-                    let mut v = Vec::new();
-                    for l in &self.lines {
+                // Collect proven peer 1-pin states (`(pe, pw, raw_w, line_idx, state_idx)`) so
+                // `% 8 == 2` triggers strictly on genuine `prev_b == 0` core transfers whose
+                // UNCOVERED weight against `l.combo` is `>= l.lb() / 16` (matching
+                // `try_resweep_line_active_pin` exactly and never firing ghost double re-sweeps on
+                // `< lb/16` dust or already-covered unpinned overlaps).
+                let peer_1pins: Vec<([u16; 4], [u16; 4], u128, usize, State)> = if !full_alt {
+                    let mut v: Vec<([u16; 4], [u16; 4], u128, usize, State)> = Vec::new();
+                    for (li, l) in self.lines.iter().enumerate() {
                         for st in &l.combo.states {
                             let (pe, pw) =
                                 explicit_pins_relative_to_root(st, &self.root, self.ctx);
                             let np: u32 =
                                 pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum();
-                            if np == 1 && !v.contains(&(pe, pw)) {
-                                v.push((pe, pw));
+                            if np != 1 {
+                                continue;
                             }
+                            let sw = count_layouts(st, self.ctx);
+                            if sw <= 1 {
+                                continue;
+                            }
+                            v.push((pe, pw, sw, li, *st));
                         }
                     }
                     v
                 } else {
                     Vec::new()
+                };
+                let root_cp = self.root;
+                let ctx_ref = self.ctx;
+                let has_core_peer_1pin =
+                    |lines: &[CandidateLine],
+                     li_self: usize,
+                     p1s: &[([u16; 4], [u16; 4], u128, usize, State)]|
+                     -> bool {
+                        let l = &lines[li_self];
+                        let llb = l.lb();
+                        p1s.iter().any(|&(pe, pw, sw, li, ref st)| {
+                            li != li_self
+                                && sw.saturating_mul(16) >= llb
+                                && !l.swept_pins.contains_key(&(pe, pw))
+                                && uncovered_weight_vs_combo(&root_cp, ctx_ref, st, &l.combo)
+                                    .saturating_mul(16)
+                                    >= llb
+                        })
+                    };
+                let has_core_queued_1pin = |l: &CandidateLine| -> bool {
+                    let llb = l.lb();
+                    l.queued_2pins.iter().any(|(&(qpe, qpw), &qw)| {
+                        qw.saturating_mul(16) >= llb
+                            && !l.swept_pins.contains_key(&(qpe, qpw))
+                            && qpe
+                                .iter()
+                                .chain(qpw.iter())
+                                .map(|m| m.count_ones())
+                                .sum::<u32>()
+                                == 1
+                    })
                 };
                 let same_pick = self
                     .lines
@@ -1239,18 +1408,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                 || l.combo.states.len() >= 2
                                 || !l.forbidden.is_empty())
                             && (full_alt
-                                || peer_1pins
-                                    .iter()
-                                    .any(|p| !l.swept_pins.contains_key(p))
-                                || l.queued_2pins.keys().any(|&(qpe, qpw)| {
-                                    !l.swept_pins.contains_key(&(qpe, qpw))
-                                        && qpe
-                                            .iter()
-                                            .chain(qpw.iter())
-                                            .map(|m| m.count_ones())
-                                            .sum::<u32>()
-                                            == 1
-                                }))
+                                || (l.lb().saturating_mul(4) >= best_lb
+                                    && (has_core_peer_1pin(&self.lines, i, &peer_1pins)
+                                        || has_core_queued_1pin(l))))
                     })
                     .max_by_key(|&(_, l)| {
                         let denom = (l.swept_pins.len() as u128).saturating_add(1);
@@ -1276,9 +1436,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             continue;
                         }
                         if !full_alt
-                            && !peer_1pins
-                                .iter()
-                                .any(|p| !l.swept_pins.contains_key(p))
+                            && (l.lb().saturating_mul(4) < best_lb
+                                || !has_core_peer_1pin(&self.lines, i, &peer_1pins))
                         {
                             continue;
                         }
@@ -1326,11 +1485,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     if let Some(ai) = pick {
                         ran_alt = true;
                         let pre = self.lines[ai].lb();
+                        let pre_swept = self.lines[ai].swept_pins.len();
                         self.try_resweep_line_active_pin(ai, false);
                         if !full_alt {
-                            if peer_1pins
-                                .iter()
-                                .any(|p| !self.lines[ai].swept_pins.contains_key(p))
+                            if self.lines[ai].swept_pins.len() > pre_swept
+                                && has_core_peer_1pin(&self.lines, ai, &peer_1pins)
                             {
                                 self.try_resweep_line_active_pin(ai, false);
                             }
@@ -1342,20 +1501,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 if !ran_alt && (full_alt || self.lines[bi].combo.states.len() >= 2) {
                     if let Some(si) = same_pick {
                         let pre = self.lines[si].lb();
+                        let pre_swept = self.lines[si].swept_pins.len();
                         self.try_resweep_line_active_pin(si, false);
                         let has_more_1pin = !full_alt
-                            && (peer_1pins
-                                .iter()
-                                .any(|p| !self.lines[si].swept_pins.contains_key(p))
-                                || self.lines[si].queued_2pins.keys().any(|&(qpe, qpw)| {
-                                    !self.lines[si].swept_pins.contains_key(&(qpe, qpw))
-                                        && qpe
-                                            .iter()
-                                            .chain(qpw.iter())
-                                            .map(|m| m.count_ones())
-                                            .sum::<u32>()
-                                            == 1
-                                }));
+                            && self.lines[si].swept_pins.len() > pre_swept
+                            && (has_core_peer_1pin(&self.lines, si, &peer_1pins)
+                                || has_core_queued_1pin(&self.lines[si]));
                         if has_more_1pin
                             || (full_alt
                                 && self.lines[si].lb() > pre
@@ -4883,7 +5034,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             //      DD pre-filter + hint-guided search in parallel, applying the exact same anytime
             //      `phase_a_fail_cap` and blame-free cold-suit-length dampening as sequential mode
             //      while propagating wave-1 hint discoveries into wave 2+ with zero clobbering.
-            let par_fail_cap = budget.saturating_mul(6);
+            let par_fail_cap = budget.saturating_mul(4);
             let mut pa_fail_nodes = 0u64;
             let mut any_pa_win = false;
             let mut sl_wins = [[0u16; 14]; 4];
@@ -5513,7 +5664,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             let harvest_par = false;
                             #[cfg(not(target_arch = "wasm32"))]
                             if harvest_par {
-                                let h_fail_cap = budget.saturating_mul(6);
+                                let h_fail_cap = budget.saturating_mul(4);
                                 let mut h_fail_nodes = 0u64;
                                 let mut hl_wins = [[0u16; 14]; 4];
                                 let mut hl_fails = [[0u16; 14]; 4];
@@ -5524,30 +5675,53 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                     }
                                 }
                                 let mut h_dirty = true;
+                                let mut h_strict_dirty = true;
+                                let mut h_strict_base = 0usize;
+                                let mut h_strict_cache: Vec<bool> = Vec::new();
                                 let mut active_hints: Vec<(usize, u64)> = Vec::new();
                                 let mut h_wave: Vec<(u32, u128, State, State)> =
                                     Vec::with_capacity(parallel_phase_a::WAVE_SIZE);
                                 let mut hc = 0usize;
                                 while hc < tail.len() {
+                                    if h_strict_dirty {
+                                        h_strict_dirty = false;
+                                        h_strict_base = hc;
+                                        h_strict_cache = if tail.len() - hc >= 16 {
+                                            parallel_phase_a::run_strict_hints_batch(
+                                                &tail[hc..],
+                                                self.ctx,
+                                                self.target,
+                                                &self.solver,
+                                                4_096,
+                                            )
+                                        } else {
+                                            Vec::new()
+                                        };
+                                    }
                                     h_wave.clear();
                                     while hc < tail.len()
                                         && h_wave.len() < parallel_phase_a::WAVE_SIZE
                                     {
-                                        let rem_item = tail[hc];
+                                        let hpos = hc;
+                                        let rem_item = tail[hpos];
                                         hc += 1;
                                         let rsi =
                                             rem_item.2.valid_shapes.iter_ones().next().unwrap_or(0);
                                         let rsh = self.ctx.shapes[rsi];
-                                        if crate::exact_sd::can_make_union_strict_hints_with_hull(
-                                            std::slice::from_ref(&rem_item.3),
-                                            rem_item.3.valid_shapes,
-                                            self.ctx,
-                                            self.target,
-                                            &self.solver,
-                                            4_096,
-                                        )
-                                        .0
-                                        {
+                                        let h_strict_ok = if !h_strict_cache.is_empty() {
+                                            h_strict_cache[hpos - h_strict_base]
+                                        } else {
+                                            crate::exact_sd::can_make_union_strict_hints_with_hull(
+                                                std::slice::from_ref(&rem_item.3),
+                                                rem_item.3.valid_shapes,
+                                                self.ctx,
+                                                self.target,
+                                                &self.solver,
+                                                4_096,
+                                            )
+                                            .0
+                                        };
+                                        if h_strict_ok {
                                             for s in 0..4 {
                                                 hl_wins[s][rsh[s] as usize] =
                                                     hl_wins[s][rsh[s] as usize].saturating_add(1);
@@ -5593,6 +5767,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                                 if !writes.is_empty() {
                                                     self.solver.replay_hint_writes(&writes);
                                                     h_dirty = true;
+                                                    h_strict_dirty = true;
                                                 }
                                                 for s in 0..4 {
                                                     hl_wins[s][rsh[s] as usize] =
@@ -6097,6 +6272,66 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             if !ok && base_strict_ok && chunk.len() > 2 && phase_b_spent < phase_b_total {
                 let mut strict_pass: Vec<(State, State)> = Vec::new();
                 let mut strict_miss: Vec<State> = Vec::new();
+                #[cfg(not(target_arch = "wasm32"))]
+                let use_pb_par = chunk.len() >= 8
+                    && parallel_phase_a::is_parallel()
+                    && phase_b_total.saturating_sub(phase_b_spent) >= budget;
+                #[cfg(not(target_arch = "wasm32"))]
+                if use_pb_par {
+                    let results = parallel_phase_a::run_phase_b_strict_batch(
+                        &chunk_eff,
+                        all_hull,
+                        self.ctx,
+                        self.target,
+                        &self.solver,
+                        budget.max(1),
+                    );
+                    for ((&st, &st_eff), (s_ok, s_nodes, locks)) in
+                        chunk.iter().zip(chunk_eff.iter()).zip(results)
+                    {
+                        if s_ok && phase_b_spent < phase_b_total {
+                            phase_b_spent = phase_b_spent.saturating_add(s_nodes.max(1));
+                            for k in locks {
+                                base_locked.insert(k);
+                            }
+                            strict_pass.push((st, st_eff));
+                        } else {
+                            if phase_b_spent < phase_b_total {
+                                phase_b_spent = phase_b_spent.saturating_add(s_nodes.max(1));
+                            }
+                            strict_miss.push(st);
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                let run_pb_serial = !use_pb_par;
+                #[cfg(target_arch = "wasm32")]
+                let run_pb_serial = true;
+                if run_pb_serial {
+                    for (&st, &st_eff) in chunk.iter().zip(chunk_eff.iter()) {
+                        let rem_sb = budget
+                            .min(phase_b_total.saturating_sub(phase_b_spent))
+                            .max(1);
+                        let (s_ok, s_nodes) = extend_strict_hints_with_hull(
+                            std::slice::from_ref(&st_eff),
+                            all_hull,
+                            &mut base_locked,
+                            self.ctx,
+                            self.target,
+                            &mut self.solver,
+                            rem_sb,
+                            0,
+                            0,
+                        );
+                        phase_b_spent = phase_b_spent.saturating_add(s_nodes.max(1));
+                        if s_ok {
+                            strict_pass.push((st, st_eff));
+                        } else {
+                            strict_miss.push(st);
+                        }
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
                 for (st, st_eff) in chunk.into_iter().zip(chunk_eff.into_iter()) {
                     let rem_sb = budget
                         .min(phase_b_total.saturating_sub(phase_b_spent))
@@ -8484,6 +8719,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let lead_key = Some(first_lead);
         let mut ranked: Vec<(bool, u128, usize)> = Vec::new();
         let mut max_possible = 0u128;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut par_dd_cands: Vec<(usize, u128, State)> = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        let use_par_dd = parallel_phase_a::is_parallel();
         for si in live_sh.iter_ones() {
             let mut one = ShapeSet::EMPTY;
             one.set(si);
@@ -8537,77 +8776,53 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             // dual-witness DD winners so unverified shapes never poison Stage 1 prefix doubling.
             let mut dd_aborted = false;
             if !seed_sh.contains(si) {
-                let mut dd_failed = false;
-                let mut dd_sum = 0u64;
-                let mut low_pair = None;
-                let mut hi_pair = None;
-                for high_to_east in [false, true] {
-                    let Some((ew, ww)) =
-                        probe.extract_witness_for_shape_polarity(self.ctx, si, high_to_east)
-                    else {
-                        continue;
-                    };
-                    if high_to_east && low_pair == Some((ew, ww)) {
-                        continue;
-                    }
-                    if !high_to_east {
-                        low_pair = Some((ew, ww));
-                    } else {
-                        hi_pair = Some((ew, ww));
-                    }
-                    let dd = crate::dd::DdState::from_concrete(&probe, self.ctx, ew, ww);
-                    self.dd_concrete.reset_search_limits(Some(6_000));
-                    let (ok, _) = self.dd_concrete.can_make(&dd, self.target);
-                    dd_sum = dd_sum.saturating_add(self.dd_concrete.nodes());
-                    if self.dd_concrete.aborted() {
-                        dd_aborted = true;
-                        break;
-                    } else if !ok {
+                #[cfg(not(target_arch = "wasm32"))]
+                if use_par_dd {
+                    par_dd_cands.push((si, w, probe));
+                    continue;
+                }
+                match core_dd_screen(&mut self.dd_concrete, &probe, si, self.ctx, self.target) {
+                    CoreDdResult::Clean => {}
+                    CoreDdResult::Aborted => dd_aborted = true,
+                    CoreDdResult::Failed(lw) => {
                         let list = self
                             .lead_shape_dd_losses
                             .entry((lead_key, si))
                             .or_default();
-                        if list.len() < 8 && !list.contains(&(ew, ww)) {
-                            list.push((ew, ww));
+                        if list.len() < 8 && !list.contains(&lw) {
+                            list.push(lw);
                         }
-                        dd_failed = true;
-                        break;
+                        continue;
                     }
-                }
-                if !dd_failed && !dd_aborted && dd_sum <= 4_000 {
-                    for (ew, ww) in covering_witnesses_for(&probe, self.ctx) {
-                        if low_pair == Some((ew, ww)) || hi_pair == Some((ew, ww)) {
-                            continue;
-                        }
-                        let dd = crate::dd::DdState::from_concrete(&probe, self.ctx, ew, ww);
-                        self.dd_concrete.reset_search_limits(Some(5_000));
-                        let (ok, _) = self.dd_concrete.can_make(&dd, self.target);
-                        dd_sum = dd_sum.saturating_add(self.dd_concrete.nodes());
-                        if self.dd_concrete.aborted() {
-                            dd_aborted = true;
-                            break;
-                        } else if !ok {
-                            let list = self
-                                .lead_shape_dd_losses
-                                .entry((lead_key, si))
-                                .or_default();
-                            if list.len() < 8 && !list.contains(&(ew, ww)) {
-                                list.push((ew, ww));
-                            }
-                            dd_failed = true;
-                            break;
-                        }
-                        if dd_sum > 12_000 {
-                            break;
-                        }
-                    }
-                }
-                if dd_failed {
-                    continue;
                 }
             }
             max_possible = max_possible.saturating_add(w);
             ranked.push((dd_aborted, w, si));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !par_dd_cands.is_empty() {
+            let outs = parallel_phase_a::run_core_dd_batch(&par_dd_cands, self.ctx, self.target);
+            for ((si, w, _), out) in par_dd_cands.into_iter().zip(outs) {
+                match out {
+                    CoreDdResult::Clean => {
+                        max_possible = max_possible.saturating_add(w);
+                        ranked.push((false, w, si));
+                    }
+                    CoreDdResult::Aborted => {
+                        max_possible = max_possible.saturating_add(w);
+                        ranked.push((true, w, si));
+                    }
+                    CoreDdResult::Failed(lw) => {
+                        let list = self
+                            .lead_shape_dd_losses
+                            .entry((lead_key, si))
+                            .or_default();
+                        if list.len() < 8 && !list.contains(&lw) {
+                            list.push(lw);
+                        }
+                    }
+                }
+            }
         }
         if max_possible <= old_lb || ranked.len() <= seed_sh.count_ones() as usize {
             return false;

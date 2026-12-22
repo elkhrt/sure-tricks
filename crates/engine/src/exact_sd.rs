@@ -10016,16 +10016,117 @@ pub(crate) type FastHashMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<
 pub(crate) type FastHashSet<K> =
     std::collections::HashSet<K, std::hash::BuildHasherDefault<FastHasher>>;
 
+type UnionKeyPart = ([u64; 4], ShapeSet);
+
+#[derive(Clone)]
+enum UnionKeyParts<'a> {
+    Borrowed(&'a [UnionKeyPart]),
+    Owned(Box<[UnionKeyPart]>),
+}
+
+impl<'a> UnionKeyParts<'a> {
+    #[inline]
+    fn as_slice(&self) -> &[UnionKeyPart] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(b) => b,
+        }
+    }
+
+    #[inline]
+    fn into_owned(self) -> UnionKeyParts<'static> {
+        match self {
+            Self::Borrowed(s) => UnionKeyParts::Owned(s.into()),
+            Self::Owned(b) => UnionKeyParts::Owned(b),
+        }
+    }
+}
+
 /// Order-isomorphism-invariant key for exact memoization inside `can_make_union_inner` at trick
 /// starts (`trick_len == 0`). Uses `encode_rel_owners` (compressing out already-played ranks) so
 /// rank-equivalent transpositions share the same `UnionCache` entry with 100% soundness.
-#[derive(Clone, Eq, PartialEq, Hash)]
-pub(crate) struct UnionMemoKey {
+/// Probes borrow a stack slice with a precomputed 64-bit hash (zero heap allocation on cache hits
+/// and aborted searches) and allocate a tight `Box<[UnionKeyPart]>` only when storing.
+#[derive(Clone)]
+pub(crate) struct UnionMemoKey<'a> {
+    hash: u64,
     lead: Player,
     played_e: [u8; 4],
     live_len: [u8; 4],
     need_rem: u8,
-    parts: Vec<([u64; 4], ShapeSet)>,
+    parts: UnionKeyParts<'a>,
+}
+
+impl<'a> UnionMemoKey<'a> {
+    #[inline]
+    fn new_borrowed(
+        lead: Player,
+        played_e: [u8; 4],
+        live_len: [u8; 4],
+        need_rem: u8,
+        parts: &'a [UnionKeyPart],
+    ) -> Self {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        #[inline(always)]
+        fn mix(h: u64, w: u64) -> u64 {
+            (h.rotate_left(5) ^ w).wrapping_mul(K)
+        }
+        let hdr = (u32::from_le_bytes(played_e) as u64)
+            | ((u32::from_le_bytes(live_len) as u64) << 32);
+        let meta = (lead as u64) | ((need_rem as u64) << 8) | ((parts.len() as u64) << 16);
+        let mut h = mix(mix(0, hdr), meta);
+        for &(ref ro, ref sh) in parts {
+            for &w in ro {
+                h = mix(h, w);
+            }
+            for &w in &sh.0 {
+                h = mix(h, w);
+            }
+        }
+        // Final avalanche so precomputed hash distributes evenly across power-of-two buckets.
+        h ^= h >> 33;
+        Self {
+            hash: h,
+            lead,
+            played_e,
+            live_len,
+            need_rem,
+            parts: UnionKeyParts::Borrowed(parts),
+        }
+    }
+
+    #[inline]
+    fn into_owned(self) -> UnionMemoKey<'static> {
+        UnionMemoKey {
+            hash: self.hash,
+            lead: self.lead,
+            played_e: self.played_e,
+            live_len: self.live_len,
+            need_rem: self.need_rem,
+            parts: self.parts.into_owned(),
+        }
+    }
+}
+
+impl PartialEq for UnionMemoKey<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash
+            && self.need_rem == other.need_rem
+            && self.lead == other.lead
+            && self.played_e == other.played_e
+            && self.live_len == other.live_len
+            && self.parts.as_slice() == other.parts.as_slice()
+    }
+}
+
+impl Eq for UnionMemoKey<'_> {}
+
+impl std::hash::Hash for UnionMemoKey<'_> {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
 }
 
 const UNION_MEMO_LIMIT: usize = 65_536;
@@ -10039,7 +10140,7 @@ const UNION_CACHE_CAP: usize = 65_536;
 #[derive(Default)]
 pub(crate) struct UnionCache {
     ctx_sig: u64,
-    map: FastHashMap<UnionMemoKey, (bool, Option<(u8, u8)>)>,
+    map: FastHashMap<UnionMemoKey<'static>, (bool, Option<(u8, u8)>)>,
 }
 
 impl UnionCache {
@@ -10066,12 +10167,18 @@ impl UnionCache {
     }
 
     #[inline]
-    pub(crate) fn probe(&self, key: &UnionMemoKey) -> Option<(bool, Option<(u8, u8)>)> {
-        self.map.get(key).copied()
+    pub(crate) fn probe<'a>(&self, key: &UnionMemoKey<'a>) -> Option<(bool, Option<(u8, u8)>)> {
+        let map: &FastHashMap<UnionMemoKey<'a>, (bool, Option<(u8, u8)>)> = &self.map;
+        map.get(key).copied()
     }
 
     #[inline]
-    pub(crate) fn store(&mut self, key: UnionMemoKey, val: bool, best_rel: Option<(u8, u8)>) {
+    pub(crate) fn store(
+        &mut self,
+        key: UnionMemoKey<'static>,
+        val: bool,
+        best_rel: Option<(u8, u8)>,
+    ) {
         if self.map.len() >= UNION_CACHE_CAP && !self.map.contains_key(&key) {
             self.map.clear();
         }
@@ -10575,7 +10682,7 @@ fn can_make_union_tx(
                 .min(node_budget.saturating_sub(nodes))
                 .max(1);
             let mut h_nodes = 0u64;
-            let mut h_memo: FastHashMap<UnionMemoKey, bool> = FastHashMap::default();
+            let mut h_memo: FastHashMap<UnionMemoKey<'static>, bool> = FastHashMap::default();
             let mut h_pending: Vec<(u64, Card)> = Vec::new();
             let mut h_killers: [[Option<Card>; 2]; 52] = [[None; 2]; 52];
             arena.clear();
@@ -10667,7 +10774,7 @@ fn can_make_union_tx(
                     .min(node_budget.saturating_sub(nodes))
                     .max(1);
                 let mut h2_nodes = 0u64;
-                let mut h2_memo: FastHashMap<UnionMemoKey, bool> = FastHashMap::default();
+                let mut h2_memo: FastHashMap<UnionMemoKey<'static>, bool> = FastHashMap::default();
                 let mut h2_pending: Vec<(u64, Card)> = Vec::new();
                 let mut h2_killers: [[Option<Card>; 2]; 52] = [[None; 2]; 52];
                 arena.clear();
@@ -10698,7 +10805,7 @@ fn can_make_union_tx(
             }
         }
     }
-    let mut memo: FastHashMap<UnionMemoKey, bool> = FastHashMap::default();
+    let mut memo: FastHashMap<UnionMemoKey<'static>, bool> = FastHashMap::default();
     let mut pending_hints: Vec<(u64, Card)> = Vec::new();
     let mut decl_killers: [[Option<Card>; 2]; 52] = [[None; 2]; 52];
     let root_tricks = initial.first().map_or(0, |s| s.tricks_played);
@@ -11042,10 +11149,276 @@ impl LockedHintSet {
     }
 
     #[inline]
-    fn insert(&mut self, key: u64) {
+    pub(crate) fn insert(&mut self, key: u64) {
         if self.keys.insert(key) {
             self.undo.push(key);
         }
+    }
+}
+
+/// Pure read-only single-state public-strategy verifier (equivalent to
+/// `extend_strict_hints_with_hull([state], union_shapes, .., per_fill_cap=0, max_stale_repairs=0)`)
+/// accepting `&Solver` (`Sync`) and returning the exact list of consulted `public_strategy_key`s so
+/// parallel Phase B workers can verify shapes concurrently and lock all consulted keys in order.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn strict_hints_with_hull_and_locks(
+    state: &State,
+    union_shapes: ShapeSet,
+    ctx: &RootContext,
+    target: u8,
+    solver: &Solver,
+    node_budget: u64,
+) -> (bool, u64, Vec<u64>) {
+    #[derive(Clone, Copy, Eq, PartialEq, Hash)]
+    struct LockStrictKey {
+        lead: Player,
+        ns_cards: [[SuitMask; 4]; 2],
+        played_e: [u8; 4],
+        pinned_e: [SuitMask; 4],
+        pinned_w: [SuitMask; 4],
+        floating: [SuitMask; 4],
+        valid_shapes: ShapeSet,
+        need_rem: u8,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inner(
+        st: &State,
+        ctx: &RootContext,
+        target: u8,
+        union_shapes: ShapeSet,
+        locked: &mut LockedHintSet,
+        solver: &Solver,
+        node_budget: u64,
+        nodes: &mut u64,
+        memo: &mut FastHashMap<LockStrictKey, bool>,
+    ) -> bool {
+        if st.tricks_ns >= target {
+            return true;
+        }
+        let rem = st.remaining_tricks_ctx(ctx);
+        if st.tricks_ns + rem < target {
+            return false;
+        }
+        if *nodes >= node_budget {
+            return false;
+        }
+        *nodes += 1;
+
+        if st.trick_len == 0 && rem == 1 && !st.has_cond() {
+            return crate::solver::eval_last_trick_symbolic(st, ctx).0;
+        }
+        let need_rem = target - st.tricks_ns;
+        let mut mkey = None;
+        if st.trick_len == 0 && rem >= 2 && !st.has_cond() {
+            let k = LockStrictKey {
+                lead: st.lead,
+                ns_cards: st.ns_cards,
+                played_e: st.played_e,
+                pinned_e: st.pinned_e,
+                pinned_w: st.pinned_w,
+                floating: st.floating,
+                valid_shapes: st.valid_shapes,
+                need_rem,
+            };
+            if let Some(&v) = memo.get(&k) {
+                return v;
+            }
+            mkey = Some(k);
+        }
+        if st.trick_len == 0
+            && st.lead.is_declarer_side()
+            && rem >= 2
+            && need_rem == rem
+            && crate::solver::declarer_must_lose_first_trick(st, ctx).is_some()
+        {
+            if let Some(k) = mkey {
+                if memo.len() < UNION_MEMO_LIMIT {
+                    memo.insert(k, false);
+                }
+            }
+            return false;
+        }
+        if st.trick_len == 0
+            && rem >= 2
+            && public_hull_quick_tricks_makes(st, union_shapes, ctx, need_rem)
+        {
+            if let Some(k) = mkey {
+                if memo.len() < UNION_MEMO_LIMIT {
+                    memo.insert(k, true);
+                }
+            }
+            return true;
+        }
+
+        let player = st.current_player();
+        let res = if player.is_declarer_side() {
+            if st.trick_len > 0 {
+                let ls = st.trick_cards[0].suit_idx();
+                let m = st.ns_cards[player.ns_index()][ls];
+                if m != 0 && (m & (m - 1)) == 0 {
+                    let c = Card::new(Suit::from_usize(ls), m.trailing_zeros() as u8);
+                    let next = st.apply_declarer_card_unchecked(ctx, c);
+                    let r = inner(
+                        &next,
+                        ctx,
+                        target,
+                        union_shapes,
+                        locked,
+                        solver,
+                        node_budget,
+                        nodes,
+                        memo,
+                    );
+                    if let Some(k) = mkey {
+                        if memo.len() < UNION_MEMO_LIMIT {
+                            memo.insert(k, r);
+                        }
+                    }
+                    return r;
+                }
+            }
+            let key = crate::solver::public_strategy_key(st, ctx.trump);
+            let chosen = if let Some(h) = solver.probe_strategy_hint_key(key) {
+                Some(h)
+            } else {
+                let mut moves = crate::state::MoveBuf::new();
+                st.legal_moves_equiv_buf(ctx, &mut moves);
+                if moves.len() == 1 {
+                    Some(moves[0])
+                } else {
+                    None
+                }
+            };
+            let Some(h) = chosen else {
+                return false;
+            };
+            let Some(next) = st.apply_move(ctx, h) else {
+                return false;
+            };
+            locked.insert(key);
+            inner(
+                &next,
+                ctx,
+                target,
+                union_shapes,
+                locked,
+                solver,
+                node_budget,
+                nodes,
+                memo,
+            )
+        } else {
+            if st.trick_len > 0 && !st.has_cond() {
+                let ls = st.trick_cards[0].suit_idx();
+                if st.floating[ls] == 0 {
+                    let is_east = player == Player::East;
+                    let m = if is_east {
+                        st.pinned_e[ls]
+                    } else {
+                        st.pinned_w[ls]
+                    };
+                    if m != 0 && (m & (m - 1)) == 0 {
+                        let c = Card::new(Suit::from_usize(ls), m.trailing_zeros() as u8);
+                        let next = st.apply_defender_pinned_follow_unchecked(ctx, c, is_east);
+                        let r = inner(
+                            &next,
+                            ctx,
+                            target,
+                            union_shapes,
+                            locked,
+                            solver,
+                            node_budget,
+                            nodes,
+                            memo,
+                        );
+                        if let Some(k) = mkey {
+                            if memo.len() < UNION_MEMO_LIMIT {
+                                memo.insert(k, r);
+                            }
+                        }
+                        return r;
+                    }
+                }
+            }
+            let mut moves = crate::state::MoveBuf::new();
+            st.legal_moves_equiv_buf(ctx, &mut moves);
+            let mut all_ok = true;
+            for &d in &*moves {
+                if let Some(next) = st.apply_move(ctx, d) {
+                    if !inner(
+                        &next,
+                        ctx,
+                        target,
+                        union_shapes,
+                        locked,
+                        solver,
+                        node_budget,
+                        nodes,
+                        memo,
+                    ) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            all_ok
+        };
+
+        if let Some(k) = mkey {
+            if memo.len() < UNION_MEMO_LIMIT {
+                memo.insert(k, res);
+            }
+        }
+        res
+    }
+
+    let mut nodes = 0u64;
+    let mut locked = LockedHintSet::new();
+    let mut memo: FastHashMap<LockStrictKey, bool> = FastHashMap::default();
+    let ok = if state.has_cond() {
+        let (b0, b1) = state.split_cond_branches(ctx);
+        (b0.valid_shapes.is_empty()
+            || inner(
+                &b0,
+                ctx,
+                target,
+                union_shapes,
+                &mut locked,
+                solver,
+                node_budget,
+                &mut nodes,
+                &mut memo,
+            ))
+            && (b1.valid_shapes.is_empty()
+                || inner(
+                    &b1,
+                    ctx,
+                    target,
+                    union_shapes,
+                    &mut locked,
+                    solver,
+                    node_budget,
+                    &mut nodes,
+                    &mut memo,
+                ))
+    } else {
+        inner(
+            state,
+            ctx,
+            target,
+            union_shapes,
+            &mut locked,
+            solver,
+            node_budget,
+            &mut nodes,
+            &mut memo,
+        )
+    };
+    if ok {
+        (true, nodes, locked.undo)
+    } else {
+        (false, nodes, Vec::new())
     }
 }
 
@@ -11585,7 +11958,7 @@ fn can_make_union_following_hints_impl(
             return (true, nodes);
         }
     }
-    let mut memo: FastHashMap<UnionMemoKey, bool> = FastHashMap::default();
+    let mut memo: FastHashMap<UnionMemoKey<'static>, bool> = FastHashMap::default();
     let mut pending_hints: Vec<(u64, Card)> = Vec::new();
     let mut decl_killers: [[Option<Card>; 2]; 52] = [[None; 2]; 52];
     let hint_tx = solver.begin_hint_tx();
@@ -11631,7 +12004,7 @@ fn can_make_union_inner(
     solver: &mut Solver,
     node_budget: u64,
     nodes: &mut u64,
-    memo: &mut FastHashMap<UnionMemoKey, bool>,
+    memo: &mut FastHashMap<UnionMemoKey<'static>, bool>,
     pending_hints: &mut Vec<(u64, Card)>,
     decl_killers: &mut [[Option<Card>; 2]; 52],
     follow_hints_only: bool,
@@ -11743,7 +12116,9 @@ fn can_make_union_inner(
 
     // Probe persistent cross-call `UnionCache` (and local `memo` for hint-only misses) FIRST at
     // trick starts — before quick-tricks and 24K-node DD witness checks!
-    let mut memo_key: Option<UnionMemoKey> = None;
+    let mut parts_inline: [UnionKeyPart; 8] = [([0u64; 4], ShapeSet::EMPTY); 8];
+    let mut parts_overflow: Vec<UnionKeyPart> = Vec::new();
+    let mut memo_key: Option<UnionMemoKey<'_>> = None;
     let mut live_for_memo = [0u16; 4];
     let mut state_ros_inline = [[0u64; 4]; 16];
     let mut state_ros_len = 0usize;
@@ -11760,7 +12135,9 @@ fn can_make_union_inner(
             crate::tt::encode_rel_owners(&s0.ns_cards, &[0; 4], &[0; 4], &opp0);
         live_for_memo = lv;
         let n_st = states.len();
-        let mut parts: Vec<([u64; 4], ShapeSet)> = Vec::with_capacity(n_st);
+        if n_st > 8 {
+            parts_overflow.reserve(n_st);
+        }
         if n_st > 16 {
             state_ros_overflow.reserve(n_st);
         }
@@ -11777,21 +12154,38 @@ fn can_make_union_inner(
             } else {
                 state_ros_overflow.push(ro);
             }
-            parts.push((ro, st.valid_shapes));
+            if n_st <= 8 {
+                parts_inline[si] = (ro, st.valid_shapes);
+            } else {
+                parts_overflow.push((ro, st.valid_shapes));
+            }
         }
-        parts.sort_unstable_by_key(|p| (p.0, p.1 .0));
-        let key = UnionMemoKey {
-            lead: s0.lead,
-            played_e: s0.played_e,
-            live_len: [
+        let parts_slice: &[UnionKeyPart] = if n_st <= 8 {
+            let sl = &mut parts_inline[..n_st];
+            if n_st == 2 {
+                if (sl[1].0, sl[1].1 .0) < (sl[0].0, sl[0].1 .0) {
+                    sl.swap(0, 1);
+                }
+            } else if n_st > 2 {
+                sl.sort_unstable_by_key(|p| (p.0, p.1 .0));
+            }
+            sl
+        } else {
+            parts_overflow.sort_unstable_by_key(|p| (p.0, p.1 .0));
+            &parts_overflow
+        };
+        let key = UnionMemoKey::new_borrowed(
+            s0.lead,
+            s0.played_e,
+            [
                 live_for_memo[0].count_ones() as u8,
                 live_for_memo[1].count_ones() as u8,
                 live_for_memo[2].count_ones() as u8,
                 live_for_memo[3].count_ones() as u8,
             ],
             need_rem,
-            parts,
-        };
+            parts_slice,
+        );
         if let Some((cached, best_rel)) = solver.probe_union_cache(&key) {
             if cached && pending_hints.len() < 32_768 {
                 if let Some((su, rel_idx)) = best_rel {
@@ -11814,7 +12208,10 @@ fn can_make_union_inner(
             }
             return Some(cached);
         }
-        if let Some(&cached) = memo.get(&key) {
+        if let Some(&cached) = {
+            let m: &FastHashMap<UnionMemoKey<'_>, bool> = &*memo;
+            m.get(&key)
+        } {
             return Some(cached);
         }
         memo_key = Some(key);
@@ -11849,7 +12246,7 @@ fn can_make_union_inner(
                 let pre_ro = ros_slice.get(si);
                 if solver.probe_tt_proven_loss_with_ro(st, pre_ro, target) {
                     if let Some(key) = memo_key {
-                        solver.store_union_cache(key, false, None);
+                        solver.store_union_cache(key.into_owned(), false, None);
                     }
                     return Some(false);
                 }
@@ -11898,23 +12295,49 @@ fn can_make_union_inner(
             if need_rem == rem && crate::solver::declarer_must_lose_first_trick(&s0, ctx).is_some()
             {
                 if let Some(key) = memo_key {
-                    solver.store_union_cache(key, false, None);
+                    solver.store_union_cache(key.into_owned(), false, None);
                 }
                 return Some(false);
             }
-            let hull = union_hull();
-            if crate::quick_tricks::quick_tricks_ns_makes(&hull, ctx, need_rem).is_some() {
-                if let Some(key) = memo_key {
-                    solver.store_union_cache(key, true, None);
+            // Exact O(1) NT quick-tricks upper bound: skips building `union_hull()` and
+            // `quick_tricks_ns_makes` when suits where NS holds the top card (or a possibly
+            // commonly pinned top defender card) have fewer total cards than `need_rem`.
+            let may_qt = if ctx.trump.is_some() {
+                true
+            } else {
+                let mut ub = 0u32;
+                for s in 0..4 {
+                    let n0 = s0.ns_cards[0][s];
+                    let n1 = s0.ns_cards[1][s];
+                    let ns = n0 | n1;
+                    if ns == 0 {
+                        continue;
+                    }
+                    let opp = s0.pinned_e[s] | s0.pinned_w[s] | s0.floating[s];
+                    if opp == 0
+                        || ns > opp
+                        || ((s0.pinned_e[s] | s0.pinned_w[s]) & (1u16 << top_rank(opp))) != 0
+                    {
+                        ub += n0.count_ones().max(n1.count_ones());
+                    }
                 }
-                return Some(true);
+                ub >= need_rem as u32
+            };
+            if may_qt {
+                let hull = union_hull();
+                if crate::quick_tricks::quick_tricks_ns_makes(&hull, ctx, need_rem).is_some() {
+                    if let Some(key) = memo_key {
+                        solver.store_union_cache(key.into_owned(), true, None);
+                    }
+                    return Some(true);
+                }
             }
             if rem >= 3 && need_rem < rem {
                 for st in states {
                     if crate::quick_tricks::ew_stop_cashout_with_ranks(st, ctx, need_rem).is_some()
                     {
                         if let Some(key) = memo_key {
-                            solver.store_union_cache(key, false, None);
+                            solver.store_union_cache(key.into_owned(), false, None);
                         }
                         return Some(false);
                     }
@@ -11925,7 +12348,7 @@ fn can_make_union_inner(
             for st in states {
                 if crate::quick_tricks::quick_tricks_ew_makes(st, ctx, need_ew).is_some() {
                     if let Some(key) = memo_key {
-                        solver.store_union_cache(key, false, None);
+                        solver.store_union_cache(key.into_owned(), false, None);
                     }
                     return Some(false);
                 }
@@ -11935,7 +12358,7 @@ fn can_make_union_inner(
                     .is_some()
             {
                 if let Some(key) = memo_key {
-                    solver.store_union_cache(key, true, None);
+                    solver.store_union_cache(key.into_owned(), true, None);
                 }
                 return Some(true);
             }
@@ -11977,7 +12400,7 @@ fn can_make_union_inner(
                 dd_spent = dd_spent.saturating_add(used);
                 if dead {
                     if let Some(key) = memo_key {
-                        solver.store_union_cache(key, false, None);
+                        solver.store_union_cache(key.into_owned(), false, None);
                     }
                     return Some(false);
                 }
@@ -12345,9 +12768,9 @@ fn can_make_union_inner(
                 };
                 (su as u8, higher)
             });
-            solver.store_union_cache(key, val, best_rel);
+            solver.store_union_cache(key.into_owned(), val, best_rel);
         } else if memo.len() < UNION_MEMO_LIMIT {
-            memo.insert(key, false);
+            memo.insert(key.into_owned(), false);
         }
     }
     res
@@ -19842,5 +20265,90 @@ mod tests {
             + count_weighted_layouts(&s_jw, &ctx, &weights)
             - count_weighted_layouts(&s_both, &ctx, &weights);
         assert!(got.is_finite() && (got - exp).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_borrowed_union_cache_and_readonly_strict_hint_locks_parity() {
+        let mut cache = UnionCache::default();
+        let mut s1 = ShapeSet::EMPTY;
+        s1.set(2);
+        let p_a: [UnionKeyPart; 2] = [([0x1234, 0, 0, 0], s1), ([0x5678, 9, 0, 0], ShapeSet::EMPTY)];
+        let k_borrow = UnionMemoKey::new_borrowed(Player::South, [1, 0, 2, 0], [5, 4, 3, 2], 4, &p_a);
+        assert_eq!(cache.probe(&k_borrow), None);
+        cache.store(k_borrow.into_owned(), true, Some((1, 2)));
+        let k_hit = UnionMemoKey::new_borrowed(Player::South, [1, 0, 2, 0], [5, 4, 3, 2], 4, &p_a);
+        assert_eq!(cache.probe(&k_hit), Some((true, Some((1, 2)))));
+        let k_miss = UnionMemoKey::new_borrowed(Player::South, [1, 0, 2, 0], [5, 4, 3, 2], 5, &p_a);
+        assert_eq!(cache.probe(&k_miss), None);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::types::parse_hand;
+            let prob = DealProblem {
+                north: parse_hand("AQ.A3.2.-").unwrap(),
+                south: parse_hand("32.K2.A.-").unwrap(),
+                opp_cards: parse_hand("KJ54.Q54.KQ3.-").unwrap(),
+                trump: None,
+                lead: Player::South,
+                pinned_east: [0; 4],
+                pinned_west: [0; 4],
+                allowed_east_shapes: None,
+            };
+            let (ctx, root) = RootContext::build(&prob).unwrap();
+            let sk = 1u16 << 11;
+            let pinned =
+                build_state_with_explicit_pins(&root, &ctx, root.valid_shapes, &[0; 4], &[sk, 0, 0, 0])
+                    .unwrap();
+            let mut solver = Solver::new(SolveConfig {
+                use_quick_tricks: false,
+                ..SolveConfig::default()
+            });
+            assert_eq!(can_make_union(std::slice::from_ref(&pinned), &ctx, 5, &mut solver, 200_000), Some(true));
+            let mut saw_pass_with_locks = false;
+            for si in pinned.valid_shapes.iter_ones() {
+                let mut one = pinned;
+                one.valid_shapes = ShapeSet::EMPTY;
+                one.valid_shapes.set(si);
+                let (ro_ok, ro_nodes, ro_keys) = strict_hints_with_hull_and_locks(
+                    &one,
+                    pinned.valid_shapes,
+                    &ctx,
+                    5,
+                    &solver,
+                    50_000,
+                );
+                let mut ext_locked = LockedHintSet::new();
+                let (ex_ok, ex_nodes) = extend_strict_hints_with_hull(
+                    std::slice::from_ref(&one),
+                    pinned.valid_shapes,
+                    &mut ext_locked,
+                    &ctx,
+                    5,
+                    &mut solver,
+                    50_000,
+                    0,
+                    0,
+                );
+                assert_eq!(ro_ok, ex_ok);
+                assert_eq!(ro_nodes, ex_nodes);
+                let ro_set: FastHashSet<u64> = ro_keys.into_iter().collect();
+                assert_eq!(&ro_set, ext_locked.keys());
+                if ro_ok && !ro_set.is_empty() {
+                    saw_pass_with_locks = true;
+                }
+            }
+            assert!(saw_pass_with_locks);
+            // Also verify `false` case returns empty lock vector and matches `extend`.
+            solver.clear_hint_tt();
+            let (f_ok, _, f_keys) = strict_hints_with_hull_and_locks(
+                &pinned,
+                pinned.valid_shapes,
+                &ctx,
+                5,
+                &solver,
+                50_000,
+            );
+            assert!(!f_ok && f_keys.is_empty());
+        }
     }
 }

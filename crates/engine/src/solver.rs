@@ -558,14 +558,17 @@ impl Solver {
     }
 
     #[inline]
-    pub(crate) fn probe_union_cache(&self, key: &UnionMemoKey) -> Option<(bool, Option<(u8, u8)>)> {
+    pub(crate) fn probe_union_cache(
+        &self,
+        key: &UnionMemoKey<'_>,
+    ) -> Option<(bool, Option<(u8, u8)>)> {
         self.union_cache.probe(key)
     }
 
     #[inline]
     pub(crate) fn store_union_cache(
         &mut self,
-        key: UnionMemoKey,
+        key: UnionMemoKey<'static>,
         val: bool,
         best_rel: Option<(u8, u8)>,
     ) {

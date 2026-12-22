@@ -301,20 +301,19 @@ pub fn encode_rel_owners(
             continue;
         }
 
-        // Branchless 3-bit owner decode (`n=0, so=1, pe=2, pw=3, fl=4` on disjoint masks):
-        // iterates high-to-low via bit-reversed `trailing_zeros` with zero data-dependent branches.
-        let b0 = (so | pw) as u32;
-        let b1 = (pe | pw) as u32;
-        let b2 = fl as u32;
-        let mut rev = (m as u32).reverse_bits() >> 19;
+        // Scan lowest-to-highest while shifting left by 4 so the highest rank sits at bits 0..3
+        // (avoids 15-op software `reverse_bits` on both x86-64 and wasm32).
+        let b0 = so | pw;
+        let b1 = pe | pw;
+        let mut cur = m;
         let mut packed = 0u64;
-        let mut shift = 0u32;
-        while rev != 0 {
-            let r = 12 - rev.trailing_zeros();
-            rev &= rev - 1;
-            let owner = ((b0 >> r) & 1) | (((b1 >> r) & 1) << 1) | (((b2 >> r) & 1) << 2);
-            packed |= (owner as u64) << shift;
-            shift += 4;
+        while cur != 0 {
+            let bit = cur & cur.wrapping_neg();
+            cur &= cur - 1;
+            let owner = (((b0 & bit) != 0) as u64)
+                | ((((b1 & bit) != 0) as u64) << 1)
+                | ((((fl & bit) != 0) as u64) << 2);
+            packed = (packed << 4) | owner;
         }
         rel_owners[s] = packed;
         s += 1;
@@ -409,9 +408,8 @@ pub fn rel_k_to_min_rank(rel_k: &[u8; 4], live: &[SuitMask; 4]) -> [u8; 4] {
 fn rel_owners_match(a: &[u64; 4], b: &[u64; 4], rel_k: &[u8; 4]) -> bool {
     let mut s = 0usize;
     while s < 4 {
-        let bits = 4 * (rel_k[s] as u32);
-        let mask = if bits == 0 { 0u64 } else { (1u64 << bits) - 1 };
-        if (a[s] & mask) != (b[s] & mask) {
+        let mask = (1u64 << (4 * (rel_k[s] as u32))) - 1;
+        if ((a[s] ^ b[s]) & mask) != 0 {
             return false;
         }
         s += 1;
