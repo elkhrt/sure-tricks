@@ -1,5 +1,5 @@
 use crate::types::{
-    low_rank, top_rank, Card, DealProblem, Player, ShapeSet, Suit, SuitMask, FULL_SUIT_MASK,
+    top_rank, Card, DealProblem, Player, ShapeSet, Suit, SuitMask, FULL_SUIT_MASK,
 };
 
 /// Zero-allocation stack buffer for legal moves (a single hand holds at most 13 cards;
@@ -1433,11 +1433,17 @@ impl State {
 
     /// Like `extract_witness_for_shape`, choosing either lowest (`high_to_east == false`) or
     /// highest (`high_to_east == true`) floating ranks for East in every suit.
-    pub fn extract_witness_for_shape_polarity(
+    /// Extracts a valid concrete witness layout `(east, west)` for `shape_idx` using a fixed
+    /// 4-bit per-suit polarity `high_to_east_mask` (bit `s` = 1 assigns the highest floating cards
+    /// in suit `s` to East; bit `s` = 0 assigns the lowest floating cards in suit `s` to East).
+    /// Because the polarity depends solely on the suit index `s`, all plain states in the same
+    /// `PartitionTT` bucket induce order-isomorphic relative owners in every suit.
+    #[inline]
+    pub fn extract_witness_for_shape_mask(
         &self,
         ctx: &RootContext,
         shape_idx: usize,
-        high_to_east: bool,
+        high_to_east_mask: u8,
     ) -> Option<([SuitMask; 4], [SuitMask; 4])> {
         if !self.valid_shapes.contains(shape_idx) {
             return None;
@@ -1455,21 +1461,35 @@ impl State {
             if (rem.count_ones() as usize) < k {
                 return None;
             }
+            let hi = ((high_to_east_mask >> s) & 1) != 0;
             let mut chosen_e = 0u16;
-            for _ in 0..k {
-                let r = if high_to_east {
-                    top_rank(rem)
-                } else {
-                    low_rank(rem)
-                };
-                let b = 1u16 << r;
-                chosen_e |= b;
-                rem &= !b;
+            if hi {
+                for _ in 0..k {
+                    let b = 1u16 << top_rank(rem);
+                    chosen_e |= b;
+                    rem ^= b;
+                }
+            } else {
+                for _ in 0..k {
+                    let b = rem & rem.wrapping_neg();
+                    chosen_e |= b;
+                    rem ^= b;
+                }
             }
             east[s] = pe_s | chosen_e;
             west[s] = pw_s | (fl_s & !chosen_e);
         }
         Some((east, west))
+    }
+
+    #[inline]
+    pub fn extract_witness_for_shape_polarity(
+        &self,
+        ctx: &RootContext,
+        shape_idx: usize,
+        high_to_east: bool,
+    ) -> Option<([SuitMask; 4], [SuitMask; 4])> {
+        self.extract_witness_for_shape_mask(ctx, shape_idx, if high_to_east { 0xF } else { 0 })
     }
 
     #[inline]
@@ -2103,5 +2123,46 @@ mod tests {
             pf.apply_defender_pinned_follow_unchecked(&ctx2, c("S8"), true),
             pf.apply_move(&ctx2, c("S8")).unwrap()
         );
+    }
+
+    #[test]
+    fn test_extract_witness_for_shape_mask_pairwise_covering() {
+        let (ctx, root) = RootContext::build(&DealProblem {
+            north: parse_hand("A.A.A.A").unwrap(),
+            south: parse_hand("2.2.2.2").unwrap(),
+            opp_cards: parse_hand("KQ.KQ.KQ.KQ").unwrap(),
+            trump: None,
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        })
+        .unwrap();
+        let sidx = ctx.shapes.iter().position(|&sh| sh == [1, 1, 1, 1]).unwrap();
+        let k_bit = 1u16 << 11;
+        let q_bit = 1u16 << 10;
+        let masks = [0u8, 0xF, 0b0101, 0b1010, 0b0011, 0b1100];
+        let ws: Vec<_> = masks
+            .iter()
+            .map(|&m| {
+                let (e, w) = root.extract_witness_for_shape_mask(&ctx, sidx, m).unwrap();
+                for s in 0..4 {
+                    assert_eq!(e[s] & w[s], 0);
+                    assert_eq!(e[s] | w[s], k_bit | q_bit);
+                    assert_eq!(e[s], if ((m >> s) & 1) != 0 { k_bit } else { q_bit });
+                }
+                (e, w)
+            })
+            .collect();
+        // Verify all 24 ordered-pair `(s1, s2)` East/West King polarities are covered by the 6 masks.
+        for s1 in 0..4 {
+            for s2 in (s1 + 1)..4 {
+                for (p1, p2) in [(false, false), (false, true), (true, false), (true, true)] {
+                    assert!(ws.iter().any(|&(e, _)| {
+                        ((e[s1] & k_bit) != 0) == p1 && ((e[s2] & k_bit) != 0) == p2
+                    }));
+                }
+            }
+        }
     }
 }

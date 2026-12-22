@@ -10131,7 +10131,7 @@ impl std::hash::Hash for UnionMemoKey<'_> {
 
 const UNION_MEMO_LIMIT: usize = 65_536;
 #[cfg(target_arch = "wasm32")]
-const UNION_CACHE_CAP: usize = 16_384;
+const UNION_CACHE_CAP: usize = 32_768;
 #[cfg(not(target_arch = "wasm32"))]
 const UNION_CACHE_CAP: usize = 65_536;
 

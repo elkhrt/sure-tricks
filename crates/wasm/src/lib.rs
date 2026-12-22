@@ -1297,6 +1297,7 @@ fn solve_max_prob_inner(
         Card::new(card.suit(), top)
     };
 
+    let mut shape_totals_vec = vec![0.0f64; ctx.shapes.len()];
     let shape_totals: BTreeMap<String, f64> = {
         let mut map = BTreeMap::new();
         for s_idx in state.valid_shapes.iter_ones() {
@@ -1305,6 +1306,7 @@ fn solve_max_prob_inner(
             one.valid_shapes.set(s_idx);
             let w = count_layouts(&one, &ctx) as f64;
             if w > 0.0 {
+                shape_totals_vec[s_idx] = w;
                 let sh = ctx.shapes[s_idx];
                 map.insert(format!("{}-{}-{}-{}", sh[0], sh[1], sh[2], sh[3]), w);
             }
@@ -1404,7 +1406,7 @@ fn solve_max_prob_inner(
             };
             let first_card = c.leads.first().map(|&card| canonicalize_first(card));
             let formatted_leads = format_significant_leads(&c.leads);
-            let mut shape_wins: BTreeMap<String, f64> = BTreeMap::new();
+            let mut win_by_shape = vec![0.0f64; ctx.shapes.len()];
             for st in &c.states {
                 for s_idx in st.valid_shapes.iter_ones() {
                     let mut one = *st;
@@ -1412,12 +1414,17 @@ fn solve_max_prob_inner(
                     one.valid_shapes.set(s_idx);
                     let w = count_layouts(&one, &ctx) as f64;
                     if w > 0.0 {
-                        let sh = ctx.shapes[s_idx];
-                        let k = format!("{}-{}-{}-{}", sh[0], sh[1], sh[2], sh[3]);
-                        let cap = shape_totals.get(&k).copied().unwrap_or(w);
-                        let entry = shape_wins.entry(k).or_insert(0.0);
-                        *entry = (*entry + w).min(cap);
+                        let cap = shape_totals_vec[s_idx];
+                        win_by_shape[s_idx] =
+                            (win_by_shape[s_idx] + w).min(if cap > 0.0 { cap } else { w });
                     }
+                }
+            }
+            let mut shape_wins: BTreeMap<String, f64> = BTreeMap::new();
+            for (s_idx, &w) in win_by_shape.iter().enumerate() {
+                if w > 0.0 {
+                    let sh = ctx.shapes[s_idx];
+                    shape_wins.insert(format!("{}-{}-{}-{}", sh[0], sh[1], sh[2], sh[3]), w);
                 }
             }
             MaxProbLineJson {
