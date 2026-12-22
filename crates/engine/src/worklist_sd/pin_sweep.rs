@@ -2413,6 +2413,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                 pe,
                                 pw,
                                 budget,
+                                false,
                             ) {
                                 found_here = true;
                                 if !discovered_2pins.contains(&p2) {
@@ -2544,15 +2545,16 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         sweep_b: u64,
     ) {
         let max_pin_sweep = 2u32.saturating_add((sweep_b / 1_000_000) as u32);
+        let (r_pe, r_pw) = explicit_pins_relative_to_root(r_st, &self.root, self.ctx);
+        let r_npins: u32 = r_pe.iter().chain(r_pw.iter()).map(|m| m.count_ones()).sum();
         let (c_pe, c_pw) = explicit_pins_relative_to_root(win_child, &self.root, self.ctx);
         let c_npins: u32 = c_pe.iter().chain(c_pw.iter()).map(|m| m.count_ones()).sum();
         let mut pins: Vec<([u16; 4], [u16; 4])> = Vec::new();
-        if c_npins <= max_pin_sweep {
+        if c_npins <= max_pin_sweep || c_npins == r_npins.saturating_add(1) {
             pins.push((c_pe, c_pw));
         }
-        let (r_pe, r_pw) = explicit_pins_relative_to_root(r_st, &self.root, self.ctx);
-        let r_npins: u32 = r_pe.iter().chain(r_pw.iter()).map(|m| m.count_ones()).sum();
-        if r_npins < max_pin_sweep {
+        if r_npins <= max_pin_sweep {
+            let solo_1pin_only = r_npins >= max_pin_sweep;
             for p in self.discover_causal_pins(
                 idx,
                 r_st,
@@ -2562,6 +2564,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 r_pe,
                 r_pw,
                 sweep_b,
+                solo_1pin_only,
             ) {
                 if !pins.contains(&p) {
                     pins.push(p);
@@ -2615,21 +2618,19 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             .saturating_mul(1u64.saturating_add(self.lines[idx].steps_taken / 16))
             .min(sweep_b);
         let max_pin_sweep = 2u32.saturating_add((eff_cap_b / 1_000_000) as u32);
-        pins.retain(|&(pe, pw)| {
-            pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum::<u32>() <= max_pin_sweep
-        });
         if pins.is_empty() {
             return;
         }
         let pre_spawn_lines = self.lines.len();
         let (r_pe, r_pw) = explicit_pins_relative_to_root(r_st, &self.root, self.ctx);
         let r_npins: u32 = r_pe.iter().chain(r_pw.iter()).map(|m| m.count_ones()).sum();
-        // Disjunctive standalone 1-pin promotion: when splitting a residual `r_st` that already
-        // carries context pins `(r_pe, r_pw)` (from subtracting prior clauses like `[E:Q]`), test
-        // whether each newly discovered single-card delta `(add_pe, add_pw)` is DD-sufficient on
-        // `r_st.valid_shapes` WITHOUT `(r_pe, r_pw)` (e.g. `W:♦K` or `E:♦K` in `A ∨ B`). If all
-        // OA(8,4,2,3) covering witnesses of `solo_st` win DD, sweep the standalone 1-pin first so
-        // it harvests every compatible shape across the whole deal instead of only `¬A ∧ B`.
+        // Disjunctive standalone 1-pin promotion (BEFORE `max_pin_sweep` filtering so 3rd/4th
+        // disjunctive chances like `E:♦K` or `E:♣A` promote cleanly out of `>=2`-pin residuals):
+        // when splitting a residual `r_st` that already carries context pins `(r_pe, r_pw)` (from
+        // subtracting prior clauses like `[E:Q]`), test whether each newly discovered single-card
+        // delta `(add_pe, add_pw)` is DD-sufficient on `r_st.valid_shapes` WITHOUT `(r_pe, r_pw)`.
+        // If all OA(8,4,2,3) covering witnesses of `solo_st` win DD, sweep the standalone 1-pin
+        // first so it harvests every compatible shape across the whole deal instead of `¬A ∧ B`.
         if r_npins >= 1 && r_st.valid_shapes.iter_ones().count() == 1 {
             let mut promoted: Vec<([u16; 4], [u16; 4])> = Vec::new();
             for &(p_pe, p_pw) in &pins {
@@ -2686,6 +2687,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 promoted.extend(pins);
                 pins = promoted;
             }
+        }
+        pins.retain(|&(pe, pw)| {
+            pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum::<u32>() <= max_pin_sweep
+        });
+        if pins.is_empty() {
+            return;
         }
         let mut promoted_merged: Vec<([u16; 4], [u16; 4])> = Vec::new();
         let max_sync_sweeps = 3usize.saturating_add((eff_cap_b / 800_000) as usize);

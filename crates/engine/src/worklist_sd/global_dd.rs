@@ -161,6 +161,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         base_pe: [u16; 4],
         base_pw: [u16; 4],
         sweep_budget: u64,
+        solo_1pin_only: bool,
     ) -> Vec<([u16; 4], [u16; 4])> {
         let mut out: Vec<([u16; 4], [u16; 4])> = Vec::new();
         if state.valid_shapes.iter_ones().count() != 1 || (win_ws.is_empty() && loss_w.is_none()) {
@@ -189,10 +190,21 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     } else {
                         pw[s] |= bit;
                     }
+                    let (chk_pe, chk_pw) = if solo_1pin_only {
+                        let (mut se, mut sw) = ([0u16; 4], [0u16; 4]);
+                        if in_e {
+                            se[s] = bit;
+                        } else {
+                            sw[s] = bit;
+                        }
+                        (se, sw)
+                    } else {
+                        (pe, pw)
+                    };
                     if self
                         .lines[idx]
                         .swept_pins
-                        .get(&(pe, pw))
+                        .get(&(chk_pe, chk_pw))
                         .is_some_and(|&prev_b| prev_b >= sweep_budget)
                         || out.contains(&(pe, pw))
                     {
@@ -230,10 +242,21 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     } else {
                         pw[s] |= bit;
                     }
+                    let (chk_pe, chk_pw) = if solo_1pin_only {
+                        let (mut se, mut sw) = ([0u16; 4], [0u16; 4]);
+                        if target_in_e {
+                            se[s] = bit;
+                        } else {
+                            sw[s] = bit;
+                        }
+                        (se, sw)
+                    } else {
+                        (pe, pw)
+                    };
                     if self
                         .lines[idx]
                         .swept_pins
-                        .get(&(pe, pw))
+                        .get(&(chk_pe, chk_pw))
                         .is_some_and(|&prev_b| prev_b >= sweep_budget)
                         || out.contains(&(pe, pw))
                     {
