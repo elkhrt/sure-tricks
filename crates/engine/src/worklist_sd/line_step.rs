@@ -1595,6 +1595,18 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         }
                     }
                     parallel_phase_a::DdDeadOutcome::AllWitnessesLost => {
+                        if it.weight == 1 {
+                            for oi in 0..self.lines.len() {
+                                if oi != idx && self.lines[oi].root_lead == first_lead {
+                                    self.lines[oi].subtract_from_pending(
+                                        &self.root,
+                                        self.ctx,
+                                        &it.state,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
                         if let Some((_, left, right)) =
                             split_dd_region_guided(&it.state, self.ctx, None)
                         {
@@ -1642,8 +1654,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let witnesses = extract_up_to_two_witnesses(&r_after, self.ctx);
         let mut win_ws: Vec<([SuitMask; 4], [SuitMask; 4])> = Vec::new();
         let mut loss_w: Option<([SuitMask; 4], [SuitMask; 4])> = None;
+        let dd_lim = item.budget.max(100_000);
         for &(ew, ww) in &witnesses {
-            self.dd_concrete.reset_search_limits(Some(100_000));
+            self.dd_concrete.reset_search_limits(Some(dd_lim));
             let (ok, _) = self
                 .dd_concrete
                 .can_make(&shared.to_dd_state(ew, ww), self.target);
@@ -1701,6 +1714,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // `first_lead`, broadcast-exclude from EVERY line sharing `first_lead`! Only invoke `V_C`
         // if unconstrained DD proved the region is actually DD-live (`!ab && ce`).
         if win_w.is_none() && loss_w.is_some() {
+            if w == 1 {
+                for oi in 0..self.lines.len() {
+                    if oi != idx && self.lines[oi].root_lead == first_lead {
+                        self.lines[oi].subtract_from_pending(&self.root, self.ctx, &r_st);
+                    }
+                }
+                return;
+            }
             let n_fl: u32 = r_after.floating.iter().map(|m| m.count_ones()).sum();
             let eff_dead_b = if n_fl > 18 {
                 (item.budget / 4).max(20_000)

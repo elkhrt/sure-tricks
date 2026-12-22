@@ -755,6 +755,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         self.record_dd_dead(&it.state, it.weight);
                     }
                     parallel_phase_a::DdDeadOutcome::AllWitnessesLost => {
+                        if it.weight == 1 {
+                            self.record_dd_dead(&it.state, it.weight);
+                            continue;
+                        }
                         if let Some((_, left, right)) =
                             split_dd_region_guided(&it.state, self.ctx, None)
                         {
@@ -807,8 +811,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let mut any_lose = false;
         let mut win_ws: Vec<([SuitMask; 4], [SuitMask; 4])> = Vec::new();
         let mut first_loss_witness: Option<([SuitMask; 4], [SuitMask; 4])> = None;
+        let dd_lim = item.budget.max(100_000);
         for &(ew, ww) in &witnesses {
-            self.dd_concrete.reset_search_limits(Some(100_000));
+            self.dd_concrete.reset_search_limits(Some(dd_lim));
             let (ok, _) = self
                 .dd_concrete
                 .can_make(&shared.to_dd_state(ew, ww), self.target);
@@ -897,6 +902,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
 
         // Case 1: All sampled witnesses lost DD -> try certifying DD-dead, else split.
         if !any_win && any_lose {
+            if w == 1 {
+                self.record_dd_dead(&st, w);
+                return;
+            }
             let n_fl: u32 = st.floating.iter().map(|m| m.count_ones()).sum();
             let eff_dead_b = if n_fl > 18 {
                 (item.budget / 4).max(20_000)
@@ -1014,6 +1023,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     self.dd_unknown_layouts = self.dd_unknown_layouts.saturating_sub(w);
                     self.live_regions_count = self.live_regions_count.saturating_add(1);
                     self.route_global_live_block(st, leads);
+                    return;
+                }
+                if !self.solver.aborted() && !ok && w == 1 {
+                    self.record_dd_dead(&st, w);
                     return;
                 }
                 // If a 1-shape region with 2/2 winning witnesses aborted, first test counterfactual
