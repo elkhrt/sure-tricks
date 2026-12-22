@@ -156,7 +156,9 @@ pub(crate) fn public_strategy_key(state: &State, trump: Option<Suit>) -> u64 {
                     80 + (s as u64) * 16 + ns_above
                 }
             } else {
-                tc.0 as u64 + 1
+                // Include `wins_so_far` so a 2nd-hand declarer card `c` winning (e.g. `♥7-♥8-♥4`)
+                // never collides with `c` beaten (`♥J-♥8-♥4`), as `c` is already absent from `ns_rem`.
+                (tc.0 as u64 + 1) | ((wins_so_far as u64) << 8)
             };
             h = h.wrapping_mul(0x94D0_49BB_1331_11EB) ^ token;
             cur_p = cur_p.next();
@@ -2701,6 +2703,42 @@ mod tests {
         assert_eq!(public_strategy_key(&post_sq, None), public_strategy_key(&post_st, None));
         assert_ne!(public_strategy_key(&post_sq, None), public_strategy_key(&post_s8, None));
         assert_ne!(public_strategy_key(&post_s8, None), public_strategy_key(&post_s6, None));
+
+        // 1b. When a defender leads above vs below 2nd-hand declarer's card (which leaves `ns_rem`
+        //     once played), 4th-hand declarer's key must distinguish partner winning vs beaten
+        //     while still collapsing touching leads on the same side of partner's card.
+        let prob_mid = DealProblem {
+            north: parse_hand("8.AK..").unwrap(),
+            south: parse_hand("A2.2..").unwrap(),
+            opp_cards: parse_hand("JT764.3..").unwrap(),
+            trump: None,
+            lead: Player::West,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx_m, root_m) = RootContext::build(&prob_mid).unwrap();
+        let fourth = |w_lead: &str| {
+            root_m
+                .apply_move(&ctx_m, Card::parse(w_lead).unwrap())
+                .unwrap()
+                .apply_move(&ctx_m, Card::parse("S8").unwrap())
+                .unwrap()
+                .apply_move(&ctx_m, Card::parse("S4").unwrap())
+                .unwrap()
+        };
+        let (k_j, k_t, k_7, k_6) = (
+            public_strategy_key(&fourth("SJ"), None),
+            public_strategy_key(&fourth("ST"), None),
+            public_strategy_key(&fourth("S7"), None),
+            public_strategy_key(&fourth("S6"), None),
+        );
+        assert_eq!(k_j, k_t);
+        assert_eq!(k_7, k_6);
+        assert_ne!(k_j, k_7);
+        let mut slv_m = Solver::new(SolveConfig::default());
+        assert!(slv_m.can_make(&root_m, &ctx_m, 3).0);
+        assert!(slv_m.can_make_following_hints(&root_m, &ctx_m, 3));
 
         // 2. Recorded hint strategy on a pinned+floating touching-honor state must defeat EVERY
         //    uncollapsed legal defender falsecard (`legal_moves_all`), verifying zero fusion.
