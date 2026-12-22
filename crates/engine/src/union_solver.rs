@@ -2215,19 +2215,25 @@ fn can_make_union_inner(
                         decl_killers[ply][1] = decl_killers[ply][0];
                         decl_killers[ply][0] = Some(c);
                     }
-                    if ply < 28 || pending_hints.len() < 32_768 {
-                        pending_hints.push((decl_key, c));
-                    }
+                    pending_hints.push((decl_key, c));
                     chosen_decl_card = Some(c);
                     found = true;
                     break;
                 }
                 Some(false) => {
+                    let mutated = solver.hint_tx_mutated(child_tx);
                     solver.finish_hint_tx(child_tx, false);
+                    if follow_hints_only && mutated {
+                        memo.clear();
+                    }
                     pending_hints.truncate(hint_mark);
                 }
                 None => {
+                    let mutated = solver.hint_tx_mutated(child_tx);
                     solver.finish_hint_tx(child_tx, false);
+                    if follow_hints_only && mutated {
+                        memo.clear();
+                    }
                     pending_hints.truncate(hint_mark);
                     aborted_moves.push(c);
                 }
@@ -2281,19 +2287,25 @@ fn can_make_union_inner(
                             decl_killers[ply][1] = decl_killers[ply][0];
                             decl_killers[ply][0] = Some(c);
                         }
-                        if ply < 28 || pending_hints.len() < 32_768 {
-                            pending_hints.push((decl_key, c));
-                        }
+                        pending_hints.push((decl_key, c));
                         chosen_decl_card = Some(c);
                         found = true;
                         break;
                     }
                     Some(false) => {
+                        let mutated = solver.hint_tx_mutated(child_tx);
                         solver.finish_hint_tx(child_tx, false);
+                        if follow_hints_only && mutated {
+                            memo.clear();
+                        }
                         pending_hints.truncate(hint_mark);
                     }
                     None => {
+                        let mutated = solver.hint_tx_mutated(child_tx);
                         solver.finish_hint_tx(child_tx, false);
+                        if follow_hints_only && mutated {
+                            memo.clear();
+                        }
                         pending_hints.truncate(hint_mark);
                         saw_abort = true;
                     }

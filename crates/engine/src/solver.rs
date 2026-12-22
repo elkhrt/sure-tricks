@@ -58,9 +58,319 @@ pub struct SolveResult {
     pub aborted: bool,
 }
 
-pub(crate) const HINT_TT_SIZE: usize = 262_144;
+const HINT_TT_SIZE: usize = 262_144;
 const HINT_BUCKET_MASK: usize = HINT_TT_SIZE - 4;
 const HINT_TAG_MASK: u64 = !0xFF;
+
+/// A recorded public-strategy mutation: `(key, Some(card))` upsert or `(key, None)` deletion.
+pub(crate) type HintWrite = (u64, Option<Card>);
+
+enum HintUndo {
+    Slot(u32, u64),
+    Overflow(u64, Option<Card>),
+}
+
+/// Lossless, order-invariant, transactional declarer strategy table keyed by `public_strategy_key`.
+///
+/// Primary storage is a 4-way set-associative array (`slots`, `key_tag | (card.0 + 1)`, `0` = empty)
+/// backed by `overflow` when a 4-way bucket is full. Entries are never silently evicted, dirty slots
+/// are deduplicated via `dirty_bits` for O(|dirtied|) clearing, `is_empty()` is O(1) exact across
+/// rolled-back transactions, and `write_log` records deletion tombstones without fixed-size drops.
+struct HintTable {
+    slots: Vec<u64>,
+    dirty_bits: Vec<u64>,
+    dirty_slots: Vec<u32>,
+    overflow: FastHashMap<u64, Card>,
+    live_count: usize,
+    write_log: Vec<HintWrite>,
+    undo_log: Vec<HintUndo>,
+    tx_depth: u32,
+}
+
+impl HintTable {
+    fn new() -> Self {
+        Self {
+            slots: vec![0u64; HINT_TT_SIZE],
+            dirty_bits: vec![0u64; HINT_TT_SIZE / 64],
+            dirty_slots: Vec::with_capacity(2048),
+            overflow: FastHashMap::default(),
+            live_count: 0,
+            write_log: Vec::with_capacity(1024),
+            undo_log: Vec::new(),
+            tx_depth: 0,
+        }
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self, slot: usize) {
+        let w = slot >> 6;
+        let bit = 1u64 << (slot & 63);
+        if (self.dirty_bits[w] & bit) == 0 {
+            self.dirty_bits[w] |= bit;
+            self.dirty_slots.push(slot as u32);
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.live_count == 0
+    }
+
+    #[inline]
+    fn probe(&self, key: u64) -> Option<Card> {
+        let base = ((key >> 8) as usize) & HINT_BUCKET_MASK;
+        for &e in &self.slots[base..base + 4] {
+            if (e & HINT_TAG_MASK) == key {
+                return Some(Card(((e & 0xFF) - 1) as u8));
+            }
+        }
+        if !self.overflow.is_empty() {
+            return self.overflow.get(&key).copied();
+        }
+        None
+    }
+
+    #[inline]
+    fn put(&mut self, key: u64, card: Card, log_write: bool) {
+        let base = ((key >> 8) as usize) & HINT_BUCKET_MASK;
+        let entry = key | ((card.0 as u64) + 1);
+        let mut empty_slot: Option<usize> = None;
+        for d in 0..4 {
+            let slot = base + d;
+            let e = self.slots[slot];
+            if (e & HINT_TAG_MASK) == key {
+                if e != entry {
+                    if self.tx_depth > 0 {
+                        self.undo_log.push(HintUndo::Slot(slot as u32, e));
+                    }
+                    self.slots[slot] = entry;
+                    if log_write {
+                        self.write_log.push((key, Some(card)));
+                    }
+                }
+                return;
+            }
+            if e == 0 && empty_slot.is_none() {
+                empty_slot = Some(slot);
+            }
+        }
+        if !self.overflow.is_empty() {
+            if let Some(&prev) = self.overflow.get(&key) {
+                if prev != card {
+                    if self.tx_depth > 0 {
+                        self.undo_log.push(HintUndo::Overflow(key, Some(prev)));
+                    }
+                    self.overflow.insert(key, card);
+                    if log_write {
+                        self.write_log.push((key, Some(card)));
+                    }
+                }
+                return;
+            }
+        }
+        if let Some(slot) = empty_slot {
+            if self.tx_depth > 0 {
+                self.undo_log.push(HintUndo::Slot(slot as u32, 0));
+            }
+            self.mark_dirty(slot);
+            self.slots[slot] = entry;
+        } else {
+            if self.tx_depth > 0 {
+                self.undo_log.push(HintUndo::Overflow(key, None));
+            }
+            self.overflow.insert(key, card);
+        }
+        self.live_count += 1;
+        if log_write {
+            self.write_log.push((key, Some(card)));
+        }
+    }
+
+    #[inline]
+    fn insert_if_empty(&mut self, key: u64, card: Card) -> bool {
+        let base = ((key >> 8) as usize) & HINT_BUCKET_MASK;
+        let mut empty_slot: Option<usize> = None;
+        for d in 0..4 {
+            let slot = base + d;
+            let e = self.slots[slot];
+            if (e & HINT_TAG_MASK) == key {
+                return false;
+            }
+            if e == 0 && empty_slot.is_none() {
+                empty_slot = Some(slot);
+            }
+        }
+        if !self.overflow.is_empty() && self.overflow.contains_key(&key) {
+            return false;
+        }
+        if let Some(slot) = empty_slot {
+            if self.tx_depth > 0 {
+                self.undo_log.push(HintUndo::Slot(slot as u32, 0));
+            }
+            self.mark_dirty(slot);
+            self.slots[slot] = key | ((card.0 as u64) + 1);
+        } else {
+            if self.tx_depth > 0 {
+                self.undo_log.push(HintUndo::Overflow(key, None));
+            }
+            self.overflow.insert(key, card);
+        }
+        self.live_count += 1;
+        self.write_log.push((key, Some(card)));
+        true
+    }
+
+    #[inline]
+    fn remove(&mut self, key: u64) {
+        let base = ((key >> 8) as usize) & HINT_BUCKET_MASK;
+        for d in 0..4 {
+            let slot = base + d;
+            let e = self.slots[slot];
+            if (e & HINT_TAG_MASK) == key {
+                if self.tx_depth > 0 {
+                    self.undo_log.push(HintUndo::Slot(slot as u32, e));
+                }
+                self.slots[slot] = 0;
+                self.live_count -= 1;
+                self.write_log.push((key, None));
+                return;
+            }
+        }
+        if !self.overflow.is_empty() {
+            if let Some(prev) = self.overflow.remove(&key) {
+                if self.tx_depth > 0 {
+                    self.undo_log.push(HintUndo::Overflow(key, Some(prev)));
+                }
+                self.live_count -= 1;
+                self.write_log.push((key, None));
+            }
+        }
+    }
+
+    #[inline]
+    fn begin_tx(&mut self) -> (usize, usize) {
+        let cp = (self.write_log.len(), self.undo_log.len());
+        self.tx_depth = self.tx_depth.saturating_add(1);
+        cp
+    }
+
+    #[inline]
+    fn tx_mutated(&self, cp: (usize, usize)) -> bool {
+        self.undo_log.len() > cp.1
+    }
+
+    #[inline]
+    fn finish_tx(&mut self, cp: (usize, usize), commit: bool) {
+        debug_assert!(self.tx_depth > 0);
+        self.tx_depth = self.tx_depth.saturating_sub(1);
+        if !commit {
+            while self.undo_log.len() > cp.1 {
+                match self.undo_log.pop() {
+                    Some(HintUndo::Slot(idx, prev)) => {
+                        let slot = idx as usize;
+                        let cur = self.slots[slot];
+                        if cur == 0 && prev != 0 {
+                            self.mark_dirty(slot);
+                            self.live_count += 1;
+                        } else if cur != 0 && prev == 0 {
+                            self.live_count -= 1;
+                        }
+                        self.slots[slot] = prev;
+                    }
+                    Some(HintUndo::Overflow(key, Some(prev))) => {
+                        if self.overflow.insert(key, prev).is_none() {
+                            self.live_count += 1;
+                        }
+                    }
+                    Some(HintUndo::Overflow(key, None)) => {
+                        if self.overflow.remove(&key).is_some() {
+                            self.live_count -= 1;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            self.write_log.truncate(cp.0);
+        } else if self.tx_depth == 0 {
+            self.undo_log.clear();
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        debug_assert_eq!(self.tx_depth, 0);
+        if self.dirty_slots.len() > HINT_TT_SIZE / 2 {
+            self.slots.fill(0);
+            self.dirty_bits.fill(0);
+            self.dirty_slots.clear();
+        } else {
+            for idx in self.dirty_slots.drain(..) {
+                let slot = idx as usize;
+                self.slots[slot] = 0;
+                self.dirty_bits[slot >> 6] = 0;
+            }
+        }
+        self.overflow.clear();
+        self.live_count = 0;
+        self.write_log.clear();
+        self.undo_log.clear();
+        self.tx_depth = 0;
+    }
+
+    #[inline]
+    fn clear_write_log(&mut self) {
+        debug_assert_eq!(self.tx_depth, 0);
+        self.write_log.clear();
+    }
+
+    fn drain_writes_into(&mut self, dst: &mut FastHashMap<u64, Card>) {
+        for (key, card) in self.write_log.drain(..) {
+            match card {
+                Some(c) => {
+                    dst.insert(key, c);
+                }
+                None => {
+                    dst.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn apply_overlay(&mut self, overlay: &FastHashMap<u64, Card>) {
+        self.clear();
+        for (&key, &card) in overlay {
+            self.put(key, card, false);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn active_entries(&self) -> Vec<(u64, Card)> {
+        let mut out = Vec::with_capacity(self.live_count);
+        for &idx in &self.dirty_slots {
+            let e = self.slots[idx as usize];
+            if e != 0 {
+                out.push((e & HINT_TAG_MASK, Card(((e & 0xFF) - 1) as u8)));
+            }
+        }
+        if !self.overflow.is_empty() {
+            let base = out.len();
+            for (&k, &c) in &self.overflow {
+                out.push((k, c));
+            }
+            out[base..].sort_unstable_by_key(|&(k, _)| k);
+        }
+        debug_assert_eq!(out.len(), self.live_count);
+        out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_entries(&mut self, entries: &[(u64, Card)]) {
+        self.clear();
+        for &(key, card) in entries {
+            self.put(key, card, false);
+        }
+    }
+}
 
 /// Computes the 56-bit-tagged public-information strategy key (low 8 bits = `0`, never `0`).
 ///
@@ -191,19 +501,10 @@ pub struct Solver {
     config: SolveConfig,
     tt: TranspositionTable,
     dd_solver: DdSolver,
-    /// 4-way set-associative 56-bit-tagged declarer strategy table keyed by `public_strategy_key`
-    /// (`0` = empty; non-zero = `key_tag | (card.0 + 1)`).
-    hint_tt: Vec<u64>,
-    /// Indices of slots in `hint_tt` dirtied since the last `clear_hint_tt`, enabling O(|active|)
-    /// (~2 µs) exact per-line hint isolation with zero cross-line strategy bleed.
-    hint_dirty_slots: Vec<usize>,
-    /// Log of `(key_tag, Card)` entries committed since the last drain for per-line overlays.
-    hint_write_log: Vec<(u64, Card)>,
-    /// Undo stack of `(slot_idx, prev_entry)` for nestable speculative hint transactions.
-    hint_undo_log: Vec<(usize, u64)>,
-    hint_tx_depth: u32,
-    /// Staging buffer for `hint_tt` entries discovered during the current `can_make` call;
-    /// committed to `hint_tt` ONLY when the root `can_make` succeeds.
+    /// Lossless, transactional public-information declarer strategy table.
+    hints: HintTable,
+    /// Staging buffer for strategy hints discovered during the current `can_make` call;
+    /// committed to `hints` ONLY when the root `can_make` succeeds.
     pending_hints: Vec<(u64, Card)>,
     killers: [[[Option<Card>; 2]; 4]; 52],
     nodes: u64,
@@ -238,11 +539,7 @@ impl Solver {
             config,
             tt,
             dd_solver,
-            hint_tt: vec![0u64; HINT_TT_SIZE],
-            hint_dirty_slots: Vec::with_capacity(2048),
-            hint_write_log: Vec::with_capacity(1024),
-            hint_undo_log: Vec::new(),
-            hint_tx_depth: 0,
+            hints: HintTable::new(),
             pending_hints: Vec::with_capacity(1024),
             killers: [[[None; 2]; 4]; 52],
             nodes: 0,
@@ -260,46 +557,24 @@ impl Solver {
         self.tt.clear();
         self.dd_solver.clear();
         self.union_cache.clear();
-        self.hint_tt.fill(0);
-        self.hint_dirty_slots.clear();
-        self.hint_write_log.clear();
-        self.hint_undo_log.clear();
-        self.hint_tx_depth = 0;
+        self.hints.clear();
         self.pending_hints.clear();
         self.killers = [[[None; 2]; 4]; 52];
         self.nodes = 0;
         self.aborted = false;
     }
 
-    /// Probes `hint_tt` by precomputed 56-bit-tagged `public_strategy_key(state, ctx.trump)`.
+    /// Probes `hints` by precomputed 56-bit-tagged `public_strategy_key(state, ctx.trump)`.
     #[inline]
     pub(crate) fn probe_strategy_hint_key(&self, key: u64) -> Option<Card> {
-        let base = ((key >> 8) as usize) & HINT_BUCKET_MASK;
-        for d in 0..4 {
-            let e = self.hint_tt[base + d];
-            if (e & HINT_TAG_MASK) == key {
-                return Some(Card(((e & 0xFF) - 1) as u8));
-            }
-        }
-        None
+        self.hints.probe(key)
     }
 
-    /// Transactionally clears a stale unlocked `key` from `hint_tt` (recording its previous slot
-    /// entry in `hint_undo_log` so rollback restores it if repair fails).
+    /// Transactionally deletes an unlocked `key` from `hints` (logging a deletion tombstone for
+    /// overlay drain and recording an undo entry so rollback restores it if repair fails).
     #[inline]
     pub(crate) fn clear_strategy_hint_key(&mut self, key: u64) {
-        let base = ((key >> 8) as usize) & HINT_BUCKET_MASK;
-        for d in 0..4 {
-            let slot = base + d;
-            let e = self.hint_tt[slot];
-            if (e & HINT_TAG_MASK) == key {
-                if self.hint_tx_depth > 0 {
-                    self.hint_undo_log.push((slot, e));
-                }
-                self.hint_tt[slot] = 0;
-                return;
-            }
-        }
+        self.hints.remove(key);
     }
 
     /// Synthesizes a winning declarer move at an unlocked unhinted node `state` (and populates any
@@ -371,105 +646,33 @@ impl Solver {
     }
 
     #[inline]
-    fn put_hint_entry(&mut self, key: u64, card: Card, log_write: bool) {
-        let base = ((key >> 8) as usize) & HINT_BUCKET_MASK;
-        let entry = key | ((card.0 as u64) + 1);
-        let mut empty_slot: Option<usize> = None;
-        for d in 0..4 {
-            let slot = base + d;
-            let e = self.hint_tt[slot];
-            if (e & HINT_TAG_MASK) == key {
-                if e != entry {
-                    if self.hint_tx_depth > 0 {
-                        self.hint_undo_log.push((slot, e));
-                    }
-                    self.hint_tt[slot] = entry;
-                    if log_write && self.hint_write_log.len() < HINT_TT_SIZE {
-                        self.hint_write_log.push((key, card));
-                    }
-                }
-                return;
-            }
-            if e == 0 && empty_slot.is_none() {
-                empty_slot = Some(slot);
-            }
-        }
-        let slot = empty_slot.unwrap_or(base + (((key >> 26) as usize) & 3));
-        let prev = self.hint_tt[slot];
-        if self.hint_tx_depth > 0 {
-            self.hint_undo_log.push((slot, prev));
-        }
-        if prev == 0 {
-            self.hint_dirty_slots.push(slot);
-        }
-        self.hint_tt[slot] = entry;
-        if log_write && self.hint_write_log.len() < HINT_TT_SIZE {
-            self.hint_write_log.push((key, card));
-        }
-    }
-
-    #[inline]
     fn write_hint_slot(&mut self, key: u64, card: Card) {
-        self.put_hint_entry(key, card, true);
+        self.hints.put(key, card, true);
     }
 
-    /// Inserts `(key, card)` iff `key` is absent and its 4-way bucket has a free slot (never
-    /// overwrites or evicts any existing key).
+    /// Inserts `(key, card)` iff `key` is currently absent (never overwrites or evicts any key).
     #[inline]
     fn write_hint_slot_if_empty(&mut self, key: u64, card: Card) -> bool {
-        let base = ((key >> 8) as usize) & HINT_BUCKET_MASK;
-        let mut empty_slot: Option<usize> = None;
-        for d in 0..4 {
-            let slot = base + d;
-            let e = self.hint_tt[slot];
-            if (e & HINT_TAG_MASK) == key {
-                return false;
-            }
-            if e == 0 && empty_slot.is_none() {
-                empty_slot = Some(slot);
-            }
-        }
-        let Some(slot) = empty_slot else {
-            return false;
-        };
-        if self.hint_tx_depth > 0 {
-            self.hint_undo_log.push((slot, 0));
-        }
-        self.hint_dirty_slots.push(slot);
-        self.hint_tt[slot] = key | ((card.0 as u64) + 1);
-        if self.hint_write_log.len() < HINT_TT_SIZE {
-            self.hint_write_log.push((key, card));
-        }
-        true
+        self.hints.insert_if_empty(key, card)
     }
 
-    /// Begins a nestable transactional checkpoint on `hint_tt` and `hint_write_log`.
+    /// Begins a nestable transactional checkpoint on `hints`.
     #[inline]
     pub fn begin_hint_tx(&mut self) -> (usize, usize) {
-        let cp = (self.hint_write_log.len(), self.hint_undo_log.len());
-        self.hint_tx_depth = self.hint_tx_depth.saturating_add(1);
-        cp
+        self.hints.begin_tx()
+    }
+
+    /// Returns `true` iff any hint entry was inserted, updated, or removed since `cp`.
+    #[inline]
+    pub(crate) fn hint_tx_mutated(&self, cp: (usize, usize)) -> bool {
+        self.hints.tx_mutated(cp)
     }
 
     /// Commits (`commit == true`) or rolls back (`commit == false`) a transaction opened by
-    /// `begin_hint_tx`, restoring every overwritten `hint_tt` slot on rollback.
+    /// `begin_hint_tx`, restoring every modified slot and overflow entry on rollback.
     #[inline]
     pub fn finish_hint_tx(&mut self, cp: (usize, usize), commit: bool) {
-        debug_assert!(self.hint_tx_depth > 0);
-        self.hint_tx_depth = self.hint_tx_depth.saturating_sub(1);
-        if !commit {
-            while self.hint_undo_log.len() > cp.1 {
-                if let Some((idx, prev)) = self.hint_undo_log.pop() {
-                    if self.hint_tt[idx] == 0 && prev != 0 {
-                        self.hint_dirty_slots.push(idx);
-                    }
-                    self.hint_tt[idx] = prev;
-                }
-            }
-            self.hint_write_log.truncate(cp.0);
-        } else if self.hint_tx_depth == 0 {
-            self.hint_undo_log.clear();
-        }
+        self.hints.finish_tx(cp, commit);
     }
 
     /// Records a winning declarer move hint for a precomputed `public_strategy_key`.
@@ -485,21 +688,18 @@ impl Solver {
         self.write_hint_slot(key, card);
     }
 
-    /// Returns `true` iff no active public strategy hint is currently stored in `hint_tt`.
+    /// Returns `true` iff no active public strategy hint is currently stored.
     #[inline]
     pub(crate) fn hint_tt_is_empty(&self) -> bool {
-        self.hint_dirty_slots.is_empty()
+        self.hints.is_empty()
     }
 
     pub fn clear_hint_write_log(&mut self) {
-        debug_assert_eq!(self.hint_tx_depth, 0);
-        self.hint_write_log.clear();
+        self.hints.clear_write_log();
     }
 
     pub(crate) fn drain_hint_writes_into(&mut self, dst: &mut FastHashMap<u64, Card>) {
-        for (key, card) in self.hint_write_log.drain(..) {
-            dst.insert(key, card);
-        }
+        self.hints.drain_writes_into(dst);
     }
 
     /// Sets whether successful `can_make_following_hints` calls commit newly discovered empty keys.
@@ -510,47 +710,40 @@ impl Solver {
         prev
     }
 
-    /// Replays `(key, card)` entries strictly into unlocked empty slots (never modifying or
-    /// evicting any key in `locked` or already present in `hint_tt`).
+    /// Replays upsert entries strictly into unlocked empty keys (never modifying or evicting any
+    /// key in `locked` or already present).
     pub(crate) fn replay_unlocked_empty_hints(
         &mut self,
-        writes: &[(u64, Card)],
+        writes: &[HintWrite],
         locked: &FastHashSet<u64>,
     ) {
         for &(key, card) in writes {
-            if !locked.contains(&key) {
-                self.write_hint_slot_if_empty(key, card);
+            if let Some(c) = card {
+                if !locked.contains(&key) {
+                    self.write_hint_slot_if_empty(key, c);
+                }
             }
         }
     }
 
-    /// Overwrites `hint_tt` with saved `(key, card)` entries (logging writes for overlay drain).
-    pub(crate) fn replay_hint_overwrites(&mut self, writes: &[(u64, Card)]) {
+    /// Replays saved `HintWrite` mutations (both upserts and deletions), logging for overlay drain.
+    pub(crate) fn replay_hint_overwrites(&mut self, writes: &[HintWrite]) {
         for &(key, card) in writes {
-            self.write_hint_slot(key, card);
+            match card {
+                Some(c) => self.write_hint_slot(key, c),
+                None => self.clear_strategy_hint_key(key),
+            }
         }
     }
 
-    /// Clears `hint_tt` and `hint_write_log` in O(|active_entries|).
+    /// Clears `hints` and its write log in O(|dirtied|).
     #[inline]
     pub(crate) fn clear_hint_tt(&mut self) {
-        debug_assert_eq!(self.hint_tx_depth, 0);
-        if self.hint_dirty_slots.len() > HINT_TT_SIZE / 2 {
-            self.hint_tt.fill(0);
-            self.hint_dirty_slots.clear();
-        } else {
-            for slot in self.hint_dirty_slots.drain(..) {
-                self.hint_tt[slot] = 0;
-            }
-        }
-        self.hint_write_log.clear();
+        self.hints.clear();
     }
 
     pub(crate) fn apply_hint_overlay(&mut self, overlay: &FastHashMap<u64, Card>) {
-        self.clear_hint_tt();
-        for (&key, &card) in overlay {
-            self.put_hint_entry(key, card, false);
-        }
+        self.hints.apply_overlay(overlay);
     }
 
     #[inline]
@@ -674,45 +867,32 @@ impl Solver {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn active_hint_slots(&self) -> Vec<(usize, u64)> {
-        let mut out = Vec::with_capacity(self.hint_dirty_slots.len());
-        for &slot in &self.hint_dirty_slots {
-            let v = self.hint_tt[slot];
-            if v != 0 {
-                out.push((slot, v));
-            }
-        }
-        out
+    pub(crate) fn active_hint_entries(&self) -> Vec<(u64, Card)> {
+        self.hints.active_entries()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn reset_worker_with_hints(&mut self, active: &[(usize, u64)]) {
+    pub(crate) fn reset_worker_with_hints(&mut self, active: &[(u64, Card)]) {
         self.tt.clear();
         self.dd_solver.clear();
         self.union_cache.clear();
-        self.clear_hint_tt();
-        self.hint_undo_log.clear();
-        self.hint_tx_depth = 0;
+        self.hints.load_entries(active);
         self.pending_hints.clear();
         self.killers = [[[None; 2]; 4]; 52];
         self.nodes = 0;
         self.aborted = false;
-        for &(slot, val) in active {
-            if self.hint_tt[slot] == 0 {
-                self.hint_dirty_slots.push(slot);
-            }
-            self.hint_tt[slot] = val;
-        }
     }
 
-    pub(crate) fn drain_hint_writes(&mut self) -> Vec<(u64, Card)> {
-        std::mem::take(&mut self.hint_write_log)
+    pub(crate) fn drain_hint_writes(&mut self) -> Vec<HintWrite> {
+        std::mem::take(&mut self.hints.write_log)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn replay_hint_writes(&mut self, writes: &[(u64, Card)]) {
+    pub(crate) fn replay_hint_writes(&mut self, writes: &[HintWrite]) {
         for &(key, card) in writes {
-            self.write_hint_slot_if_empty(key, card);
+            if let Some(c) = card {
+                self.write_hint_slot_if_empty(key, c);
+            }
         }
     }
 
@@ -730,11 +910,7 @@ impl Solver {
     /// Clear move-ordering heuristics (`hint_tt`, `pending_hints`, `killers`) between distinct
     /// root moves so one move's search order does not pollute an unrelated move's search.
     pub fn clear_move_ordering(&mut self) {
-        self.hint_tt.fill(0);
-        self.hint_dirty_slots.clear();
-        self.hint_write_log.clear();
-        self.hint_undo_log.clear();
-        self.hint_tx_depth = 0;
+        self.hints.clear();
         self.pending_hints.clear();
         self.killers = [[[None; 2]; 4]; 52];
     }
@@ -1405,11 +1581,8 @@ impl Solver {
                             // record `c` as a public strategy hint if `c` is actually in leader's hand.
                             if (state.ns_cards[state.lead.ns_index()][c.suit_idx()] & c.bit()) != 0
                             {
-                                let ply = ((state.tricks_played as usize) * 4).min(51);
-                                if self.pending_hints.len() < HINT_TT_SIZE || ply < 28 {
-                                    self.pending_hints
-                                        .push((public_strategy_key(state, ctx.trump), c));
-                                }
+                                self.pending_hints
+                                    .push((public_strategy_key(state, ctx.trump), c));
                             }
                         }
                     }
@@ -1593,9 +1766,7 @@ impl Solver {
                     }
                     if ok {
                         self.record_killer(ply, player.index(), h);
-                        if self.pending_hints.len() < HINT_TT_SIZE || ply < 28 {
-                            self.pending_hints.push((decl_key, h));
-                        }
+                        self.pending_hints.push((decl_key, h));
                         if let Some((key, rel_owners, live)) = tt_info {
                             let rel_k = min_rank_to_rel_k(&child_mr, &live);
                             self.tt
@@ -1783,9 +1954,7 @@ impl Solver {
                     }
                     if ok {
                         self.record_killer(ply, player.index(), c);
-                        if self.pending_hints.len() < HINT_TT_SIZE || ply < 28 {
-                            self.pending_hints.push((decl_key, c));
-                        }
+                        self.pending_hints.push((decl_key, c));
                         if let Some((key, rel_owners, live)) = tt_info {
                             let rel_k = min_rank_to_rel_k(&child_min_rank, &live);
                             self.tt
@@ -3287,5 +3456,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hint_table_lossless_collision_tombstone_and_dirty_dedup() {
+        let mut solver = Solver::new(SolveConfig {
+            tt_mb: 1,
+            ..Default::default()
+        });
+        assert!(solver.hint_tt_is_empty());
+
+        // Six distinct 56-bit tags sharing the exact same 4-way bucket (`(key >> 8) & (N - 4)`).
+        let bucket_bits = 0x1234usize << 8;
+        let keys: [u64; 6] =
+            std::array::from_fn(|i| ((i as u64 + 1) << 36) | (bucket_bits as u64));
+        let cards: [Card; 6] = std::array::from_fn(|i| Card(i as u8));
+
+        // Rolled-back transactions keep `hint_tt_is_empty()` exact and deduplicate `dirty_slots`.
+        for _ in 0..8 {
+            let tx = solver.begin_hint_tx();
+            for i in 0..6 {
+                solver.record_strategy_hint_key(keys[i], cards[i]);
+            }
+            assert!(!solver.hint_tt_is_empty());
+            solver.finish_hint_tx(tx, false);
+            assert!(solver.hint_tt_is_empty());
+        }
+        assert!(solver.hints.dirty_slots.len() <= 4);
+
+        // Zero eviction across >4 same-bucket keys + order-invariant `apply_hint_overlay`.
+        let mut overlay = FastHashMap::default();
+        for i in 0..6 {
+            solver.record_strategy_hint_key(keys[i], cards[i]);
+        }
+        solver.drain_hint_writes_into(&mut overlay);
+        assert_eq!(overlay.len(), 6);
+        for i in 0..6 {
+            assert_eq!(solver.probe_strategy_hint_key(keys[i]), Some(cards[i]));
+        }
+        let mut rev_solver = Solver::new(SolveConfig {
+            tt_mb: 1,
+            ..Default::default()
+        });
+        for i in (0..6).rev() {
+            rev_solver.record_strategy_hint_key(keys[i], cards[i]);
+        }
+        let mut rev_overlay = FastHashMap::default();
+        rev_solver.drain_hint_writes_into(&mut rev_overlay);
+        solver.apply_hint_overlay(&rev_overlay);
+        for i in 0..6 {
+            assert_eq!(solver.probe_strategy_hint_key(keys[i]), Some(cards[i]));
+        }
+
+        // `replay_unlocked_empty_hints` inserts into a full bucket without overwriting or evicting
+        // existing or locked keys.
+        let k7 = (9u64 << 36) | (bucket_bits as u64);
+        let mut locked = FastHashSet::default();
+        locked.insert(keys[0]);
+        solver.replay_unlocked_empty_hints(
+            &[
+                (keys[0], Some(Card(40))),
+                (keys[5], Some(Card(41))),
+                (k7, Some(Card(42))),
+            ],
+            &locked,
+        );
+        assert_eq!(solver.probe_strategy_hint_key(keys[0]), Some(cards[0]));
+        assert_eq!(solver.probe_strategy_hint_key(keys[5]), Some(cards[5]));
+        assert_eq!(solver.probe_strategy_hint_key(k7), Some(Card(42)));
+        solver.drain_hint_writes_into(&mut overlay);
+        assert_eq!(overlay.get(&k7), Some(&Card(42)));
+
+        // Transactional `clear_strategy_hint_key`: rollback restores both slot and overflow keys;
+        // commit propagates deletion tombstones into `overlay`.
+        let bad_tx = solver.begin_hint_tx();
+        solver.clear_strategy_hint_key(keys[1]);
+        solver.clear_strategy_hint_key(keys[5]);
+        assert_eq!(solver.probe_strategy_hint_key(keys[1]), None);
+        assert_eq!(solver.probe_strategy_hint_key(keys[5]), None);
+        solver.finish_hint_tx(bad_tx, false);
+        assert_eq!(solver.probe_strategy_hint_key(keys[1]), Some(cards[1]));
+        assert_eq!(solver.probe_strategy_hint_key(keys[5]), Some(cards[5]));
+
+        let ok_tx = solver.begin_hint_tx();
+        solver.clear_strategy_hint_key(keys[1]);
+        solver.clear_strategy_hint_key(keys[5]);
+        solver.finish_hint_tx(ok_tx, true);
+        solver.drain_hint_writes_into(&mut overlay);
+        assert!(!overlay.contains_key(&keys[1]));
+        assert!(!overlay.contains_key(&keys[5]));
+        assert_eq!(overlay.len(), 5);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let active = solver.active_hint_entries();
+            assert_eq!(active.len(), 5);
+            rev_solver.reset_worker_with_hints(&active);
+            for (&k, &c) in &overlay {
+                assert_eq!(rev_solver.probe_strategy_hint_key(k), Some(c));
+            }
+            assert_eq!(rev_solver.probe_strategy_hint_key(keys[1]), None);
+            assert_eq!(rev_solver.probe_strategy_hint_key(keys[5]), None);
+        }
+
+        solver.clear_hint_tt();
+        assert!(solver.hint_tt_is_empty());
+        assert_eq!(solver.probe_strategy_hint_key(keys[0]), None);
+        assert_eq!(solver.probe_strategy_hint_key(k7), None);
     }
 }

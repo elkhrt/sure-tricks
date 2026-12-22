@@ -1208,26 +1208,33 @@ pub fn can_ever_make_fast_with_vc(
     pruned_moves: &mut FastHashSet<(Vec<Card>, Card)>,
 ) -> (bool, bool, u64) {
     let root_ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
-    let mut fctx = FastDeadCtx {
-        ctx,
-        target,
-        node_budget,
-        nodes: 0,
-        tt,
-        dd_solver,
-        decl_killers: [[None; 2]; 52],
-        def_killers: [[None; 2]; 52],
-        witness_def_move: None,
-        root_ply,
-        vc: Some(VcContext {
-            solver,
-            pruned_moves,
-            path: Vec::with_capacity(32),
-            vc_nodes_left: node_budget,
-        }),
+    // Keep the caller's active `solver` strategy hints and write log untouched if internal
+    // viability checks succeed along a candidate path.
+    let vc_tx = solver.begin_hint_tx();
+    let (ok, ab, nodes) = {
+        let mut fctx = FastDeadCtx {
+            ctx,
+            target,
+            node_budget,
+            nodes: 0,
+            tt,
+            dd_solver,
+            decl_killers: [[None; 2]; 52],
+            def_killers: [[None; 2]; 52],
+            witness_def_move: None,
+            root_ply,
+            vc: Some(VcContext {
+                solver,
+                pruned_moves,
+                path: Vec::with_capacity(32),
+                vc_nodes_left: node_budget,
+            }),
+        };
+        let (ok, ab, _) = can_ever_make_fast_inner(state, c_states, &mut fctx);
+        (ok, ab, fctx.nodes)
     };
-    let (ok, ab, _) = can_ever_make_fast_inner(state, c_states, &mut fctx);
-    (ok, ab, fctx.nodes)
+    solver.finish_hint_tx(vc_tx, false);
+    (ok, ab, nodes)
 }
 
 /// Exact universal lower bound on EW's unavoidable trump tricks across ALL `L ∈ S(state)`.

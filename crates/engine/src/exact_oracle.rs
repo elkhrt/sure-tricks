@@ -554,65 +554,12 @@ fn enumerate_weighted_worlds_impl(
     ];
 
     let need_all = target_opt.is_some_and(|t| t >= state.tricks_ns + state.remaining_tricks());
-    let mut trick_suit_mask = 0u8;
-    for i in 0..state.trick_len as usize {
-        trick_suit_mask |= 1u8 << state.trick_cards[i].suit_idx();
-    }
     for s in 0..4 {
-        let on_trick_declarer_lead = state.trick_len == 1
-            && state.lead.is_declarer_side()
-            && state.trick_cards[0].suit_idx() == s;
-        let suit_ok_for_collapse = (trick_suit_mask & (1u8 << s)) == 0 || on_trick_declarer_lead;
-        let collapse_all_floating = need_all
-            && ctx.trump.map(|t| t.index()) != Some(s)
-            && suit_ok_for_collapse
-            && state.pinned_e[s] == 0
-            && state.pinned_w[s] == 0
-            && {
-                let mut ns_union = state.ns_cards[0][s] | state.ns_cards[1][s];
-                let mut n_len = state.ns_cards[0][s].count_ones();
-                let mut s_len = state.ns_cards[1][s].count_ones();
-                let mut live = state.live_cards_in_suit(s);
-                if on_trick_declarer_lead {
-                    let bit = state.trick_cards[0].bit();
-                    ns_union |= bit;
-                    live |= bit;
-                    if state.lead == Player::North {
-                        n_len += 1;
-                    } else {
-                        s_len += 1;
-                    }
-                }
-                let max_ns_len = n_len.max(s_len);
-                let mut top_ns = 0u32;
-                while live != 0 {
-                    let r = top_rank(live);
-                    let bit = 1u16 << r;
-                    live &= !bit;
-                    if (ns_union & bit) != 0 {
-                        top_ns += 1;
-                    } else {
-                        break;
-                    }
-                }
-                top_ns >= max_ns_len
-            };
-        let runs = if collapse_all_floating {
-            let mut fl = state.floating[s];
-            let mut ranks = Vec::new();
-            while fl != 0 {
-                let r = top_rank(fl);
-                fl &= !(1u16 << r);
-                ranks.push(r);
-            }
-            if ranks.is_empty() {
-                Vec::new()
-            } else {
-                vec![FloatingRun { ranks }]
-            }
-        } else if need_all {
+        let runs = if need_all {
             // Sound ONLY when declarer must win every remaining trick (`need_all`), so
             // East and West can never win a trick and compare cards in a touching run.
+            // Non-adjacent floating cards separated by an NS card (e.g. `♠Q` vs `♠T9` around
+            // `N: ♠K, S: ♠AJ`) must NOT be merged: `♠Q` dropping singleton establishes `♠J`!
             extract_floating_runs(state, s)
         } else {
             // When EW can win >= 1 trick, East vs West holding the top vs bottom card of a
