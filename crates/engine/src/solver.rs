@@ -200,6 +200,7 @@ pub struct Solver {
     /// `remaining_tricks()` at the root of the current `can_make` call, used to scope shallow
     /// dual-branch DD witness pruning on 2-branch native unions without fixed trick caps.
     root_rem: u8,
+    root_target: u8,
     /// When true, restricts declarer to the single proven move in `hint_tt` whenever a legal
     /// hint exists (branching factor = 1), storing negative bounds in `self.tt` only on subtrees
     /// where zero legal declarer alternatives were pruned by `hint_tt`.
@@ -236,6 +237,7 @@ impl Solver {
             nodes: 0,
             aborted: false,
             root_rem: 0,
+            root_target: 0,
             follow_hints_only: false,
             last_hint_restricted: false,
             commit_empty_follow_hints: false,
@@ -741,13 +743,19 @@ impl Solver {
         target_total_ns: u8,
         node_budget: u64,
     ) -> (bool, u64) {
-        self.dd_witness_fails_inner(state, ctx, target_total_ns, node_budget, false)
+        let (dead, used, _) =
+            self.dd_witness_fails_inner(state, ctx, target_total_ns, node_budget, false);
+        (dead, used)
     }
 
     /// Sound concrete-witness refutation check across primary (and optionally opposite-polarity
-    /// high-to-East) plus conditional-branch witnesses. Returns `true` ONLY when `DdSolver`
-    /// proves without aborting that a valid concrete layout in `state` cannot reach
-    /// `target_total_ns` even double-dummy.
+    /// high-to-East) plus conditional-branch witnesses. Returns `(true, used, dd_mr)` ONLY when
+    /// `DdSolver` proves without aborting that a valid concrete layout in `state` cannot reach
+    /// `target_total_ns` even double-dummy. On plain single-branch states (`!state.has_cond()`),
+    /// `dd_mr` is a sound Ginsberg partition-relevance witness for `state` because every state in
+    /// the same `PartitionTT` bucket has identical `(valid_shapes, played_e, pe_len, fl_len)` and
+    /// therefore maps all cards `>= dd_mr[s]` to the exact same `(N, S, E, W)` relative owners
+    /// under both `low_to_east` and `high_to_east`.
     fn dd_witness_fails_inner(
         &mut self,
         state: &State,
@@ -755,10 +763,11 @@ impl Solver {
         target_total_ns: u8,
         node_budget: u64,
         dual_polarity: bool,
-    ) -> (bool, u64) {
+    ) -> (bool, u64, [u8; 4]) {
         if node_budget < 256 {
-            return (false, 0);
+            return (false, 0, [0; 4]);
         }
+        let plain = !state.has_cond();
         let mut used_total = 0u64;
         let mut first_pair: Option<([SuitMask; 4], [SuitMask; 4])> = None;
         let first_sidx = state.valid_shapes.iter_ones().next();
@@ -767,10 +776,10 @@ impl Solver {
                 first_pair = Some((e_hand, w_hand));
                 let dd_state = DdState::from_concrete(state, ctx, e_hand, w_hand);
                 self.dd_solver.reset_search_limits(Some(node_budget));
-                let (ok, _, _) = self.dd_solver.can_make_full(&dd_state, target_total_ns);
+                let (ok, _, dd_mr) = self.dd_solver.can_make_full(&dd_state, target_total_ns);
                 used_total = used_total.saturating_add(self.dd_solver.nodes());
                 if !self.dd_solver.aborted() && !ok {
-                    return (true, used_total);
+                    return (true, used_total, if plain { dd_mr } else { [0; 4] });
                 }
             }
         }
@@ -782,10 +791,11 @@ impl Solver {
                     if first_pair != Some((eh, wh)) {
                         let dd_state = DdState::from_concrete(state, ctx, eh, wh);
                         self.dd_solver.reset_search_limits(Some(node_budget));
-                        let (ok, _, _) = self.dd_solver.can_make_full(&dd_state, target_total_ns);
+                        let (ok, _, dd_mr) =
+                            self.dd_solver.can_make_full(&dd_state, target_total_ns);
                         used_total = used_total.saturating_add(self.dd_solver.nodes());
                         if !self.dd_solver.aborted() && !ok {
-                            return (true, used_total);
+                            return (true, used_total, if plain { dd_mr } else { [0; 4] });
                         }
                     }
                 }
@@ -806,11 +816,11 @@ impl Solver {
                 let (ok, _, _) = self.dd_solver.can_make_full(&dd_state, target_total_ns);
                 used_total = used_total.saturating_add(self.dd_solver.nodes());
                 if !self.dd_solver.aborted() && !ok {
-                    return (true, used_total);
+                    return (true, used_total, [0; 4]);
                 }
             }
         }
-        (false, used_total)
+        (false, used_total, [0; 4])
     }
 
     pub fn nodes(&self) -> u64 {
@@ -836,6 +846,7 @@ impl Solver {
         //    in a later suit (e.g. `♣7`)!
         let rem = state.remaining_tricks_ctx(ctx);
         self.root_rem = rem;
+        self.root_target = target_total_ns;
         self.last_hint_restricted = false;
         // Fast root dual-branch DD witness pre-check for `follow_hints_only` on 2-branch native
         // unions: refutes DD-dead conditional unions in ~0.05ms before traversing the tree.
@@ -1600,11 +1611,13 @@ impl Solver {
             // OR-nodes (`rem + 2 >= root_rem`, `rem >= 5`) so one slow move never starves a fast
             // winning sibling move (including after mid-trick roots where `can_make` enters on a
             // defender ply). Preserves exact `min_rank`, `any_restricted`, and hint rollback.
+            let high_slack = need_rem.saturating_add(2) <= rem;
+            let id_depth: u8 = if high_slack && rem >= 8 { 3 } else { 2 };
             let saved_limit = self.config.max_nodes;
             let use_id = self.config.use_quick_tricks
                 && (state.trick_len == 0 || self.nodes == 1)
                 && rem >= 5
-                && rem.saturating_add(2) >= self.root_rem
+                && rem.saturating_add(id_depth) >= self.root_rem
                 && moves.len() >= 2
                 && moves.len() <= 16
                 && saved_limit.map_or(true, |lim| lim.saturating_sub(self.nodes) >= 16_384);
@@ -1654,15 +1667,22 @@ impl Solver {
                         && !self.follow_hints_only
                         && !state.has_cond()
                         && rem >= 6
-                        && ((mi > 0 && slice == 16_384) || (mi == 0 && slice == 65_536))
+                        && ((mi > 0 && slice == 16_384)
+                            || ((mi == 0 || high_slack) && slice == 65_536))
                         && next.floating != [0; 4];
                     if (cond_dd_now || dual_dd_now) && next.tricks_ns < target_total_ns {
-                        let max_dd = if dual_dd_now { 12_000 } else { 8_000 };
+                        let max_dd = if dual_dd_now && high_slack && slice >= 65_536 {
+                            32_000
+                        } else if dual_dd_now {
+                            12_000
+                        } else {
+                            8_000
+                        };
                         let dd_cap = saved_limit
                             .map(|m| (m.saturating_sub(self.nodes) / 4).min(max_dd))
                             .unwrap_or(max_dd);
                         if dd_cap >= 512 {
-                            let (dead, used) = self.dd_witness_fails_inner(
+                            let (dead, used, mut dd_mr) = self.dd_witness_fails_inner(
                                 &next,
                                 ctx,
                                 target_total_ns,
@@ -1683,7 +1703,18 @@ impl Solver {
                                 }
                             }
                             if dead {
-                                acc_min_rank = [0; 4];
+                                if state.trick_len == 0 && !next.has_cond() {
+                                    let (run_last, run_top) = run_bounds[c.0 as usize];
+                                    let cs = c.suit_idx();
+                                    if run_top > run_last && dd_mr[cs] <= run_top {
+                                        dd_mr[cs] = dd_mr[cs].min(run_last);
+                                    }
+                                    for s in 0..4 {
+                                        acc_min_rank[s] = acc_min_rank[s].min(dd_mr[s]);
+                                    }
+                                } else {
+                                    acc_min_rank = [0; 4];
+                                }
                                 if use_id {
                                     survived[mi] = false;
                                 }
@@ -2228,15 +2259,25 @@ impl Solver {
 
         let is_decl = player.is_declarer_side();
         let trump_idx = ctx.trump.map(|t| t.index());
-        let lead_opp = if trick_info.is_none() {
-            [
-                state.pinned_e[0] | state.pinned_w[0] | state.floating[0],
-                state.pinned_e[1] | state.pinned_w[1] | state.floating[1],
-                state.pinned_e[2] | state.pinned_w[2] | state.floating[2],
-                state.pinned_e[3] | state.pinned_w[3] | state.floating[3],
-            ]
+        let (lead_opp, def_long_suit) = if trick_info.is_none() {
+            let allow = !is_decl
+                && (trump_idx.is_some()
+                    || self
+                        .root_target
+                        .saturating_sub(state.tricks_ns)
+                        .saturating_add(2)
+                        <= state.remaining_tricks_ctx(ctx));
+            (
+                [
+                    state.pinned_e[0] | state.pinned_w[0] | state.floating[0],
+                    state.pinned_e[1] | state.pinned_w[1] | state.floating[1],
+                    state.pinned_e[2] | state.pinned_w[2] | state.floating[2],
+                    state.pinned_e[3] | state.pinned_w[3] | state.floating[3],
+                ],
+                allow,
+            )
         } else {
-            [0; 4]
+            ([0; 4], false)
         };
         let mut scores = [0i32; 52];
         for (i, &c) in moves.iter().enumerate() {
@@ -2329,8 +2370,10 @@ impl Solver {
                     }
                 }
             } else {
-                // Defender leading (`trick_len == 0`): prioritize cashing EW masters and leading
-                // suits where EW outranks NS to refute losing declarer lines quickly.
+                // Defender leading (`trick_len == 0`): prioritize cashing EW masters, leading
+                // suits where EW outranks NS, and (in suit contracts or multi-loser NT where
+                // defense establishes length tricks) attacking non-trump suits where EW outnumber
+                // NS rather than leading passively into trumps or short suits.
                 let s = c.suit_idx();
                 let ns_s = state.ns_cards[0][s] | state.ns_cards[1][s];
                 let opp_s = lead_opp[s];
@@ -2338,6 +2381,11 @@ impl Solver {
                     1_500 + c.rank() as i32 * 10
                 } else if opp_s > ns_s {
                     1_200 - c.rank() as i32 * 10
+                } else if def_long_suit
+                    && trump_idx != Some(s)
+                    && opp_s.count_ones() > ns_s.count_ones()
+                {
+                    300 + (opp_s.count_ones() as i32) * 30 + c.rank() as i32 * 5
                 } else {
                     c.rank() as i32 * 10
                 }
@@ -3171,6 +3219,41 @@ mod tests {
             let (f_ok, _) = fast.can_make(&st, &ctx, tgt);
             let (e_ok, _) = exact.can_make(&st, &ctx, tgt);
             assert_eq!(f_ok, e_ok, "mismatch on 6-card case {idx} (tgt={tgt})");
+
+            // Warm-TT spot-card swap perturbation: swap the lowest card of one owner bucket with
+            // a nearby low card of another bucket in the same suit WITHOUT clearing `fast`'s
+            // `PartitionTT`, directly exercising `dd_mr` winning-ranks entries from dual-DD
+            // refutation across both single-shape and multi-shape buckets (and high-slack targets).
+            for s in 0..4 {
+                let fl = st.floating[s];
+                let n0 = st.ns_cards[0][s];
+                let n1 = st.ns_cards[1][s];
+                let pe_s = st.pinned_e[s];
+                if fl != 0 && (n0 | n1 | pe_s) != 0 {
+                    let b_fl = fl & fl.wrapping_neg();
+                    let mut st2 = st;
+                    if n0 != 0 {
+                        let b_n = n0 & n0.wrapping_neg();
+                        st2.floating[s] = (fl ^ b_fl) | b_n;
+                        st2.ns_cards[0][s] = (n0 ^ b_n) | b_fl;
+                    } else if pe_s != 0 {
+                        let b_e = pe_s & pe_s.wrapping_neg();
+                        st2.floating[s] = (fl ^ b_fl) | b_e;
+                        st2.pinned_e[s] = (pe_s ^ b_e) | b_fl;
+                    } else {
+                        let b_s = n1 & n1.wrapping_neg();
+                        st2.floating[s] = (fl ^ b_fl) | b_s;
+                        st2.ns_cards[1][s] = (n1 ^ b_s) | b_fl;
+                    }
+                    let (f2, _) = fast.can_make(&st2, &ctx, tgt);
+                    exact.clear();
+                    let (e2, _) = exact.can_make(&st2, &ctx, tgt);
+                    assert_eq!(
+                        f2, e2,
+                        "warm-TT dd_mr swap mismatch on case {idx} suit {s} (tgt={tgt})"
+                    );
+                }
+            }
         }
     }
 }

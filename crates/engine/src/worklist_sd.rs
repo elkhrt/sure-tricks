@@ -194,8 +194,8 @@ mod parallel_phase_a {
         target: u8,
         phase_a_b: u64,
         active_hints: &[(usize, u64)],
-    ) -> Vec<Option<Vec<(u64, Card)>>> {
-        let chunks: Vec<Vec<Option<Vec<(u64, Card)>>>> = pool().install(|| {
+    ) -> Vec<Result<Vec<(u64, Card)>, u64>> {
+        let chunks: Vec<Vec<Result<Vec<(u64, Card)>, u64>>> = pool().install(|| {
             remaining
                 .par_chunks(DET_CHUNK)
                 .map(|chunk| {
@@ -211,10 +211,11 @@ mod parallel_phase_a {
                             if w.solver.can_make_following_hints(&probe, ctx, target) {
                                 let writes = w.solver.drain_hint_writes();
                                 w.solver.finish_hint_tx(tx, false);
-                                out.push(Some(writes));
+                                out.push(Ok(writes));
                             } else {
+                                let used = w.solver.nodes();
                                 w.solver.finish_hint_tx(tx, false);
-                                out.push(None);
+                                out.push(Err(used));
                             }
                         }
                         out
@@ -1215,10 +1216,13 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     && same_pick.is_some_and(|si| {
                         let sl = &self.lines[si];
                         sl.lb().saturating_mul(5) >= best_lb.saturating_mul(2)
-                            || (sl.swept_pins.len() <= 2 && sl.lb().saturating_mul(4) >= best_lb)
+                            || (sl.swept_pins.len() <= 3 && sl.lb().saturating_mul(4) >= best_lb)
                     });
                 let mut ran_alt = false;
-                if !prefer_same_lead && self.lines[bi].combo.states.len() >= 3 {
+                if !prefer_same_lead
+                    && (self.lines[bi].combo.states.len() >= 3
+                        || (full_alt && self.lines[bi].steps_taken >= 2))
+                {
                     let mut best_per_lead: Vec<(Option<Card>, usize, u128)> = Vec::new();
                     for (i, l) in self.lines.iter().enumerate() {
                         let ld = l.combo.leads.first().copied();
@@ -1326,9 +1330,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             // advance to their 2× tier (800K -> 1.6M -> 3.2M).
             let eff_key = |t: u8, pb: u64| -> (bool, u64, u8) {
                 let eff_b = if t == 1 { pb.saturating_mul(2) } else { pb };
-                let bucket = if eff_b == 0 {
-                    0
-                } else if eff_b <= 2 {
+                let bucket = if eff_b <= 3 {
                     eff_b
                 } else {
                     2 + (64 - (eff_b / 350_000).max(1).leading_zeros()) as u64
@@ -1423,7 +1425,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     continue;
                 }
                 if n_pins == 1 {
-                    consider(0, 0, uncov, pe, pw);
+                    // Substantial peer 1-pins (`>= 1/16` of `bi`'s LB) sweep immediately at
+                    // bucket 0; tiny sliver 1-pins enter at `prev_b = 3` (bucket 3) so `bi`'s own
+                    // heavier primary `<= 1`-pin completes its first full escalation before dust.
+                    let p1_pb = if uncov.saturating_mul(16) >= self.lines[bi].lb() {
+                        0
+                    } else {
+                        3
+                    };
+                    consider(0, p1_pb, uncov, pe, pw);
                 } else {
                     // Rank proven peer 2-pins right after `bi`'s initial 1-pin and mirror sweeps
                     // and ahead of empty `swept_pins` retries (`eff_key(1, 1) = (false, 2, 1)`).
@@ -1556,9 +1566,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         for ((pe2, pw2), w2) in queued {
             let q_np: u32 = pe2.iter().chain(pw2.iter()).map(|m| m.count_ones()).sum();
             // Queued causal 1-pins (discovered from mixed non-winning breaks of an unpinned sweep,
-            // e.g. a fallback side-suit finesse or doubleton honor drop on `4-2`) promote at the
-            // same top `prev_b == 0` tier as unswept peer 1-pins; 2-pins stay at `prev_b == 1`.
-            consider(0, if q_np <= 1 { 0 } else { 1 }, w2, pe2, pw2);
+            // e.g. a fallback side-suit finesse or doubleton honor drop on `4-2`) promote at top
+            // `prev_b == 0` when substantial (`>= 1/16` of `line_lb`), or `prev_b == 3` when tiny;
+            // 2-pins promote at `prev_b == 1` (`prev_b == 3` when tiny).
+            let q_pb = if w2.saturating_mul(16) < line_lb {
+                3
+            } else if q_np <= 1 {
+                0
+            } else {
+                1
+            };
+            consider(0, q_pb, w2, pe2, pw2);
         }
         if let Some((_, prev_b, cand_w, pe, pw)) = best_fam {
             let was_queued_2pin = self.lines[bi].queued_2pins.remove(&(pe, pw)).is_some();
@@ -1570,7 +1588,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     self.ctx,
                 ) == ([0; 4], [0; 4]);
             let min_unpin_steps = if purely_unpinned {
-                if !self.lines[bi].forbidden.is_empty() { 0 } else { 3 }
+                if !self.lines[bi].forbidden.is_empty() || Some(bi) != self.best_line_idx() {
+                    0
+                } else {
+                    2
+                }
             } else {
                 16
             };
@@ -1586,7 +1608,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             if prev_b > base_floor.saturating_mul(pace_mult) {
                 return;
             }
-            let next_b = if prev_b <= 2 {
+            let next_b = if prev_b <= 3 {
                 // Fresh unswept family (peer 1-pin, mirror, cross-suit conjunction, or queued
                 // 2-pin): harvest quickly at `base_floor` first, doubling smoothly (`800K -> 1.6M
                 // -> 3.2M -> ...`) on subsequent anytime re-sweeps.
@@ -5087,21 +5109,114 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             let harvest_par = false;
                             #[cfg(not(target_arch = "wasm32"))]
                             if harvest_par {
-                                let active_hints = self.solver.active_hint_slots();
-                                let h_res = parallel_phase_a::run_hint_harvest(
-                                    tail,
-                                    self.ctx,
-                                    self.target,
-                                    harvest_b,
-                                    &active_hints,
-                                );
-                                for (&rem_item, opt_writes) in tail.iter().zip(h_res) {
-                                    if let Some(writes) = opt_writes {
-                                        self.solver.replay_hint_writes(&writes);
-                                        winners.push(rem_item.2);
-                                        win_weight = win_weight.saturating_add(rem_item.1);
-                                    } else {
-                                        next_remaining.push(rem_item);
+                                let h_fail_cap = budget.saturating_mul(6);
+                                let mut h_fail_nodes = 0u64;
+                                let mut hl_wins = [[0u16; 14]; 4];
+                                let mut hl_fails = [[0u16; 14]; 4];
+                                if let Some(wsi) = sh_st.valid_shapes.iter_ones().next() {
+                                    let wsh = self.ctx.shapes[wsi];
+                                    for s in 0..4 {
+                                        hl_wins[s][wsh[s] as usize] = 1;
+                                    }
+                                }
+                                let mut h_dirty = true;
+                                let mut active_hints: Vec<(usize, u64)> = Vec::new();
+                                let mut h_wave: Vec<(u32, u128, State, State)> =
+                                    Vec::with_capacity(parallel_phase_a::WAVE_SIZE);
+                                let mut hc = 0usize;
+                                while hc < tail.len() {
+                                    h_wave.clear();
+                                    while hc < tail.len()
+                                        && h_wave.len() < parallel_phase_a::WAVE_SIZE
+                                    {
+                                        let rem_item = tail[hc];
+                                        hc += 1;
+                                        let rsi =
+                                            rem_item.2.valid_shapes.iter_ones().next().unwrap_or(0);
+                                        let rsh = self.ctx.shapes[rsi];
+                                        if crate::exact_sd::can_make_union_strict_hints_with_hull(
+                                            std::slice::from_ref(&rem_item.3),
+                                            rem_item.3.valid_shapes,
+                                            self.ctx,
+                                            self.target,
+                                            &self.solver,
+                                            4_096,
+                                        )
+                                        .0
+                                        {
+                                            for s in 0..4 {
+                                                hl_wins[s][rsh[s] as usize] =
+                                                    hl_wins[s][rsh[s] as usize].saturating_add(1);
+                                            }
+                                            winners.push(rem_item.2);
+                                            win_weight = win_weight.saturating_add(rem_item.1);
+                                            continue;
+                                        }
+                                        let h_untested = (0..4).any(|s| {
+                                            let l = rsh[s] as usize;
+                                            hl_wins[s][l] == 0 && hl_fails[s][l] == 0
+                                        });
+                                        let h_cold = (0..4).any(|s| {
+                                            let l = rsh[s] as usize;
+                                            hl_wins[s][l] == 0 && hl_fails[s][l] >= zero_win_cap
+                                        });
+                                        if h_fail_nodes >= h_fail_cap || (h_cold && !h_untested) {
+                                            next_remaining.push(rem_item);
+                                            continue;
+                                        }
+                                        h_wave.push(rem_item);
+                                    }
+                                    if h_wave.is_empty() {
+                                        break;
+                                    }
+                                    if h_dirty {
+                                        active_hints = self.solver.active_hint_slots();
+                                        h_dirty = false;
+                                    }
+                                    let h_res = parallel_phase_a::run_hint_harvest(
+                                        &h_wave,
+                                        self.ctx,
+                                        self.target,
+                                        harvest_b,
+                                        &active_hints,
+                                    );
+                                    for (&rem_item, res_i) in h_wave.iter().zip(h_res) {
+                                        let rsi =
+                                            rem_item.2.valid_shapes.iter_ones().next().unwrap_or(0);
+                                        let rsh = self.ctx.shapes[rsi];
+                                        match res_i {
+                                            Ok(writes) => {
+                                                if !writes.is_empty() {
+                                                    self.solver.replay_hint_writes(&writes);
+                                                    h_dirty = true;
+                                                }
+                                                for s in 0..4 {
+                                                    hl_wins[s][rsh[s] as usize] =
+                                                        hl_wins[s][rsh[s] as usize]
+                                                            .saturating_add(1);
+                                                }
+                                                winners.push(rem_item.2);
+                                                win_weight = win_weight.saturating_add(rem_item.1);
+                                            }
+                                            Err(h_used) => {
+                                                h_fail_nodes = h_fail_nodes.saturating_add(h_used);
+                                                for s in 0..4 {
+                                                    let other_cold = (0..4).any(|s2| {
+                                                        s2 != s && {
+                                                            let l2 = rsh[s2] as usize;
+                                                            hl_wins[s2][l2] == 0
+                                                                && hl_fails[s2][l2] >= zero_win_cap
+                                                        }
+                                                    });
+                                                    if !other_cold {
+                                                        let l = rsh[s] as usize;
+                                                        hl_fails[s][l] =
+                                                            hl_fails[s][l].saturating_add(1);
+                                                    }
+                                                }
+                                                next_remaining.push(rem_item);
+                                            }
+                                        }
                                     }
                                 }
                             }
