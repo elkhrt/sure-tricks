@@ -588,7 +588,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     let parent_lb = conflict_parent
                         .filter(|&p| p < self.lines.len())
                         .map_or(0, |p| self.lines[p].lb());
-                    let max_peer_probes = 6usize.saturating_add((self.step_count / 128) as usize);
+                    let max_peer_probes = 6usize.saturating_add(sat_usize(self.step_count / 128));
                     let mut forbidden_w: u128 = 0;
                     let mut aborts_seen: usize = 0;
                     let mut peer_probes: usize = 0;
@@ -2190,7 +2190,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             .map(|m| m.count_ones())
                             .sum();
                         let max_abort_spawn_pins =
-                            1u32.saturating_add((item.budget / 2_000_000) as u32);
+                            1u32.saturating_add(sat_u32(item.budget / 2_000_000));
                         if n_pins <= max_abort_spawn_pins {
                             self.offer_incompatible_seed(idx, r_st, leads_for_root_lead(first_lead));
                         }

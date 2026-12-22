@@ -1207,7 +1207,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             return false;
         };
 
-        let max_depth = 3usize.saturating_add((budget / 500_000) as usize);
+        let max_depth = 3usize.saturating_add(sat_usize(budget / 500_000));
         for depth in 0..=max_depth {
             if cur_loss.is_none() {
                 if let Some(after) = cur_st.apply_move(self.ctx, lead) {
@@ -1448,7 +1448,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             return None;
         }
         let mut pool: Vec<([SuitMask; 4], [SuitMask; 4])> = Vec::with_capacity(12);
-        let max_ws = 4usize.saturating_add((sweep_b / 1_000_000) as usize);
+        let max_ws = 4usize.saturating_add(sat_usize(sweep_b / 1_000_000));
         for &w in seed_ws.iter().take(max_ws) {
             if !pool.contains(&w) {
                 pool.push(w);
@@ -1466,7 +1466,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         }
         let sim_scale = 1u32.saturating_add((sweep_b / 1_600_000).min(16) as u32);
         let (base_pe, base_pw) = explicit_pins_relative_to_root(r_st, &self.root, self.ctx);
-        let mut ok_ws: Vec<([SuitMask; 4], [SuitMask; 4])> = Vec::with_capacity(max_ws);
+        let mut ok_ws: Vec<([SuitMask; 4], [SuitMask; 4])> =
+            Vec::with_capacity(max_ws.min(pool.len()));
         let mut w_bad: Option<([SuitMask; 4], [SuitMask; 4])> = None;
         for (ew, ww) in pool {
             let mut nodes = 0;

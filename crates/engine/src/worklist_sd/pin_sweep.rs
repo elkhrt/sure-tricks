@@ -212,7 +212,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // over disjoint suits (e.g. a 1-pin in suit s1 combined with a 1- or 2-pin in suit s2,
         // `|A| + |B| <= 3`) that have not yet been swept: harvests shapes where both independent
         // suit conditions are simultaneously required, using already-warm hints from `A` and `B`!
-        let max_conj_pins = 3u32.saturating_add((self.step_count / 256) as u32);
+        let max_conj_pins = 3u32.saturating_add(sat_u32(self.step_count / 256));
         let max_part_pins = max_conj_pins.saturating_sub(1);
         let line_lb = self.lines[bi].lb();
         let mut active_small: Vec<(u128, u32, u8, u64, [u16; 4], [u16; 4])> = self.lines[bi]
@@ -512,7 +512,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         }
 
         let swept_n_pins: u32 = pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum();
-        let max_spawn_pins = 2u32.saturating_add((budget / 1_000_000) as u32);
+        let max_spawn_pins = 2u32.saturating_add(sat_u32(budget / 1_000_000));
         let allow_spawn = allow_spawn && swept_n_pins <= max_spawn_pins;
 
         // Phase A: fast concrete DD pre-filter (with O(1) cached loss lookup across all pin
@@ -837,7 +837,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
                 // Adaptive DD filter: bail out for the rest of this sweep once `dd_abort_cap`
                 // consecutive probes aborted with zero losses, escalating smoothly with `budget`.
-                let dd_abort_cap = 4u32.saturating_add((budget / 1_600_000) as u32);
+                let dd_abort_cap = 4u32.saturating_add(sat_u32(budget / 1_600_000));
                 if dd_kills > 0 || dd_aborts < dd_abort_cap {
                     let (dd_loss, dd_nodes, dd_ab) = phase_a_dd_loss(
                         &mut self.dd_concrete,
@@ -969,7 +969,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         if warm_if_miss && !warmed_joint && !skip_initial_warm && !non_winners.is_empty() {
             // Pick 1 heaviest shape from the top-k heaviest existing pin families in `combo.states`,
             // where `k` scales anytime with `budget`.
-            let max_core_fams = 3usize.saturating_add((budget / 1_000_000) as usize);
+            let max_core_fams = 3usize.saturating_add(sat_usize(budget / 1_000_000));
             let mut ranked_fams: Vec<(u128, usize)> = self.lines[idx]
                 .combo
                 .states
@@ -1105,7 +1105,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     let mut compat_with_core0 = false;
                     let mut warm_nodes = 0u64;
                     let warm_res = if core_reps.len() >= 2 {
-                        let max_core_reps = 3usize.saturating_add((budget / 1_600_000) as usize);
+                        let max_core_reps = 3usize.saturating_add(sat_usize(budget / 1_600_000));
                         let mut pair_outcome: Option<bool> = Some(true);
                         for (ki, &crep) in core_reps.iter().take(max_core_reps).enumerate() {
                             let pair2 = compress_states_by_pins(
@@ -1557,7 +1557,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         compress_union_states(&mut base_c_cached);
         let mut base_c_dirty = false;
         let mut tried_lead_rewrite = false;
-        let mut rewrites_left = 4usize.saturating_add((budget / 500_000) as usize);
+        let mut rewrites_left = 4usize.saturating_add(sat_usize(budget / 500_000));
         let pb_sl_fail_cap = 2u16.saturating_add((budget / 800_000).min(1_000) as u16);
         let mut pb_sl_wins = [[0u16; 14]; 4];
         let mut pb_sl_fails = [[0u16; 14]; 4];
@@ -2282,7 +2282,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // primary 1-pins complete swiftly across all opening leads.
         let is_unpinned_initial_sweep =
             swept_n_pins == 0 && self.lines[idx].combo.states.len() == 1;
-        let max_2pins = 4usize.saturating_add((budget / 500_000) as usize);
+        let max_2pins = 4usize.saturating_add(sat_usize(budget / 500_000));
         let run_2pin_dd = is_root_1pin_spawn || is_unpinned_initial_sweep || budget > 600_000;
         let mut discovered_pin_suit: Option<usize> = None;
         if swept_n_pins <= 1
@@ -2320,7 +2320,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             };
             discovered_pin_suit = Some(pin_suit);
             non_winners_copy_for_2pin.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-            let max_mixed = 2usize.saturating_add((budget / 600_000) as usize);
+            let max_mixed = 2usize.saturating_add(sat_usize(budget / 600_000));
             let mut mixed_checked = 0usize;
             let mut probes_checked = 0usize;
             let max_probes = max_mixed.saturating_mul(2);
@@ -2550,7 +2550,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         loss_w: Option<([SuitMask; 4], [SuitMask; 4])>,
         sweep_b: u64,
     ) {
-        let max_pin_sweep = 2u32.saturating_add((sweep_b / 1_000_000) as u32);
+        let max_pin_sweep = 2u32.saturating_add(sat_u32(sweep_b / 1_000_000));
         let (r_pe, r_pw) = explicit_pins_relative_to_root(r_st, &self.root, self.ctx);
         let r_npins: u32 = r_pe.iter().chain(r_pw.iter()).map(|m| m.count_ones()).sum();
         let (c_pe, c_pw) = explicit_pins_relative_to_root(win_child, &self.root, self.ctx);
@@ -2623,7 +2623,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             .max(400_000)
             .saturating_mul(1u64.saturating_add(self.lines[idx].steps_taken / 16))
             .min(sweep_b);
-        let max_pin_sweep = 2u32.saturating_add((eff_cap_b / 1_000_000) as u32);
+        let max_pin_sweep = 2u32.saturating_add(sat_u32(eff_cap_b / 1_000_000));
         if pins.is_empty() {
             return;
         }
@@ -2701,7 +2701,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             return;
         }
         let mut promoted_merged: Vec<([u16; 4], [u16; 4])> = Vec::new();
-        let max_sync_sweeps = 3usize.saturating_add((eff_cap_b / 800_000) as usize);
+        let max_sync_sweeps = 3usize.saturating_add(sat_usize(eff_cap_b / 800_000));
         let mut sync_sweeps = 0usize;
         for (p_pe, p_pw) in pins {
             let p_npins: u32 = p_pe.iter().chain(p_pw.iter()).map(|m| m.count_ones()).sum();

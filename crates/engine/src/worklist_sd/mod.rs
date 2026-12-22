@@ -94,6 +94,18 @@ impl PartialOrd for GlobalWorkItem {
     }
 }
 
+/// Saturating `u64 -> u32` conversion for escalating anytime budgets (never wraps to 0).
+#[inline]
+pub(super) fn sat_u32(v: u64) -> u32 {
+    u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+/// Saturating `u64 -> usize` conversion for escalating anytime budgets (safe on 32-bit `wasm32`).
+#[inline]
+pub(super) fn sat_usize(v: u64) -> usize {
+    usize::try_from(v).unwrap_or(usize::MAX)
+}
+
 #[derive(Clone, Eq, PartialEq)]
 struct LineWorkItem {
     /// 2 = DD-live witness after `first_lead`, 1 = untested, 0 = all-failing witnesses (Unm target).

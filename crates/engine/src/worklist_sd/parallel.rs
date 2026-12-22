@@ -110,7 +110,7 @@ pub(super) mod parallel_phase_a {
                         w.dd.clear();
                         let mut solver_ready = false;
                         let mut out = Vec::with_capacity(chunk.len());
-                        let dd_abort_cap = 4u32.saturating_add((phase_a_b / 200_000) as u32);
+                        let dd_abort_cap = 4u32.saturating_add(super::sat_u32(phase_a_b / 200_000));
                         let mut dd_aborts = 0u32;
                         let mut dd_kills = 0u32;
                         for &(n_fl, _, _, probe) in chunk {

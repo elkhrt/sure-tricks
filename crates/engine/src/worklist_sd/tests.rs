@@ -920,3 +920,39 @@
         assert_eq!(wl.lines.len(), 1);
         assert!(wl.retired_root_leads.contains(&ha));
     }
+
+    #[test]
+    fn test_split_region_strategy_causal_extreme_budget_no_oom() {
+        assert_eq!(sat_u32(u64::MAX), u32::MAX);
+        assert_eq!(sat_usize(u64::MAX), usize::MAX);
+
+        let north = parse_hand("AQ.AK..").unwrap();
+        let south = parse_hand("32.43..").unwrap();
+        let opp_cards = parse_hand("KJ54.QJ52..").unwrap();
+        let prob = DealProblem {
+            north,
+            south,
+            opp_cards,
+            lead: Player::South,
+            trump: None,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+        let mut wl =
+            WorklistSymbolicSuitPlay::new(&root, &ctx, 4, AnytimeSuitPlayConfig::default());
+        while wl.lines.is_empty() && !wl.is_done() {
+            wl.step();
+        }
+        assert!(!wl.lines.is_empty());
+        let si = root.valid_shapes.iter_ones().next().unwrap();
+        let mut single = root;
+        single.valid_shapes = ShapeSet::EMPTY;
+        single.valid_shapes.set(si);
+        let lead = wl.lines[0].root_lead.unwrap();
+        let after = single.apply_move(&ctx, lead).unwrap();
+        // Previously attempted a multi-TB `Vec::with_capacity(max_ws)` allocation when
+        // `sweep_b` escalated toward `u64::MAX / 2`.
+        let _ = wl.split_region_strategy_causal(0, &single, &after, &[], u64::MAX / 2);
+    }
