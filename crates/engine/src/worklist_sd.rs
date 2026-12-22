@@ -1025,10 +1025,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     }
                 } else if self.step_count % 16 == 15
                     && !self.deferred_spawns.is_empty()
-                    && self
-                        .lines
-                        .iter()
-                        .all(|l| !l.forbidden.is_empty() || l.combo.states.len() >= 2 || !l.has_work())
+                    && self.lines.iter().all(|l| {
+                        !l.forbidden.is_empty()
+                            || l.combo.states.len() >= 2
+                            || l.steps_taken >= 3
+                            || !l.has_work()
+                    })
                 {
                     did_work = self.pop_deferred_spawn();
                 }
@@ -3908,10 +3910,18 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             for (_, ope, opw) in compat_reps {
                 let cn: u32 = ope.iter().chain(opw.iter()).map(|m| m.count_ones()).sum();
                 if cn <= 2 {
-                    // Conflict spawns already warmed `hint_tt` during `peer_fams` classification,
-                    // so harvest all inherited families via fast hint-only sweeps now (escalating
-                    // via active-pin re-sweep and peer fusion once scheduled by the worklist).
-                    let do_warm = conflict_parent.is_none() && cn <= 1 && warmed_compat < 2;
+                    // Conflict branches seeded by an unpinned or 1-pin core continuation (e.g. a
+                    // 4-1 trump safety play or 1-pin finesse competing against an unpinned drop)
+                    // also warm the single heaviest compatible `<= 1`-pin parent family so they
+                    // inherit all shared layouts immediately instead of stalling behind Line 0.
+                    let warm_cap = if conflict_parent.is_none() {
+                        2
+                    } else if seed_npins <= 1 {
+                        1
+                    } else {
+                        0
+                    };
+                    let do_warm = cn <= 1 && warmed_compat < warm_cap;
                     if do_warm {
                         warmed_compat += 1;
                     }
@@ -5421,7 +5431,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     None
                 }
             })
-        } else if swept_n_pins == 1
+        } else if swept_n_pins <= 1
             && (budget >= 800_000 || (found_new_warm && rejected_w > merged_w.saturating_mul(8)))
         {
             core0_upgrade_seed.or_else(|| {
@@ -6404,7 +6414,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
                 None => {
                     if r_individually_ok
-                        && self.lines[idx].combo.states.len() >= 3
+                        && (self.lines[idx].combo.states.len() >= 3 || item.budget >= 500_000)
                         && self.lines[idx].forbidden.is_empty()
                         && self.try_monotone_sliver_upgrade(
                             idx,
@@ -6718,7 +6728,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         rejected_w: u128,
         budget: u64,
     ) -> bool {
-        if !(1..=2).contains(&swept_n_pins) || !self.lines[idx].forbidden.is_empty() {
+        if swept_n_pins > 2 || !self.lines[idx].forbidden.is_empty() {
             return false;
         }
         let (Some(u_seed), Some(c0)) = (seed, first_lead) else {
@@ -6812,7 +6822,26 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let tx = self.solver.begin_hint_tx();
         let warm_b = budget.max(400_000);
         let pair = compress_states_by_pins(root_after, self.ctx, &[core0_after, r_after]);
-        if can_make_union(&pair, self.ctx, self.target, &mut self.solver, warm_b) != Some(true) {
+        let mut pair_ok =
+            can_make_union(&pair, self.ctx, self.target, &mut self.solver, warm_b) == Some(true);
+        // Constrained-shape-first safety-play warm: when `core0_after` and `r_after` share the
+        // same pin family (`pair.len() == 1`, e.g. `3-2` + `4-1` trumps), solving the tighter
+        // `r_after` first warms the universal safety/ruff line transactionally so `pair` verifies
+        // in milliseconds via `can_make_union_following_hints`.
+        if !pair_ok && pair.len() == 1 {
+            self.solver.reset_search_limits(Some(warm_b));
+            let (rok, _) = self.solver.can_make(&r_after, self.ctx, self.target);
+            if !self.solver.aborted() && rok {
+                pair_ok = can_make_union_following_hints(
+                    &pair,
+                    self.ctx,
+                    self.target,
+                    &mut self.solver,
+                    (warm_b / 2).max(150_000),
+                );
+            }
+        }
+        if !pair_ok {
             self.solver.finish_hint_tx(tx, false);
             return false;
         }

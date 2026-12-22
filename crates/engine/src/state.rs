@@ -1181,12 +1181,20 @@ impl State {
                                 &self.valid_shapes,
                             ))
                     {
+                        let can_compare = partner_to_play
+                            && (has_c
+                                || self.defender_can_play_floating(
+                                    ctx,
+                                    player.partner(),
+                                    ls,
+                                    &self.valid_shapes,
+                                ));
                         self.push_equiv_bucket(
                             ctx,
                             ls,
                             self.floating[ls],
                             true,
-                            partner_to_play,
+                            can_compare,
                             !has_c,
                             out,
                             run_bounds.as_deref_mut(),
@@ -1223,8 +1231,26 @@ impl State {
                                         &show_shapes,
                                     ))
                             {
-                                let can_compare =
-                                    partner_to_play && ctx.trump == Some(Suit::from_usize(s));
+                                let can_compare = partner_to_play
+                                    && ctx.trump == Some(Suit::from_usize(s))
+                                    && (has_c || {
+                                        let pt = player.partner();
+                                        let pt_pin = if pt == Player::East {
+                                            self.pinned_e[ls]
+                                        } else {
+                                            self.pinned_w[ls]
+                                        };
+                                        if pt_pin != 0 {
+                                            false
+                                        } else {
+                                            let both_void =
+                                                show_shapes.and(self.show_out_mask(ctx, pt, ls));
+                                            !both_void.is_empty()
+                                                && self.defender_can_play_floating(
+                                                    ctx, pt, s, &both_void,
+                                                )
+                                        }
+                                    });
                                 self.push_equiv_bucket(
                                     ctx,
                                     s,
@@ -1261,12 +1287,19 @@ impl State {
                                     &self.valid_shapes,
                                 ))
                         {
+                            let can_compare = has_c
+                                || self.defender_can_play_floating(
+                                    ctx,
+                                    player.partner(),
+                                    s,
+                                    &self.valid_shapes,
+                                );
                             self.push_equiv_bucket(
                                 ctx,
                                 s,
                                 self.floating[s],
                                 true,
-                                true,
+                                can_compare,
                                 !has_c,
                                 out,
                                 run_bounds.as_deref_mut(),
@@ -1470,16 +1503,37 @@ impl State {
             }
             let rest = run_mask ^ (1u16 << run_last);
             if partner_can_compare && rest != 0 {
-                // Only emit the second-lowest card when this run might win the trick:
-                // leading (`trick_len == 0`), ruffing, or following with `run_top > led`.
+                // Only emit the second-lowest card when two cards in `run_mask` can affect either
+                // the trick winner or a 4th-hand declarer's `public_strategy_key` (when 1st and
+                // 3rd hand both play from `run_mask` in reversed order `[high, low]` vs `[low, high]`).
+                let below_top = (1u16 << run_top) - 1;
                 let run_can_win = if self.trick_len == 0 {
-                    true
+                    let i2 = self.lead.next().ns_index();
+                    let ns2 = self.ns_cards[i2][s];
+                    let ns4 = self.ns_cards[1 - i2][s];
+                    // If 4th-hand declarer is forced (singleton in `s`) and either declarer hand
+                    // must follow above `run_top`, `c2` can neither win nor reach an unhinted
+                    // 4th-hand decision (2nd hand sees only 1 card of `run_mask`).
+                    let ns4_singleton = ns4 != 0 && (ns4 & (ns4 - 1)) == 0;
+                    let ns_forced_beat = ns4_singleton
+                        && ((ns4 & below_top) == 0 || (ns2 != 0 && (ns2 & below_top) == 0));
+                    !ns_forced_beat
                 } else {
                     let c0 = self.trick_cards[0];
                     if Some(suit) == ctx.trump && c0.suit() != suit {
                         true
+                    } else if c0.suit() == suit && run_top > c0.rank() {
+                        // At `trick_len == 1`, 3rd hand is `lead.partner()` and 4th-hand defender
+                        // plays after both declarer hands, so if 3rd hand must follow above
+                        // `run_top`, `c2` can neither win nor alter any declarer public key.
+                        let ns3 = if self.trick_len == 1 {
+                            self.ns_cards[self.lead.partner().ns_index()][s]
+                        } else {
+                            0
+                        };
+                        ns3 == 0 || (ns3 & below_top) != 0
                     } else {
-                        c0.suit() == suit && run_top > c0.rank()
+                        false
                     }
                 };
                 if run_can_win {
@@ -1845,5 +1899,44 @@ mod tests {
                 assert!(ok1 && ok2, "cond_union succeeded at target={} but single state failed", target);
             }
         }
+    }
+
+    #[test]
+    fn defender_floating_run_prunes_redundant_second_card() {
+        // S holds singleton `♠K` (forced to follow above `♠T9`), while `♥T9` can win over `♥32`:
+        // West leading must emit only 1 representative for `♠T9` (`♠9`) and 2 for `♥T9` (`♥9, ♥T`),
+        // and only 1 for `♥T9` once East is known void in hearts (`eH == 0`).
+        let p = DealProblem {
+            north: parse_hand("32.32..").unwrap(),
+            south: parse_hand("K.54.2.").unwrap(),
+            opp_cards: parse_hand("T987.T987..").unwrap(),
+            trump: None,
+            lead: Player::West,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx, root) = RootContext::build(&p).unwrap();
+        let mut ms = Vec::new();
+        root.legal_moves_equiv(&ctx, &mut ms);
+        assert_eq!(
+            ms.iter().filter(|c| c.suit() == Suit::Spades).count(),
+            1,
+            "forced S:♠K must collapse floating ♠T987 to 1 lead: {ms:?}"
+        );
+        assert_eq!(
+            ms.iter().filter(|c| c.suit() == Suit::Hearts).count(),
+            2,
+            "winnable floating ♥T987 must keep 2 leads for partner compare: {ms:?}"
+        );
+        let mut eh0 = root;
+        eh0.valid_shapes = eh0.valid_shapes.and(ctx.mask_eq[1][0]);
+        ms.clear();
+        eh0.legal_moves_equiv(&ctx, &mut ms);
+        assert_eq!(
+            ms.iter().filter(|c| c.suit() == Suit::Hearts).count(),
+            1,
+            "partner void in ♥ must collapse floating ♥T987 to 1 lead: {ms:?}"
+        );
     }
 }
