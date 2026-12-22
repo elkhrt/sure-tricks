@@ -5871,7 +5871,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 let mid = chunk.len() / 2;
                 stack.push(chunk[mid..].to_vec());
                 stack.push(chunk[..mid].to_vec());
-            } else if allow_spawn {
+            } else if allow_spawn || swept_n_pins <= 2 {
                 rejected_winners.extend(chunk);
             }
             // If pre-warm locked hints couldn't absorb the new pin family because merging it
@@ -5925,6 +5925,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
         }
         let rejected_w: u128 = rejected_winners.iter().map(|s| count_layouts(s, self.ctx)).sum();
+        let eff_rejected_w = if allow_spawn {
+            rejected_w
+        } else {
+            win_weight.saturating_sub(merged_w).max(rejected_w)
+        };
         if !newly_merged.is_empty() {
             self.solver.drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
             let sub_compressed = compress_states_by_pins(&self.root, self.ctx, &newly_merged);
@@ -5932,9 +5937,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 self.lines[idx].subtract_from_pending(&self.root, self.ctx, st);
             }
         }
+        let rej_substantial =
+            allow_spawn || eff_rejected_w.saturating_mul(8) >= self.lines[idx].lb();
         let upgrade_cand = if newly_merged.is_empty() {
             core0_upgrade_seed.or_else(|| {
-                if found_new_warm {
+                if found_new_warm && rej_substantial {
                     rejected_winners
                         .iter()
                         .copied()
@@ -5944,10 +5951,16 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
             })
         } else if swept_n_pins <= 1
-            && (budget >= 800_000 || (found_new_warm && rejected_w > merged_w.saturating_mul(8)))
+            && (budget >= 800_000
+                || (found_new_warm
+                    && rej_substantial
+                    && eff_rejected_w > merged_w.saturating_mul(8)))
         {
             core0_upgrade_seed.or_else(|| {
-                if found_new_warm && rejected_w > merged_w.saturating_mul(8) {
+                if found_new_warm
+                    && rej_substantial
+                    && eff_rejected_w > merged_w.saturating_mul(8)
+                {
                     rejected_winners
                         .iter()
                         .copied()
@@ -5968,12 +5981,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             &root_eff,
             upgrade_cand,
             merged_w,
-            rejected_w,
+            eff_rejected_w,
             budget,
         ) {
             return;
         }
-        let spawn_seed = if newly_merged.is_empty() {
+        let spawn_seed = if !allow_spawn {
+            None
+        } else if newly_merged.is_empty() {
             incompat_seed.or_else(|| {
                 if found_new_warm {
                     rejected_winners
@@ -7546,11 +7561,21 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     continue;
                 }
                 let mut keep_sh = ShapeSet::EMPTY;
-                for si in st.valid_shapes.iter_ones() {
-                    let mut one_st = *st;
-                    one_st.valid_shapes = ShapeSet::EMPTY;
-                    one_st.valid_shapes.set(si);
-                    one_st.propagate_forced_pins(self.ctx);
+                // Order shapes heaviest-first so mainstream breaks lock their continuations before
+                // tiny extreme corner shapes and never drop due to `keep_node_cap`.
+                let mut ordered_sh: Vec<(u128, usize, State)> = st
+                    .valid_shapes
+                    .iter_ones()
+                    .map(|si| {
+                        let mut one_st = *st;
+                        one_st.valid_shapes = ShapeSet::EMPTY;
+                        one_st.valid_shapes.set(si);
+                        one_st.propagate_forced_pins(self.ctx);
+                        (count_layouts(&one_st, self.ctx), si, one_st)
+                    })
+                    .collect();
+                ordered_sh.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for (one_w, si, one_st) in ordered_sh {
                     let ok = if keep_spent >= keep_node_cap {
                         false
                     } else {
@@ -7580,7 +7605,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     if ok {
                         keep_sh.set(si);
                     } else {
-                        let dw = count_layouts(&one_st, self.ctx);
+                        let dw = one_w;
                         dw_sum = dw_sum.saturating_add(dw);
                         if dw > 0 {
                             dropped.push((dw, one_st));
@@ -7742,7 +7767,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             let mut tc = compress_states_by_pins(root_after, self.ctx, &after);
             compress_union_states(&mut tc);
             let eff_vb = vb.saturating_mul(if tc.len() == 1 { 3 } else { 2 });
-            if tc.len() >= 3 {
+            {
                 let mut hull = ShapeSet::EMPTY;
                 for s in &tc {
                     hull = hull.or(s.valid_shapes);

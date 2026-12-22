@@ -10096,14 +10096,19 @@ fn pins_subset_of(a: &State, b: &State) -> bool {
 /// 3. Complementary-pin collapse: if `A` and `B` differ only by one card `c` pinned to East in
 ///    one and West in the other, and one's `valid_shapes` is a subset of the other's, unpin `c`
 ///    on their common shapes (collapsing `[♥J(E), ♥J(W)]` to 1 unpinned state or a native cond union).
+#[inline]
 pub(crate) fn compress_union_states(states: &mut Vec<State>) {
-    if states.len() <= 1 {
+    compress_union_states_from(states, 0);
+}
+
+fn compress_union_states_from(states: &mut Vec<State>, start: usize) {
+    if states.len().saturating_sub(start) <= 1 {
         return;
     }
     loop {
         let mut changed = false;
         // 1. Merge identical pin-sets.
-        let mut i = 0;
+        let mut i = start;
         while i < states.len() {
             let mut j = i + 1;
             while j < states.len() {
@@ -10123,9 +10128,9 @@ pub(crate) fn compress_union_states(states: &mut Vec<State>) {
             i += 1;
         }
         // 2. Pin-subsumption: clear shapes in `B` already covered by more general `A`.
-        let mut i = 0;
+        let mut i = start;
         while i < states.len() {
-            let mut j = 0;
+            let mut j = start;
             while j < states.len() {
                 if i == j {
                     j += 1;
@@ -10154,13 +10159,13 @@ pub(crate) fn compress_union_states(states: &mut Vec<State>) {
         //    - `(P ∧ x∈E) ∪ (P ∧ x∈W) = P` on common shapes
         //    - `(P ∧ x∈E) ∪ (P ∧ Q ∧ x∈W) = (P ∧ x∈E) ∪ (P ∧ Q)` on common shapes
         //    Applied whenever `states.len()` stays the same or shrinks!
-        let mut i = 0;
+        let mut i = start;
         'comp: while i < states.len() {
             if states[i].has_cond() {
                 i += 1;
                 continue;
             }
-            let mut j = 0;
+            let mut j = start;
             while j < states.len() {
                 if i == j || states[j].has_cond() {
                     j += 1;
@@ -10223,14 +10228,19 @@ pub(crate) fn compress_union_states(states: &mut Vec<State>) {
                         unp_pe[cs] &= !bit;
                         unp_pw[cs] &= !bit;
                         unp_fl[cs] |= bit;
-                        let existing_unp = states.iter().enumerate().position(|(k, st)| {
-                            k != i
-                                && k != j
-                                && !st.has_cond()
-                                && st.pinned_e == unp_pe
-                                && st.pinned_w == unp_pw
-                                && st.floating == unp_fl
-                        });
+                        let existing_unp = states[start..]
+                            .iter()
+                            .enumerate()
+                            .position(|(off, st)| {
+                                let k = start + off;
+                                k != i
+                                    && k != j
+                                    && !st.has_cond()
+                                    && st.pinned_e == unp_pe
+                                    && st.pinned_w == unp_pw
+                                    && st.floating == unp_fl
+                            })
+                            .map(|off| start + off);
                         let rem_j = states[j].valid_shapes.and_not(common);
                         if j_has_extra {
                             // Boolean absorption: drop `bit` from `states[j]` on `common`, keeping `states[i]`.
@@ -10281,7 +10291,7 @@ pub(crate) fn compress_union_states(states: &mut Vec<State>) {
             }
             i += 1;
         }
-        if !changed || states.len() <= 1 {
+        if !changed || states.len().saturating_sub(start) <= 1 {
             break;
         }
     }
@@ -10559,16 +10569,22 @@ fn can_make_union_tx(
             }
         }
         let root_tricks = initial.first().map_or(0, |s| s.tricks_played);
+        let mut arena: Vec<State> = Vec::with_capacity(initial.len().saturating_mul(24));
         if has_hints && nodes < node_budget {
             let hint_cap = (node_budget / 4)
                 .min(node_budget.saturating_sub(nodes))
                 .max(1);
             let mut h_nodes = 0u64;
             let mut h_memo: FastHashMap<UnionMemoKey, bool> = FastHashMap::default();
-            let mut h_pending: Vec<(State, Card)> = Vec::new();
+            let mut h_pending: Vec<(u64, Card)> = Vec::new();
             let mut h_killers: [[Option<Card>; 2]; 52] = [[None; 2]; 52];
+            arena.clear();
+            arena.extend_from_slice(&initial);
+            let end = arena.len();
             if can_make_union_inner(
-                &initial,
+                &mut arena,
+                0,
+                end,
                 ctx,
                 target,
                 root_tricks,
@@ -10581,8 +10597,8 @@ fn can_make_union_tx(
                 true,
             ) == Some(true)
             {
-                for (st, c) in h_pending {
-                    solver.record_strategy_hint(&st, ctx.trump, c);
+                for (k, c) in h_pending {
+                    solver.record_strategy_hint_key(k, c);
                 }
                 return Some(true);
             }
@@ -10652,10 +10668,15 @@ fn can_make_union_tx(
                     .max(1);
                 let mut h2_nodes = 0u64;
                 let mut h2_memo: FastHashMap<UnionMemoKey, bool> = FastHashMap::default();
-                let mut h2_pending: Vec<(State, Card)> = Vec::new();
+                let mut h2_pending: Vec<(u64, Card)> = Vec::new();
                 let mut h2_killers: [[Option<Card>; 2]; 52] = [[None; 2]; 52];
+                arena.clear();
+                arena.extend_from_slice(&initial);
+                let end = arena.len();
                 if can_make_union_inner(
-                    &initial,
+                    &mut arena,
+                    0,
+                    end,
                     ctx,
                     target,
                     root_tricks,
@@ -10668,8 +10689,8 @@ fn can_make_union_tx(
                     true,
                 ) == Some(true)
                 {
-                    for (st, c) in h2_pending {
-                        solver.record_strategy_hint(&st, ctx.trump, c);
+                    for (k, c) in h2_pending {
+                        solver.record_strategy_hint_key(k, c);
                     }
                     return Some(true);
                 }
@@ -10678,11 +10699,16 @@ fn can_make_union_tx(
         }
     }
     let mut memo: FastHashMap<UnionMemoKey, bool> = FastHashMap::default();
-    let mut pending_hints: Vec<(State, Card)> = Vec::new();
+    let mut pending_hints: Vec<(u64, Card)> = Vec::new();
     let mut decl_killers: [[Option<Card>; 2]; 52] = [[None; 2]; 52];
     let root_tricks = initial.first().map_or(0, |s| s.tricks_played);
+    let end = initial.len();
+    let mut arena = initial;
+    arena.reserve(end.saturating_mul(24));
     let res = can_make_union_inner(
-        &initial,
+        &mut arena,
+        0,
+        end,
         ctx,
         target,
         root_tricks,
@@ -10695,8 +10721,8 @@ fn can_make_union_tx(
         false,
     );
     if res == Some(true) {
-        for (st, c) in pending_hints {
-            solver.record_strategy_hint(&st, ctx.trump, c);
+        for (k, c) in pending_hints {
+            solver.record_strategy_hint_key(k, c);
         }
     }
     res
@@ -11554,13 +11580,18 @@ fn can_make_union_following_hints_impl(
         }
     }
     let mut memo: FastHashMap<UnionMemoKey, bool> = FastHashMap::default();
-    let mut pending_hints: Vec<(State, Card)> = Vec::new();
+    let mut pending_hints: Vec<(u64, Card)> = Vec::new();
     let mut decl_killers: [[Option<Card>; 2]; 52] = [[None; 2]; 52];
     let hint_tx = solver.begin_hint_tx();
     let prev_commit = solver.set_commit_empty_follow_hints(true);
     let root_tricks = initial.first().map_or(0, |s| s.tricks_played);
+    let end = initial.len();
+    let mut arena = initial;
+    arena.reserve(end.saturating_mul(24));
     let res = can_make_union_inner(
-        &initial,
+        &mut arena,
+        0,
+        end,
         ctx,
         target,
         root_tricks,
@@ -11575,8 +11606,8 @@ fn can_make_union_following_hints_impl(
     solver.set_commit_empty_follow_hints(prev_commit);
     let ok = res == Some(true);
     if ok {
-        for (st, c) in pending_hints {
-            solver.record_strategy_hint(&st, ctx.trump, c);
+        for (k, c) in pending_hints {
+            solver.record_strategy_hint_key(k, c);
         }
     }
     solver.finish_hint_tx(hint_tx, ok);
@@ -11585,7 +11616,9 @@ fn can_make_union_following_hints_impl(
 
 #[allow(clippy::too_many_arguments)]
 fn can_make_union_inner(
-    states: &[State],
+    arena: &mut Vec<State>,
+    start: usize,
+    end: usize,
     ctx: &RootContext,
     target: u8,
     root_tricks: u8,
@@ -11593,14 +11626,14 @@ fn can_make_union_inner(
     node_budget: u64,
     nodes: &mut u64,
     memo: &mut FastHashMap<UnionMemoKey, bool>,
-    pending_hints: &mut Vec<(State, Card)>,
+    pending_hints: &mut Vec<(u64, Card)>,
     decl_killers: &mut [[Option<Card>; 2]; 52],
     follow_hints_only: bool,
 ) -> Option<bool> {
-    if states.is_empty() {
+    if start >= end {
         return Some(true);
     }
-    let s0 = states[0];
+    let s0 = arena[start];
     if s0.tricks_ns >= target {
         return Some(true);
     }
@@ -11612,6 +11645,7 @@ fn can_make_union_inner(
         return None;
     }
     *nodes += 1;
+    let states = &arena[start..end];
 
     // Single-state base case: hand off directly to `Solver::can_make` (warm TT + DdSolver).
     // When `follow_hints_only` is true, try `can_make_following_hints` first (~0.5ms), and if
@@ -11705,7 +11739,9 @@ fn can_make_union_inner(
     // trick starts — before quick-tricks and 24K-node DD witness checks!
     let mut memo_key: Option<UnionMemoKey> = None;
     let mut live_for_memo = [0u16; 4];
-    let mut state_ros: Vec<[u64; 4]> = Vec::new();
+    let mut state_ros_inline = [[0u64; 4]; 16];
+    let mut state_ros_len = 0usize;
+    let mut state_ros_overflow: Vec<[u64; 4]> = Vec::new();
     let all_plain = s0.trick_len == 0 && rem >= 2 && states.iter().all(|st| !st.has_cond());
     if all_plain {
         let opp0 = [
@@ -11717,16 +11753,24 @@ fn can_make_union_inner(
         let (base_ro, lv) =
             crate::tt::encode_rel_owners(&s0.ns_cards, &[0; 4], &[0; 4], &opp0);
         live_for_memo = lv;
-        let mut parts: Vec<([u64; 4], ShapeSet)> = Vec::with_capacity(states.len());
-        state_ros.reserve(states.len());
-        for st in states {
+        let n_st = states.len();
+        let mut parts: Vec<([u64; 4], ShapeSet)> = Vec::with_capacity(n_st);
+        if n_st > 16 {
+            state_ros_overflow.reserve(n_st);
+        }
+        for (si, st) in states.iter().enumerate() {
             let ro = crate::tt::patch_rel_owners_pins(
                 &base_ro,
                 &live_for_memo,
                 &st.pinned_e,
                 &st.pinned_w,
             );
-            state_ros.push(ro);
+            if n_st <= 16 {
+                state_ros_inline[si] = ro;
+                state_ros_len = n_st;
+            } else {
+                state_ros_overflow.push(ro);
+            }
             parts.push((ro, st.valid_shapes));
         }
         parts.sort_unstable_by_key(|p| (p.0, p.1 .0));
@@ -11751,7 +11795,10 @@ fn can_make_union_inner(
                     while m != 0 {
                         let r = top_rank(m);
                         if k == rel_idx {
-                            pending_hints.push((s0, Card::new(Suit::from_usize(su as usize), r)));
+                            pending_hints.push((
+                                crate::solver::public_strategy_key(&s0, ctx.trump),
+                                Card::new(Suit::from_usize(su as usize), r),
+                            ));
                             break;
                         }
                         m &= !(1u16 << r);
@@ -11772,10 +11819,28 @@ fn can_make_union_inner(
     //    if any single `st` is already proven unwinnable alone, the union is impossible!
     // 2. O(1) sound quick-tricks lower/upper bound check (zero heap allocation).
     // 3. Concrete DD-witness upper-bound check on boundary states.
+    let mut decl_key = 0u64;
+    let mut decl_hint: Option<Card> = None;
+    if player.is_declarer_side()
+        && (s0.trick_len == 0 || {
+            let ls = s0.trick_cards[0].suit_idx();
+            let m = s0.ns_cards[player.ns_index()][ls];
+            m == 0 || (m & (m - 1)) != 0
+        })
+    {
+        decl_key = crate::solver::public_strategy_key(&s0, ctx.trump);
+        decl_hint = solver.probe_strategy_hint_key(decl_key);
+    }
+
     if s0.trick_len == 0 && rem >= 2 {
         if rem >= 3 {
+            let ros_slice: &[[u64; 4]] = if state_ros_len > 0 {
+                &state_ros_inline[..state_ros_len]
+            } else {
+                &state_ros_overflow
+            };
             for (si, st) in states.iter().enumerate() {
-                let pre_ro = state_ros.get(si);
+                let pre_ro = ros_slice.get(si);
                 if solver.probe_tt_proven_loss_with_ro(st, pre_ro, target) {
                     if let Some(key) = memo_key {
                         solver.store_union_cache(key, false, None);
@@ -11879,9 +11944,9 @@ fn can_make_union_inner(
         // solving `k` DD witnesses and avoids burning Phase B's node budget).
         let skip_dd_for_locked_hint = follow_hints_only
             && s0.lead.is_declarer_side()
-            && solver
-                .probe_strategy_hint(&s0, ctx.trump)
-                .is_some_and(|h| s0.apply_move(ctx, h).is_some());
+            && decl_hint.is_some_and(|h| {
+                (s0.ns_cards[player.ns_index()][h.suit_idx()] & h.bit()) != 0
+            });
         if !skip_dd_for_locked_hint
             && rem >= 4
             && states.len() >= 2
@@ -11927,12 +11992,17 @@ fn can_make_union_inner(
             let m = s0.ns_cards[player.ns_index()][ls];
             if m != 0 && (m & (m - 1)) == 0 {
                 let c = Card::new(Suit::from_usize(ls), m.trailing_zeros() as u8);
-                let next_states: Vec<State> = states
-                    .iter()
-                    .map(|st| st.apply_declarer_card_unchecked(ctx, c))
-                    .collect();
-                return can_make_union_inner(
-                    &next_states,
+                let c_start = arena.len();
+                arena.reserve(end - start);
+                for idx in start..end {
+                    let ns = arena[idx].apply_declarer_card_unchecked(ctx, c);
+                    arena.push(ns);
+                }
+                let c_end = arena.len();
+                let r = can_make_union_inner(
+                    arena,
+                    c_start,
+                    c_end,
                     ctx,
                     target,
                     root_tricks,
@@ -11944,19 +12014,29 @@ fn can_make_union_inner(
                     decl_killers,
                     follow_hints_only,
                 );
+                arena.truncate(c_start);
+                return r;
             }
         }
         // Declarer OR node: must play the EXACT SAME card across all active `states[i]`.
         let mut moves = crate::state::MoveBuf::new();
-        s0.legal_moves_equiv_buf(ctx, &mut moves);
-        let hint = solver.probe_strategy_hint(&s0, ctx.trump);
+        let hint = decl_hint;
+        let mut locked_single = false;
         if follow_hints_only {
             if let Some(h) = hint {
-                if moves.contains(&h) || s0.apply_move(ctx, h).is_some() {
-                    moves.clear();
+                let hand = s0.ns_cards[player.ns_index()];
+                let hs = h.suit_idx();
+                let led = s0.led_suit();
+                if (hand[hs] & h.bit()) != 0
+                    && led.is_none_or(|ls| ls.index() == hs || hand[ls.index()] == 0)
+                {
                     moves.push(h);
+                    locked_single = true;
                 }
             }
+        }
+        if !locked_single {
+            s0.legal_moves_equiv_buf(ctx, &mut moves);
         }
         if moves.len() > 1 {
             solver.order_moves(&s0, ctx, ply, hint, &mut moves);
@@ -11984,8 +12064,9 @@ fn can_make_union_inner(
             rem_total
         };
 
-        let mut aborted_moves: Vec<Card> = Vec::new();
+        let mut aborted_moves = crate::state::MoveBuf::new();
         let mut found = false;
+        let n_cur = end - start;
 
         for &c in &*moves {
             if *nodes >= node_budget {
@@ -11993,12 +12074,16 @@ fn can_make_union_inner(
                 continue;
             }
             // All active states share identical public `ns_cards` and `trick_cards`, and every `c`
-            // is legal for `s0` (re-verified when injected from `hint_tt`), so apply unchecked.
-            let next_states: Vec<State> = states
-                .iter()
-                .map(|st| st.apply_declarer_card_unchecked(ctx, c))
-                .collect();
-            // Declarer moves never alter pins or `valid_shapes`, so `next_states` stays compressed.
+            // is legal for `s0` (re-verified when injected from `hint_tt`), so apply unchecked into
+            // the shared `arena` with zero heap allocation.
+            let c_start = arena.len();
+            arena.reserve(n_cur);
+            for idx in start..end {
+                let ns = arena[idx].apply_declarer_card_unchecked(ctx, c);
+                arena.push(ns);
+            }
+            let c_end = arena.len();
+            // Declarer moves never alter pins or `valid_shapes`, so `c_start..c_end` stays compressed.
             let child_budget = if use_two_pass {
                 (*nodes).saturating_add(pass1_slice).min(node_budget)
             } else {
@@ -12006,8 +12091,10 @@ fn can_make_union_inner(
             };
             let hint_mark = pending_hints.len();
             let child_tx = solver.begin_hint_tx();
-            match can_make_union_inner(
-                &next_states,
+            let child_res = can_make_union_inner(
+                arena,
+                c_start,
+                c_end,
                 ctx,
                 target,
                 root_tricks,
@@ -12018,7 +12105,9 @@ fn can_make_union_inner(
                 pending_hints,
                 decl_killers,
                 follow_hints_only,
-            ) {
+            );
+            arena.truncate(c_start);
+            match child_res {
                 Some(true) => {
                     solver.finish_hint_tx(child_tx, true);
                     if decl_killers[ply][0] != Some(c) {
@@ -12026,7 +12115,7 @@ fn can_make_union_inner(
                         decl_killers[ply][0] = Some(c);
                     }
                     if ply < 28 || pending_hints.len() < 32_768 {
-                        pending_hints.push((s0, c));
+                        pending_hints.push((decl_key, c));
                     }
                     chosen_decl_card = Some(c);
                     found = true;
@@ -12054,10 +12143,13 @@ fn can_make_union_inner(
                     saw_abort = true;
                     break;
                 }
-                let next_states: Vec<State> = states
-                    .iter()
-                    .map(|st| st.apply_declarer_card_unchecked(ctx, c))
-                    .collect();
+                let c_start = arena.len();
+                arena.reserve(n_cur);
+                for idx in start..end {
+                    let ns = arena[idx].apply_declarer_card_unchecked(ctx, c);
+                    arena.push(ns);
+                }
+                let c_end = arena.len();
                 let rem_ab = (n_ab - idx_ab) as u64;
                 let rem_left = node_budget.saturating_sub(*nodes);
                 let p2_budget = (*nodes)
@@ -12065,8 +12157,10 @@ fn can_make_union_inner(
                     .min(node_budget);
                 let hint_mark = pending_hints.len();
                 let child_tx = solver.begin_hint_tx();
-                match can_make_union_inner(
-                    &next_states,
+                let child_res = can_make_union_inner(
+                    arena,
+                    c_start,
+                    c_end,
                     ctx,
                     target,
                     root_tricks,
@@ -12077,7 +12171,9 @@ fn can_make_union_inner(
                     pending_hints,
                     decl_killers,
                     follow_hints_only,
-                ) {
+                );
+                arena.truncate(c_start);
+                match child_res {
                     Some(true) => {
                         solver.finish_hint_tx(child_tx, true);
                         if decl_killers[ply][0] != Some(c) {
@@ -12085,7 +12181,7 @@ fn can_make_union_inner(
                             decl_killers[ply][0] = Some(c);
                         }
                         if ply < 28 || pending_hints.len() < 32_768 {
-                            pending_hints.push((s0, c));
+                            pending_hints.push((decl_key, c));
                         }
                         chosen_decl_card = Some(c);
                         found = true;
@@ -12174,12 +12270,15 @@ fn can_make_union_inner(
         }
 
         let mut all_ok = Some(true);
+        let n_cur = end - start;
         for &d in &*def_moves {
             let ds = d.suit_idx();
             let dbit = 1u16 << d.rank();
             let mut needs_compress = false;
-            let mut next_states = Vec::with_capacity(states.len());
-            for st in states {
+            let c_start = arena.len();
+            arena.reserve(n_cur);
+            for idx in start..end {
+                let st = arena[idx];
                 if let Some(ns) = st.apply_move(ctx, d) {
                     if ((st.pinned_e[ds] | st.pinned_w[ds]) & dbit) != 0
                         || ns.valid_shapes != st.valid_shapes
@@ -12187,19 +12286,22 @@ fn can_make_union_inner(
                     {
                         needs_compress = true;
                     }
-                    next_states.push(ns);
+                    arena.push(ns);
                 } else {
                     needs_compress = true;
                 }
             }
-            if next_states.is_empty() {
+            if arena.len() == c_start {
                 continue;
             }
-            if needs_compress && next_states.len() > 1 {
-                compress_union_states(&mut next_states);
+            if needs_compress && arena.len() - c_start > 1 {
+                compress_union_states_from(arena, c_start);
             }
-            match can_make_union_inner(
-                &next_states,
+            let c_end = arena.len();
+            let child_res = can_make_union_inner(
+                arena,
+                c_start,
+                c_end,
                 ctx,
                 target,
                 root_tricks,
@@ -12210,7 +12312,9 @@ fn can_make_union_inner(
                 pending_hints,
                 decl_killers,
                 follow_hints_only,
-            ) {
+            );
+            arena.truncate(c_start);
+            match child_res {
                 Some(true) => {}
                 Some(false) => {
                     all_ok = Some(false);

@@ -461,6 +461,12 @@ impl Solver {
         }
     }
 
+    /// Records a winning declarer move hint for a precomputed `public_strategy_key`.
+    #[inline]
+    pub(crate) fn record_strategy_hint_key(&mut self, key: u64, card: Card) {
+        self.write_hint_slot(key, card);
+    }
+
     /// Records a winning declarer move hint for `state`'s public board position.
     #[inline]
     pub fn record_strategy_hint(&mut self, state: &State, trump: Option<Suit>, card: Card) {
@@ -918,8 +924,20 @@ impl Solver {
                                 .reset_search_limits(Some((w_cap / 2).max(2_000)));
                             let (w_ok, _, _) =
                                 self.dd_solver.can_make_full(&dd, target_total_ns);
-                            if !self.dd_solver.aborted() && !w_ok {
-                                return (false, None);
+                            if !self.dd_solver.aborted() {
+                                if !w_ok {
+                                    return (false, None);
+                                }
+                                let high_slack_r = target_total_ns
+                                    .saturating_sub(state.tricks_ns)
+                                    .saturating_add(2)
+                                    <= rem;
+                                if self.dd_solver.nodes() <= 4_000
+                                    && ((ctx.trump.is_none() && high_slack_r)
+                                        || self.config.max_nodes.map_or(true, |m| m >= 350_000))
+                                {
+                                    witnesses.push(dd);
+                                }
                             }
                         }
                     }
