@@ -1204,7 +1204,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 let prefer_same_lead = full_alt
                     && self.step_count % 16 == 14
                     && same_pick.is_some_and(|si| {
-                        self.lines[si].lb().saturating_mul(5) >= best_lb.saturating_mul(2)
+                        let sl = &self.lines[si];
+                        sl.lb().saturating_mul(5) >= best_lb.saturating_mul(2)
+                            || (sl.swept_pins.len() <= 2 && sl.lb().saturating_mul(4) >= best_lb)
                     });
                 let mut ran_alt = false;
                 if !prefer_same_lead && self.lines[bi].combo.states.len() >= 3 {
@@ -2656,7 +2658,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // 2. If both extreme witnesses won, probe the OA(8,4,2,3) strength-3 covering array (~0.8ms)
         //    so opposite-direction 2/3-suit disjunctions split causally instead of burning millions
         //    of symbolic nodes on unpinned aborts.
-        if !self.lines.is_empty() && !any_win && any_lose && n_fl_st > 12 {
+        if (!self.lines.is_empty() || item.win_tier == 2)
+            && !any_win
+            && any_lose
+            && n_fl_st > 12
+        {
             if let Some((ew, ww)) = high_to_east_witness(&st, self.ctx) {
                 if !witnesses.contains(&(ew, ww)) {
                     self.dd_concrete.reset_search_limits(Some(80_000));
@@ -2807,7 +2813,22 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             return;
                         }
                     }
-                    if !self.lines.is_empty() && item.budget < 3_000_000 {
+                    if self.lines.is_empty() {
+                        // On a compact `1..=2`-pin region whose extreme, covering, and 1-card-flip
+                        // witnesses all won DD, run one full-budget certification pass before
+                        // splitting further so 500K-1.2M-node 1/2-pin seeds certify intact.
+                        if pre_b < self.cfg.initial_dd_win_budget {
+                            let (spe, spw) =
+                                explicit_pins_relative_to_root(&st, &self.root, self.ctx);
+                            let sp_npins: u32 =
+                                spe.iter().chain(spw.iter()).map(|m| m.count_ones()).sum();
+                            if sp_npins >= 1 && sp_npins <= 2 {
+                                let esc_b = self.cfg.initial_dd_win_budget.max(1_200_000);
+                                self.push_global_item(item.win_tier, w, esc_b, st);
+                                return;
+                            }
+                        }
+                    } else if item.budget < 3_000_000 {
                         self.push_global_item(
                             item.win_tier,
                             w,
@@ -2825,11 +2846,20 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 let wr = count_layouts(&lose_c, self.ctx);
                 if wl > 0 && wr > 0 && wl + wr == w {
                     self.dd_splits_used = self.dd_splits_used.saturating_add(1);
-                    // Only elevate to `tier = 2` when a causal DD-losing flip identified the
-                    // decisive card; non-causal syntactic splits (e.g. a 100% DD-live two-way
-                    // guess where the highest-rank floating card is irrelevant) stay at `tier = 1`
-                    // so genuinely causal splits on sibling shapes spawn clean 1-pin lines first.
-                    let win_tier = if proved_mixed || !self.lines.is_empty() { 2 } else { 1 };
+                    // Keep initial unpinned non-causal splits at `tier = 1` so a sibling shape with
+                    // a clean 1-pin causal split can run first, but preserve `tier = 2` once an
+                    // active causal drill-down is already underway (or after 4 initial splits) so
+                    // high-slack deals finish certifying their first seed (`unpin_seed` strips any
+                    // redundant pins) instead of cycling across all shapes at depth 2.
+                    let win_tier = if proved_mixed
+                        || !self.lines.is_empty()
+                        || item.win_tier == 2
+                        || self.dd_splits_used >= 4
+                    {
+                        2
+                    } else {
+                        1
+                    };
                     self.push_global_item(win_tier, wl, self.cfg.initial_dd_win_budget, win_c);
                     self.push_global_item(1, wr, self.cfg.initial_dd_win_budget, lose_c);
                     return;
@@ -5966,12 +5996,13 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         // Still allow revisiting lengths not yet saturated.
                     }
                     probes_checked += 1;
+                    let pin2_dd_b = (budget / 12).max(60_000);
                     let shared = SharedState::from_state(&probe, self.ctx);
                     let ws = extract_up_to_two_witnesses(&probe, self.ctx);
                     let mut dd_win_ws: Vec<([SuitMask; 4], [SuitMask; 4])> = Vec::new();
                     let mut dd_loss_w: Option<([SuitMask; 4], [SuitMask; 4])> = None;
                     for &(ew, ww) in &ws {
-                        self.dd_concrete.reset_search_limits(Some(35_000));
+                        self.dd_concrete.reset_search_limits(Some(pin2_dd_b));
                         let (ok, _) = self
                             .dd_concrete
                             .can_make(&shared.to_dd_state(ew, ww), self.target);
@@ -5987,7 +6018,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     if dd_win_ws.is_empty() && dd_loss_w.is_some() {
                         if let Some((ew, ww)) = high_to_east_witness(&probe, self.ctx) {
                             if !ws.contains(&(ew, ww)) {
-                                self.dd_concrete.reset_search_limits(Some(35_000));
+                                self.dd_concrete.reset_search_limits(Some(pin2_dd_b));
                                 let (ok, _) = self
                                     .dd_concrete
                                     .can_make(&shared.to_dd_state(ew, ww), self.target);
@@ -6002,7 +6033,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             if ws.contains(&(ew, ww)) {
                                 continue;
                             }
-                            self.dd_concrete.reset_search_limits(Some(35_000));
+                            self.dd_concrete.reset_search_limits(Some(pin2_dd_b));
                             let (ok, _) = self
                                 .dd_concrete
                                 .can_make(&shared.to_dd_state(ew, ww), self.target);

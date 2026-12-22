@@ -1371,12 +1371,23 @@ impl State {
     }
 
     /// Extracts one concrete witness `(east_remaining, west_remaining)` layout for a specific
-    /// active shape index `shape_idx`, consistent with `pinned_e`, `pinned_w`, `floating`,
-    /// and the exact HCP range.
+    /// active shape index `shape_idx`, consistent with `pinned_e`, `pinned_w`, and `floating`.
+    #[inline]
     pub fn extract_witness_for_shape(
         &self,
         ctx: &RootContext,
         shape_idx: usize,
+    ) -> Option<([SuitMask; 4], [SuitMask; 4])> {
+        self.extract_witness_for_shape_polarity(ctx, shape_idx, false)
+    }
+
+    /// Like `extract_witness_for_shape`, choosing either lowest (`high_to_east == false`) or
+    /// highest (`high_to_east == true`) floating ranks for East in every suit.
+    pub fn extract_witness_for_shape_polarity(
+        &self,
+        ctx: &RootContext,
+        shape_idx: usize,
+        high_to_east: bool,
     ) -> Option<([SuitMask; 4], [SuitMask; 4])> {
         if !self.valid_shapes.contains(shape_idx) {
             return None;
@@ -1396,7 +1407,11 @@ impl State {
             }
             let mut chosen_e = 0u16;
             for _ in 0..k {
-                let r = low_rank(rem);
+                let r = if high_to_east {
+                    top_rank(rem)
+                } else {
+                    low_rank(rem)
+                };
                 let b = 1u16 << r;
                 chosen_e |= b;
                 rem &= !b;

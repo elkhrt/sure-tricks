@@ -741,12 +741,30 @@ impl Solver {
         target_total_ns: u8,
         node_budget: u64,
     ) -> (bool, u64) {
+        self.dd_witness_fails_inner(state, ctx, target_total_ns, node_budget, false)
+    }
+
+    /// Sound concrete-witness refutation check across primary (and optionally opposite-polarity
+    /// high-to-East) plus conditional-branch witnesses. Returns `true` ONLY when `DdSolver`
+    /// proves without aborting that a valid concrete layout in `state` cannot reach
+    /// `target_total_ns` even double-dummy.
+    fn dd_witness_fails_inner(
+        &mut self,
+        state: &State,
+        ctx: &RootContext,
+        target_total_ns: u8,
+        node_budget: u64,
+        dual_polarity: bool,
+    ) -> (bool, u64) {
         if node_budget < 256 {
             return (false, 0);
         }
         let mut used_total = 0u64;
-        if let Some(&shape_idx) = select_diverse_shapes(state, ctx, 1).first() {
+        let mut first_pair: Option<([SuitMask; 4], [SuitMask; 4])> = None;
+        let first_sidx = state.valid_shapes.iter_ones().next();
+        if let Some(shape_idx) = first_sidx {
             if let Some((e_hand, w_hand)) = state.extract_witness_for_shape(ctx, shape_idx) {
+                first_pair = Some((e_hand, w_hand));
                 let dd_state = DdState::from_concrete(state, ctx, e_hand, w_hand);
                 self.dd_solver.reset_search_limits(Some(node_budget));
                 let (ok, _, _) = self.dd_solver.can_make_full(&dd_state, target_total_ns);
@@ -756,10 +774,31 @@ impl Solver {
                 }
             }
         }
+        if dual_polarity {
+            if let Some(shape_idx) = first_sidx {
+                if let Some((eh, wh)) =
+                    state.extract_witness_for_shape_polarity(ctx, shape_idx, true)
+                {
+                    if first_pair != Some((eh, wh)) {
+                        let dd_state = DdState::from_concrete(state, ctx, eh, wh);
+                        self.dd_solver.reset_search_limits(Some(node_budget));
+                        let (ok, _, _) = self.dd_solver.can_make_full(&dd_state, target_total_ns);
+                        used_total = used_total.saturating_add(self.dd_solver.nodes());
+                        if !self.dd_solver.aborted() && !ok {
+                            return (true, used_total);
+                        }
+                    }
+                }
+            }
+        }
         // If `state` is a native conditional union (`cond_shapes != EMPTY`), also test a concrete
         // witness from `cond_shapes`! Any move that fails on the conditional branch is pruned
         // in ~0.3ms instead of burning millions of nodes on `valid_shapes`!
-        let rem_b = node_budget.saturating_sub(used_total);
+        let rem_b = if dual_polarity {
+            node_budget
+        } else {
+            node_budget.saturating_sub(used_total)
+        };
         if rem_b >= 256 {
             if let Some((e_hand, w_hand)) = Self::extract_cond_witness(state, ctx) {
                 let dd_state = DdState::from_concrete(state, ctx, e_hand, w_hand);
@@ -835,8 +874,12 @@ impl Solver {
             let mut witnesses: Vec<DdState> = Vec::new();
             let mut root_w_mv: Option<Card> = None;
             let sh_ids = select_diverse_shapes(state, ctx, 2);
+            let mut first_w_hands: Option<([SuitMask; 4], [SuitMask; 4])> = None;
             for (wi, &sid) in sh_ids.iter().enumerate() {
                 if let Some((ew, ww)) = state.extract_witness_for_shape(ctx, sid) {
+                    if wi == 0 {
+                        first_w_hands = Some((ew, ww));
+                    }
                     let dd = DdState::from_concrete(state, ctx, ew, ww);
                     self.dd_solver.reset_search_limits(Some(w_cap));
                     let (w_ok, w_mv, _) = self.dd_solver.can_make_full(&dd, target_total_ns);
@@ -848,6 +891,26 @@ impl Solver {
                             root_w_mv = w_mv;
                         }
                         witnesses.push(dd);
+                    }
+                }
+            }
+            // Fast opposite-polarity root soundness filter (`high_to_east`): refutes mixed roots
+            // whose offside floating honors sit in East in ~0.1ms instead of full symbolic search.
+            if !state.has_cond() {
+                if let Some(&sid0) = sh_ids.first() {
+                    if let Some((eh, wh)) =
+                        state.extract_witness_for_shape_polarity(ctx, sid0, true)
+                    {
+                        if first_w_hands != Some((eh, wh)) {
+                            let dd = DdState::from_concrete(state, ctx, eh, wh);
+                            self.dd_solver
+                                .reset_search_limits(Some((w_cap / 2).max(2_000)));
+                            let (w_ok, _, _) =
+                                self.dd_solver.can_make_full(&dd, target_total_ns);
+                            if !self.dd_solver.aborted() && !w_ok {
+                                return (false, None);
+                            }
+                        }
                     }
                 }
             }
@@ -870,79 +933,9 @@ impl Solver {
             // `hint_tt` while still guiding move ordering during this `can_make` search!
             let mut dd_pv_tx: Option<(usize, usize)> = None;
             if let (Some(dd0), Some(w_mv)) = (witnesses.first().copied(), root_w_mv) {
-                let tx = self.begin_hint_tx();
-                dd_pv_tx = Some(tx);
-                if state.current_player().is_declarer_side()
-                    && self.probe_strategy_hint(state, ctx.trump).is_none()
-                    && state.apply_move(ctx, w_mv).is_some()
-                {
-                    self.record_strategy_hint(state, ctx.trump, w_mv);
-                }
-                // Walk up to 12 plies (3 tricks) of witness 0's DD PV via cheap TT lookups.
-                let mut cur_st = *state;
-                let mut cur_dd = dd0;
-                let mut next_mv = Some(w_mv);
-                for ply in 0..12 {
-                    let mv = if ply == 0 {
-                        next_mv.take()
-                    } else if cur_st.current_player().is_declarer_side() {
-                        self.dd_solver.reset_search_limits(Some(500));
-                        let (p_ok, p_mv, _) =
-                            self.dd_solver.can_make_full(&cur_dd, target_total_ns);
-                        if self.dd_solver.aborted() || !p_ok {
-                            break;
-                        }
-                        p_mv
-                    } else {
-                        let mut def_buf = MoveBuf::new();
-                        cur_st.legal_moves_equiv_buf(ctx, &mut def_buf);
-                        (&*def_buf)
-                            .iter()
-                            .copied()
-                            .find(|&c| cur_dd.apply_move(c).is_some())
-                    };
-                    let Some(c) = mv else {
-                        break;
-                    };
-                    let Some(nst) = cur_st.apply_move(ctx, c) else {
-                        break;
-                    };
-                    let Some(ndd) = cur_dd.apply_move(c) else {
-                        break;
-                    };
-                    if cur_st.current_player().is_declarer_side()
-                        && self.probe_strategy_hint(&cur_st, ctx.trump).is_none()
-                    {
-                        // Canonicalize non-beating follow-suit cards and 4th-hand winners in the
-                        // speculative DD PV to the cheapest equivalent play so DD witness ordering
-                        // never biases `can_make` toward gratuitous honor dumps under higher cards.
-                        let mut hint_c = c;
-                        if cur_st.trick_len > 0 {
-                            let led = cur_st.trick_cards[0].suit();
-                            if c.suit() == led {
-                                let (win_p, best_c) = current_trick_best(&cur_st, ctx.trump);
-                                let partner_wins = win_p == cur_st.current_player().partner();
-                                let hand_s =
-                                    cur_st.ns_cards[cur_st.current_player().ns_index()][led.index()];
-                                let beats = card_beats(c, best_c, led, ctx.trump);
-                                if !beats || (cur_st.trick_len == 3 && partner_wins) {
-                                    hint_c = Card::new(led, hand_s.trailing_zeros() as u8);
-                                } else if cur_st.trick_len == 3 && beats && !partner_wins {
-                                    let higher = if Some(led) == ctx.trump || Some(best_c.suit()) != ctx.trump {
-                                        hand_s & !((1u16 << (best_c.rank() + 1)) - 1)
-                                    } else {
-                                        0
-                                    };
-                                    if higher != 0 {
-                                        hint_c = Card::new(led, higher.trailing_zeros() as u8);
-                                    }
-                                }
-                            }
-                        }
-                        self.record_strategy_hint(&cur_st, ctx.trump, hint_c);
-                    }
-                    cur_st = nst;
-                    cur_dd = ndd;
+                if state.current_player().is_declarer_side() {
+                    dd_pv_tx = Some(self.begin_hint_tx());
+                    self.seed_dd_pv_walk(*state, dd0, Some(w_mv), 12, 500, ctx, target_total_ns);
                 }
             }
 
@@ -1089,6 +1082,107 @@ impl Solver {
         self.pending_hints.clear();
         let legal_mv = mv.filter(|&c| state.apply_move(ctx, c).is_some());
         (ok, legal_mv)
+    }
+
+    /// Walks up to `max_plies` of concrete witness `cur_dd`'s double-dummy PV from `cur_st`,
+    /// recording canonicalized declarer hints into the active speculative `hint_tt` transaction
+    /// (always rolled back before `can_make` returns or commits proven SD hints).
+    fn seed_dd_pv_walk(
+        &mut self,
+        mut cur_st: State,
+        mut cur_dd: DdState,
+        mut first_mv: Option<Card>,
+        max_plies: usize,
+        first_decl_cap: u64,
+        ctx: &RootContext,
+        target_total_ns: u8,
+    ) {
+        let mut decl_seen = false;
+        for ply in 0..max_plies {
+            let is_decl = cur_st.current_player().is_declarer_side();
+            let mv = if ply == 0 && first_mv.is_some() {
+                first_mv.take()
+            } else if is_decl {
+                let cap = if !decl_seen { first_decl_cap } else { 500 };
+                self.dd_solver.reset_search_limits(Some(cap));
+                let (p_ok, p_mv, _) = self.dd_solver.can_make_full(&cur_dd, target_total_ns);
+                if self.dd_solver.aborted() || !p_ok {
+                    break;
+                }
+                p_mv
+            } else {
+                let mut def_buf = MoveBuf::new();
+                cur_st.legal_moves_equiv_buf(ctx, &mut def_buf);
+                (&*def_buf)
+                    .iter()
+                    .copied()
+                    .find(|&c| cur_dd.apply_move(c).is_some())
+            };
+            let Some(c) = mv else {
+                break;
+            };
+            let (Some(mut nst), Some(mut ndd)) =
+                (cur_st.apply_move(ctx, c), cur_dd.apply_move(c))
+            else {
+                break;
+            };
+            if is_decl {
+                decl_seen = true;
+                if let Some(existing) = self.probe_strategy_hint(&cur_st, ctx.trump) {
+                    // Follow an already-seeded primary hint when crossing onto a secondary
+                    // (e.g. conditional) witness walk so downstream public keys stay aligned.
+                    if existing != c {
+                        if let (Some(est), Some(edd)) =
+                            (cur_st.apply_move(ctx, existing), cur_dd.apply_move(existing))
+                        {
+                            nst = est;
+                            ndd = edd;
+                        }
+                    }
+                } else {
+                    // Canonicalize non-beating follow-suit cards and 4th-hand winners in the
+                    // speculative DD PV to the cheapest equivalent play so DD witness ordering
+                    // never biases `can_make` toward gratuitous honor dumps under higher cards.
+                    let mut hint_c = c;
+                    let mut cheap_duck = false;
+                    if cur_st.trick_len > 0 {
+                        let led = cur_st.trick_cards[0].suit();
+                        if c.suit() == led {
+                            let (win_p, best_c) = current_trick_best(&cur_st, ctx.trump);
+                            let partner_wins = win_p == cur_st.current_player().partner();
+                            let hand_s =
+                                cur_st.ns_cards[cur_st.current_player().ns_index()][led.index()];
+                            let beats = card_beats(c, best_c, led, ctx.trump);
+                            if !beats || (cur_st.trick_len == 3 && partner_wins) {
+                                hint_c = Card::new(led, hand_s.trailing_zeros() as u8);
+                                cheap_duck = true;
+                            } else if cur_st.trick_len == 3 && beats && !partner_wins {
+                                let higher =
+                                    if Some(led) == ctx.trump || Some(best_c.suit()) != ctx.trump {
+                                        hand_s & !((1u16 << (best_c.rank() + 1)) - 1)
+                                    } else {
+                                        0
+                                    };
+                                if higher != 0 {
+                                    hint_c = Card::new(led, higher.trailing_zeros() as u8);
+                                }
+                            }
+                        }
+                    }
+                    self.record_strategy_hint(&cur_st, ctx.trump, hint_c);
+                    if cheap_duck && hint_c != c {
+                        if let (Some(hst), Some(hdd)) =
+                            (cur_st.apply_move(ctx, hint_c), cur_dd.apply_move(hint_c))
+                        {
+                            nst = hst;
+                            ndd = hdd;
+                        }
+                    }
+                }
+            }
+            cur_st = nst;
+            cur_dd = ndd;
+        }
     }
 
     /// Fast 100%-sound fixed-strategy verifier: restricts declarer to the proven winning move
@@ -1546,21 +1640,41 @@ impl Solver {
                         }
                     }
                     let next = state.apply_declarer_card_unchecked(ctx, c);
-                    // On shallow 2-branch native unions, check a concrete witness in each branch
-                    // (~0.03ms via DD TT) on the first pass so any declarer play losing either
-                    // branch is pruned immediately.
-                    if first_pass
-                        && shallow_cond_dd
-                        && next.has_cond()
-                        && next.tricks_ns < target_total_ns
-                    {
+                    // Exact concrete-witness pruning at shallow declarer OR-nodes:
+                    // - First pass on 2-branch conditional unions (`has_cond()`): prunes moves
+                    //   that fail double-dummy on either branch before symbolic search.
+                    // - Escalated iterative-deepening passes (`slice == 8_192` or `65_536`) on any
+                    //   unresolved floating state (`rem >= 6`): tests opposite-polarity concrete
+                    //   witnesses (low-to-East and high-to-East, plus conditional branch) before
+                    //   committing 8K..500K+ symbolic nodes to a losing tempo play or one-sided
+                    //   unpinned finesse.
+                    let cond_dd_now = first_pass && shallow_cond_dd && next.has_cond();
+                    let dual_dd_now = !first_pass
+                        && use_id
+                        && !self.follow_hints_only
+                        && !state.has_cond()
+                        && rem >= 6
+                        && ((mi > 0 && slice == 16_384) || (mi == 0 && slice == 65_536))
+                        && next.floating != [0; 4];
+                    if (cond_dd_now || dual_dd_now) && next.tricks_ns < target_total_ns {
+                        let max_dd = if dual_dd_now { 12_000 } else { 8_000 };
                         let dd_cap = saved_limit
-                            .map(|m| (m.saturating_sub(self.nodes) / 4).min(8_000))
-                            .unwrap_or(8_000);
+                            .map(|m| (m.saturating_sub(self.nodes) / 4).min(max_dd))
+                            .unwrap_or(max_dd);
                         if dd_cap >= 512 {
-                            let (dead, used) =
-                                self.dd_witness_fails(&next, ctx, target_total_ns, dd_cap);
-                            self.nodes = self.nodes.saturating_add(used);
+                            let (dead, used) = self.dd_witness_fails_inner(
+                                &next,
+                                ctx,
+                                target_total_ns,
+                                dd_cap,
+                                dual_dd_now,
+                            );
+                            let charge = if dual_dd_now {
+                                (used / 8).max(1)
+                            } else {
+                                used
+                            };
+                            self.nodes = self.nodes.saturating_add(charge);
                             if let Some(limit) = saved_limit {
                                 if self.nodes > limit {
                                     self.config.max_nodes = saved_limit;
@@ -2959,5 +3073,104 @@ mod tests {
         }
         assert!(verify_all_falsecards(&solver, &b1, root2.valid_shapes, &ctx2, 4));
         assert!(verify_all_falsecards(&solver, &b2, root2.valid_shapes, &ctx2, 4));
+    }
+
+    #[test]
+    fn dual_polarity_witness_pruning_soundness_6card() {
+        // Exercises `rem >= 6` dual-polarity root & shallow OR-node DD-witness pruning across
+        // declarer-lead and mid-trick defender-turn roots vs `use_quick_tricks: false`.
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            rng ^= rng << 7;
+            rng ^= rng >> 9;
+            rng
+        };
+        let mut fast = Solver::new(SolveConfig {
+            tt_mb: 2,
+            use_quick_tricks: true,
+            ..SolveConfig::default()
+        });
+        let mut exact = Solver::new(SolveConfig {
+            tt_mb: 2,
+            use_quick_tricks: false,
+            ..SolveConfig::default()
+        });
+        for idx in 0..24u64 {
+            let mut deck: [u8; 24] = core::array::from_fn(|i| {
+                let s = (i / 6) as u8;
+                let r = (7 + (i % 6)) as u8;
+                s * 13 + r
+            });
+            for i in (1..24).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                deck.swap(i, j);
+            }
+            let mut hands = [[0u16; 4]; 3];
+            for (k, &cid) in deck.iter().enumerate() {
+                let h = if k < 6 { 0 } else if k < 12 { 1 } else { 2 };
+                hands[h][(cid / 13) as usize] |= 1u16 << (cid % 13);
+            }
+            let mut pe = [0u16; 4];
+            let mut pw = [0u16; 4];
+            for s in 0..4 {
+                if hands[2][s] != 0 && (next_u64() & 3) == 0 {
+                    let b = 1u16 << (15 - hands[2][s].leading_zeros() as u8);
+                    if (next_u64() & 1) == 0 {
+                        pe[s] |= b;
+                    } else {
+                        pw[s] |= b;
+                    }
+                }
+            }
+            let trump = match idx % 3 {
+                0 => None,
+                1 => Some(Suit::Spades),
+                _ => Some(Suit::Hearts),
+            };
+            let lead = if idx % 2 == 0 { Player::North } else { Player::West };
+            let (ctx, mut st) = RootContext::build(&DealProblem {
+                north: hands[0],
+                south: hands[1],
+                opp_cards: hands[2],
+                trump,
+                lead,
+                pinned_east: pe,
+                pinned_west: pw,
+                allowed_east_shapes: None,
+            })
+            .unwrap();
+            let sidx = st.valid_shapes.iter_ones().next().unwrap();
+            if idx % 4 >= 2 {
+                let mut one = crate::types::ShapeSet::EMPTY;
+                one.set(sidx);
+                st.valid_shapes = one;
+                st.propagate_forced_pins(&ctx);
+            }
+            for hi in [false, true] {
+                let (eh, wh) = st.extract_witness_for_shape_polarity(&ctx, sidx, hi).unwrap();
+                let sh = ctx.shapes[sidx];
+                for s in 0..4 {
+                    assert_eq!(eh[s] & wh[s], 0);
+                    assert_eq!(eh[s] | wh[s], st.pinned_e[s] | st.pinned_w[s] | st.floating[s]);
+                    assert_eq!(eh[s] & st.pinned_e[s], st.pinned_e[s]);
+                    assert_eq!(wh[s] & st.pinned_w[s], st.pinned_w[s]);
+                    assert_eq!(eh[s].count_ones() as u8, sh[s]);
+                }
+            }
+            // On West-lead cases, advance 2 plies to test defender-turn (`trick_len == 2`) entry.
+            if lead == Player::West {
+                for _ in 0..2 {
+                    let mut mvs = Vec::new();
+                    st.legal_moves_equiv(&ctx, &mut mvs);
+                    st = st.apply_move(&ctx, mvs[0]).unwrap();
+                }
+            }
+            let tgt = (2 + (idx % 4)) as u8;
+            fast.clear();
+            exact.clear();
+            let (f_ok, _) = fast.can_make(&st, &ctx, tgt);
+            let (e_ok, _) = exact.can_make(&st, &ctx, tgt);
+            assert_eq!(f_ok, e_ok, "mismatch on 6-card case {idx} (tgt={tgt})");
+        }
     }
 }
