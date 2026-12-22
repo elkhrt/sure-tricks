@@ -244,6 +244,30 @@ impl ShapeSet {
         (self.0[0] | self.0[1] | self.0[2] | self.0[3] | self.0[4]) == 0
     }
 
+    /// If `self` has exactly one set bit, returns its shape index in O(1) (5-word register scan).
+    #[inline(always)]
+    pub const fn single_index(&self) -> Option<usize> {
+        let mut word = 0u64;
+        let mut base = 0usize;
+        let mut i = 0usize;
+        while i < 5 {
+            let w = self.0[i];
+            if w != 0 {
+                if word != 0 {
+                    return None;
+                }
+                word = w;
+                base = i << 6;
+            }
+            i += 1;
+        }
+        if word != 0 && (word & word.wrapping_sub(1)) == 0 {
+            Some(base + word.trailing_zeros() as usize)
+        } else {
+            None
+        }
+    }
+
     #[inline(always)]
     pub const fn is_disjoint(&self, other: &Self) -> bool {
         ((self.0[0] & other.0[0])

@@ -1,0 +1,4 @@
+# Baseline WebAssembly SIMD128 (supported in Chrome/Edge 91+, Firefox 89+, Safari/iOS 16.4+, Node 16.4+):
+# vectorizes 320-bit ShapeSet set operations, 256-bit partition-TT rel_owners checks, and suit masks.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

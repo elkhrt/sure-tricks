@@ -10795,7 +10795,7 @@ pub(crate) fn public_hull_quick_tricks_makes(
     pub_st.floating = opp;
     pub_st.valid_shapes = pub_shapes;
     if is_decl {
-        crate::quick_tricks::quick_tricks_ns_with_cutoff(&pub_st, ctx, need_rem).0 >= need_rem
+        crate::quick_tricks::quick_tricks_ns_makes(&pub_st, ctx, need_rem).is_some()
     } else {
         crate::quick_tricks::ns_stop_cashout_with_ranks(&pub_st, ctx, need_rem).is_some()
     }
@@ -11897,9 +11897,7 @@ fn can_make_union_inner(
                 return Some(false);
             }
             let hull = union_hull();
-            let (qt, _) =
-                crate::quick_tricks::quick_tricks_ns_with_cutoff(&hull, ctx, need_rem);
-            if qt >= need_rem {
+            if crate::quick_tricks::quick_tricks_ns_makes(&hull, ctx, need_rem).is_some() {
                 if let Some(key) = memo_key {
                     solver.store_union_cache(key, true, None);
                 }
@@ -11919,9 +11917,7 @@ fn can_make_union_inner(
         } else {
             let need_ew = rem - need_rem + 1;
             for st in states {
-                let (qt, _) =
-                    crate::quick_tricks::quick_tricks_ew_with_cutoff(st, ctx, need_ew);
-                if qt >= need_ew {
+                if crate::quick_tricks::quick_tricks_ew_makes(st, ctx, need_ew).is_some() {
                     if let Some(key) = memo_key {
                         solver.store_union_cache(key, false, None);
                     }

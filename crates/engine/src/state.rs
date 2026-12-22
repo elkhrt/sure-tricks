@@ -646,6 +646,28 @@ impl State {
     /// valid shapes across active branches force that suit's floating cards to one defender
     /// (keeping single-branch shape-forced spot cards floating so equivalence collapsing applies).
     pub fn propagate_forced_pins(&mut self, ctx: &RootContext) {
+        if !self.has_cond() {
+            if let Some(si) = self.valid_shapes.single_index() {
+                let sh = ctx.shapes[si];
+                for s in 0..4 {
+                    let fl = self.floating[s];
+                    if fl == 0 {
+                        continue;
+                    }
+                    let e_sh = sh[s];
+                    if self.played_e[s] + self.pinned_e[s].count_ones() as u8 >= e_sh {
+                        self.pinned_w[s] |= fl;
+                        self.floating[s] = 0;
+                    } else if self.played_w[s] + self.pinned_w[s].count_ones() as u8
+                        >= ctx.opp_counts[s] - e_sh
+                    {
+                        self.pinned_e[s] |= fl;
+                        self.floating[s] = 0;
+                    }
+                }
+                return;
+            }
+        }
         let mut all_shapes = if self.has_cond() {
             self.valid_shapes.or(self.cond_shapes)
         } else {
@@ -855,23 +877,37 @@ impl State {
                         next.propagate_forced_pins(ctx);
                     }
                 } else if in_floating {
-                    let min_e =
-                        (next.played_e[s] + next.pinned_e[s].count_ones() as u8) as usize;
-                    if min_e > 13 {
-                        return None;
-                    }
-                    let prev_vs = next.valid_shapes;
-                    next.valid_shapes = prev_vs.and(ctx.mask_ge[s][min_e]);
-                    if next.valid_shapes.is_empty() {
-                        return None;
-                    }
-                    if showed_out || next.valid_shapes != prev_vs {
-                        next.propagate_forced_pins(ctx);
-                    } else if next.floating[s] != 0
-                        && (min_e + 1 > 13 || prev_vs.is_disjoint(&ctx.mask_ge[s][min_e + 1]))
-                    {
-                        next.pinned_w[s] |= next.floating[s];
-                        next.floating[s] = 0;
+                    if let Some(si) = next.valid_shapes.single_index() {
+                        let e_sh = ctx.shapes[si][s];
+                        let min_e = next.played_e[s] + next.pinned_e[s].count_ones() as u8;
+                        if min_e > e_sh {
+                            return None;
+                        }
+                        if showed_out {
+                            next.propagate_forced_pins(ctx);
+                        } else if next.floating[s] != 0 && min_e == e_sh {
+                            next.pinned_w[s] |= next.floating[s];
+                            next.floating[s] = 0;
+                        }
+                    } else {
+                        let min_e =
+                            (next.played_e[s] + next.pinned_e[s].count_ones() as u8) as usize;
+                        if min_e > 13 {
+                            return None;
+                        }
+                        let prev_vs = next.valid_shapes;
+                        next.valid_shapes = prev_vs.and(ctx.mask_ge[s][min_e]);
+                        if next.valid_shapes.is_empty() {
+                            return None;
+                        }
+                        if showed_out || next.valid_shapes != prev_vs {
+                            next.propagate_forced_pins(ctx);
+                        } else if next.floating[s] != 0
+                            && (min_e + 1 > 13 || prev_vs.is_disjoint(&ctx.mask_ge[s][min_e + 1]))
+                        {
+                            next.pinned_w[s] |= next.floating[s];
+                            next.floating[s] = 0;
+                        }
                     }
                 } else {
                     if next.valid_shapes.is_empty() {
@@ -995,23 +1031,37 @@ impl State {
                         next.propagate_forced_pins(ctx);
                     }
                 } else if in_floating {
-                    let min_w = next.played_w[s] + next.pinned_w[s].count_ones() as u8;
-                    if min_w > ctx.opp_counts[s] {
-                        return None;
-                    }
-                    let max_e = (ctx.opp_counts[s] - min_w) as usize;
-                    let prev_vs = next.valid_shapes;
-                    next.valid_shapes = prev_vs.and(ctx.mask_le[s][max_e]);
-                    if next.valid_shapes.is_empty() {
-                        return None;
-                    }
-                    if showed_out || next.valid_shapes != prev_vs {
-                        next.propagate_forced_pins(ctx);
-                    } else if next.floating[s] != 0
-                        && (max_e == 0 || prev_vs.is_disjoint(&ctx.mask_le[s][max_e - 1]))
-                    {
-                        next.pinned_e[s] |= next.floating[s];
-                        next.floating[s] = 0;
+                    if let Some(si) = next.valid_shapes.single_index() {
+                        let w_sh = ctx.opp_counts[s] - ctx.shapes[si][s];
+                        let min_w = next.played_w[s] + next.pinned_w[s].count_ones() as u8;
+                        if min_w > w_sh {
+                            return None;
+                        }
+                        if showed_out {
+                            next.propagate_forced_pins(ctx);
+                        } else if next.floating[s] != 0 && min_w == w_sh {
+                            next.pinned_e[s] |= next.floating[s];
+                            next.floating[s] = 0;
+                        }
+                    } else {
+                        let min_w = next.played_w[s] + next.pinned_w[s].count_ones() as u8;
+                        if min_w > ctx.opp_counts[s] {
+                            return None;
+                        }
+                        let max_e = (ctx.opp_counts[s] - min_w) as usize;
+                        let prev_vs = next.valid_shapes;
+                        next.valid_shapes = prev_vs.and(ctx.mask_le[s][max_e]);
+                        if next.valid_shapes.is_empty() {
+                            return None;
+                        }
+                        if showed_out || next.valid_shapes != prev_vs {
+                            next.propagate_forced_pins(ctx);
+                        } else if next.floating[s] != 0
+                            && (max_e == 0 || prev_vs.is_disjoint(&ctx.mask_le[s][max_e - 1]))
+                        {
+                            next.pinned_e[s] |= next.floating[s];
+                            next.floating[s] = 0;
+                        }
                     }
                 } else {
                     if next.valid_shapes.is_empty() {
@@ -1443,6 +1493,14 @@ impl State {
         s: usize,
         shapes: &ShapeSet,
     ) -> bool {
+        if let Some(si) = shapes.single_index() {
+            return if player == Player::East {
+                ctx.shapes[si][s] > self.played_e[s] + self.pinned_e[s].count_ones() as u8
+            } else {
+                ctx.opp_counts[s] - ctx.shapes[si][s]
+                    > self.played_w[s] + self.pinned_w[s].count_ones() as u8
+            };
+        }
         if player == Player::East {
             let min_e = (self.played_e[s] + self.pinned_e[s].count_ones() as u8 + 1) as usize;
             min_e <= 13 && !shapes.is_disjoint(&ctx.mask_ge[s][min_e])
@@ -1455,10 +1513,19 @@ impl State {
 
     #[inline]
     fn defender_can_show_out(&self, ctx: &RootContext, player: Player, led_suit: usize) -> bool {
-        let mask = &self.show_out_mask(ctx, player, led_suit);
         if !self.has_cond() {
-            return !self.valid_shapes.is_disjoint(mask);
+            if let Some(si) = self.valid_shapes.single_index() {
+                return if player == Player::East {
+                    ctx.shapes[si][led_suit] == self.played_e[led_suit]
+                } else {
+                    ctx.opp_counts[led_suit] - ctx.shapes[si][led_suit] == self.played_w[led_suit]
+                };
+            }
+            return !self
+                .valid_shapes
+                .is_disjoint(&self.show_out_mask(ctx, player, led_suit));
         }
+        let mask = &self.show_out_mask(ctx, player, led_suit);
         let (b1_pin, b2_pin) = if player == Player::East {
             (self.alt_e[led_suit], self.cond_e[led_suit])
         } else {

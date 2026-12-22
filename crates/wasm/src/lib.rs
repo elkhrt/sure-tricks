@@ -1255,17 +1255,17 @@ fn solve_max_prob_inner(
     let cfg = SymbolicSuitPlayConfig {
         root_sure_tricks_budget: Some(if is_large { 600_000 } else { 400_000 }),
         max_splits: req.max_splits.unwrap_or(if cards_left >= 10 { 192 } else { 256 }),
-        dd_win_node_budget: if cards_left >= 10 { 1_000_000 } else { 400_000 },
-        dd_dead_node_budget: if cards_left >= 10 { 350_000 } else { 200_000 },
+        dd_win_node_budget: if cards_left >= 10 { 500_000 } else { 400_000 },
+        dd_dead_node_budget: 80_000,
         dd_time_budget: None,
         flatten_time_budget: None,
         max_regions: None,
-        dp_leaf_node_budget: 250_000,
+        dp_leaf_node_budget: 150_000,
         dp_node_budget: if is_large { 6_000_000 } else { 6_000_000 },
         dp_time_budget: None,
         max_front_size: 24,
         max_dp_tricks: if cards_left <= 8 { u8::MAX } else { 0 },
-        tt_mb: 16,
+        tt_mb: 32,
     };
 
     // Canonicalize the first lead of each line to the highest touching equivalent card in the

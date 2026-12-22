@@ -566,27 +566,30 @@ impl TranspositionTable {
             if slot.epoch != epoch || slot.bucket_key != bucket_key {
                 continue;
             }
+            let lo = slot.lower();
+            let hi = slot.upper();
+            if lo < need_rem && hi >= need_rem && best_move.is_some() {
+                continue;
+            }
             if !rel_owners_match(cur_rel_owners, &slot.rel_owners, &slot.rel_k) {
                 continue;
             }
             let bc = slot.best_card();
-            if slot.lower() >= need_rem {
+            if lo >= need_rem {
                 self.hits += 1;
                 return TTProbeResult {
                     cutoff: Some((true, bc, slot.rel_k)),
                     best_move: bc,
                 };
             }
-            if slot.upper() < need_rem {
+            if hi < need_rem {
                 self.hits += 1;
                 return TTProbeResult {
                     cutoff: Some((false, bc, slot.rel_k)),
                     best_move: bc,
                 };
             }
-            if best_move.is_none() {
-                best_move = bc;
-            }
+            best_move = bc;
         }
 
         TTProbeResult {

@@ -16,6 +16,47 @@ pub fn quick_tricks_ns_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
     quick_tricks_ns_with_cutoff(state, ctx, 13)
 }
 
+/// Fast zero-window wrapper around `quick_tricks_ns_with_cutoff(state, ctx, need_rem)`:
+/// returns `Some(min_rank)` iff N/S can cash at least `need_rem` immediate quick tricks.
+#[inline]
+pub(crate) fn quick_tricks_ns_makes(
+    state: &State,
+    ctx: &RootContext,
+    need_rem: u8,
+) -> Option<[u8; 4]> {
+    if state.trick_len != 0 || !state.lead.is_declarer_side() || state.valid_shapes.is_empty() {
+        return None;
+    }
+    if need_rem == 0 {
+        return Some([13; 4]);
+    }
+    let rem = ctx.cards_per_hand.saturating_sub(state.tricks_played);
+    if rem == 0 || need_rem > rem {
+        return None;
+    }
+    // Tight O(1) suit-master ceiling (identical across conditional branches since `opp[s]` is
+    // invariant): N/S needs at least one leader card in a master suit and `sum max(|N|,|S|) >= need_rem`.
+    let li = state.lead.ns_index();
+    let lh = state.ns_cards[li];
+    let ph = state.ns_cards[1 - li];
+    let mut any_master = false;
+    let mut ceil = 0u8;
+    for s in 0..4 {
+        let o = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
+        let l_s = lh[s];
+        let p_s = ph[s];
+        if (l_s | p_s) > o {
+            any_master |= l_s != 0;
+            ceil += (l_s.count_ones() as u8).max(p_s.count_ones() as u8);
+        }
+    }
+    if !any_master || ceil < need_rem {
+        return None;
+    }
+    let (qt, mr) = quick_tricks_ns_with_cutoff(state, ctx, need_rem);
+    (qt >= need_rem).then_some(mr)
+}
+
 /// Like `quick_tricks_ns_with_ranks`, stopping as soon as at least `cutoff` NS quick tricks are
 /// proven (100% sound for zero-window proof when `cutoff = need_rem`).
 pub(crate) fn quick_tricks_ns_with_cutoff(
@@ -69,8 +110,7 @@ pub(crate) fn quick_tricks_ns_with_cutoff(
         return (0, [13; 4]);
     }
 
-    let safe_rounds = compute_ns_safe_rounds(state, ctx, &opp);
-    let max_opp_len = compute_max_opp_len(state, ctx, &opp);
+    let (safe_rounds, max_opp_len) = compute_ns_safe_and_max_opp(state, ctx, &opp);
 
     // Option 1: Leader cashes top winners (and length winners when opp voided) without transferring lead.
     let (mut best, mut best_mr) = cash_leader_only(
@@ -1448,6 +1488,67 @@ pub fn quick_tricks_ew_with_ranks(state: &State, ctx: &RootContext) -> (u8, [u8;
     quick_tricks_ew_with_cutoff(state, ctx, 13)
 }
 
+/// Fast zero-window wrapper around `quick_tricks_ew_with_cutoff(state, ctx, need_ew)`:
+/// returns `Some(min_rank)` iff E/W can take at least `need_ew` immediate quick tricks.
+#[inline]
+pub(crate) fn quick_tricks_ew_makes(
+    state: &State,
+    ctx: &RootContext,
+    need_ew: u8,
+) -> Option<[u8; 4]> {
+    if state.trick_len != 0 || !state.lead.is_defender() || state.valid_shapes.is_empty() {
+        return None;
+    }
+    if need_ew == 0 {
+        return Some([13; 4]);
+    }
+    let rem = ctx.cards_per_hand.saturating_sub(state.tricks_played);
+    if rem == 0 || need_ew > rem {
+        return None;
+    }
+    // Tight O(1) ceiling (invariant across conditional branches): in non-trump suits E/W only wins
+    // cashers when `opp_s > ns_s` (and no declarer hand with trumps is void in `s`), while all
+    // trump cashers and side-suit ruffs consume cards from `opp[ti]`.
+    let mut ceil = 0u8;
+    match ctx.trump {
+        None => {
+            for s in 0..4 {
+                let o = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
+                if o > (state.ns_cards[0][s] | state.ns_cards[1][s]) {
+                    ceil += o.count_ones() as u8;
+                }
+            }
+        }
+        Some(t) => {
+            let ti = t.index();
+            let o_t = state.pinned_e[ti] | state.pinned_w[ti] | state.floating[ti];
+            ceil += o_t.count_ones() as u8;
+            let can_draw_ns_t = o_t > (state.ns_cards[0][ti] | state.ns_cards[1][ti]);
+            let n_t = !can_draw_ns_t && state.ns_cards[0][ti] != 0;
+            let s_t = !can_draw_ns_t && state.ns_cards[1][ti] != 0;
+            for s in 0..4 {
+                if s == ti {
+                    continue;
+                }
+                let n_s = state.ns_cards[0][s];
+                let s_s = state.ns_cards[1][s];
+                if (n_t && n_s == 0) || (s_t && s_s == 0) {
+                    continue;
+                }
+                let o = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
+                if o > (n_s | s_s) {
+                    ceil += o.count_ones() as u8;
+                }
+            }
+        }
+    }
+    if ceil < need_ew {
+        return None;
+    }
+    let (qt, mr) = quick_tricks_ew_with_cutoff(state, ctx, need_ew);
+    (qt >= need_ew).then_some(mr)
+}
+
 /// Like `quick_tricks_ew_with_ranks`, stopping as soon as at least `cutoff` EW quick tricks are
 /// proven (100% sound for zero-window refutation when `cutoff = rem - need_rem + 1`).
 pub(crate) fn quick_tricks_ew_with_cutoff(
@@ -1501,6 +1602,10 @@ pub(crate) fn quick_tricks_ew_with_cutoff(
 /// across all active shapes in `state.valid_shapes`.
 #[inline]
 fn east_orig_range(state: &State, ctx: &RootContext, s: usize) -> (u8, u8) {
+    if let Some(si) = state.valid_shapes.single_index() {
+        let k = ctx.shapes[si][s];
+        return (k, k);
+    }
     let lo_bound = state.played_e[s] as usize;
     let hi_bound = (ctx.opp_counts[s] - state.played_w[s]) as usize;
 
@@ -1523,48 +1628,92 @@ fn east_orig_range(state: &State, ctx: &RootContext, s: usize) -> (u8, u8) {
     (min_e as u8, max_e as u8)
 }
 
-/// For each suit `s`, computes how many rounds N/S can lead `s` before either defender
-/// who could hold a trump might be able to ruff.
-fn compute_ns_safe_rounds(state: &State, ctx: &RootContext, opp: &[SuitMask; 4]) -> [u8; 4] {
-    let Some(trump) = ctx.trump else {
-        return [13; 4];
+/// Fused single-pass computation of `(safe_rounds, max_opp_len)` for `quick_tricks_ns_with_cutoff`,
+/// querying `east_orig_range` at most once per suit.
+fn compute_ns_safe_and_max_opp(
+    state: &State,
+    ctx: &RootContext,
+    opp: &[SuitMask; 4],
+) -> ([u8; 4], [u8; 4]) {
+    let single_shape = state.valid_shapes.single_index().map(|si| ctx.shapes[si]);
+    let (ti_opt, e_has_trump, w_has_trump) = match ctx.trump {
+        None => (None, false, false),
+        Some(trump) => {
+            let ti = trump.index();
+            if opp[ti] == 0 {
+                (Some(ti), false, false)
+            } else if let Some(sh) = single_shape {
+                let et = sh[ti] > state.played_e[ti];
+                let wt = ctx.opp_counts[ti] - sh[ti] > state.played_w[ti];
+                (Some(ti), et, wt)
+            } else {
+                let pe_t = state.played_e[ti] as usize;
+                let et = pe_t < 13 && !state.valid_shapes.is_disjoint(&ctx.mask_ge[ti][pe_t + 1]);
+                let wt = ctx.opp_counts[ti]
+                    .checked_sub(state.played_w[ti] + 1)
+                    .is_some_and(|max_e| {
+                        !state.valid_shapes.is_disjoint(&ctx.mask_le[ti][max_e as usize])
+                    });
+                (Some(ti), et, wt)
+            }
+        }
     };
-    let ti = trump.index();
-    if opp[ti] == 0 {
-        return [13; 4];
-    }
-
-    let pe_t = state.played_e[ti] as usize;
-    let e_has_trump = pe_t < 13 && !state.valid_shapes.is_disjoint(&ctx.mask_ge[ti][pe_t + 1]);
-    let w_has_trump = ctx.opp_counts[ti]
-        .checked_sub(state.played_w[ti] + 1)
-        .is_some_and(|max_e| !state.valid_shapes.is_disjoint(&ctx.mask_le[ti][max_e as usize]));
-    if !e_has_trump && !w_has_trump {
-        return [13; 4];
-    }
+    let check_ruff = e_has_trump || w_has_trump;
 
     let mut safe = [13u8; 4];
+    let mut max_opp = [0u8; 4];
     for s in 0..4 {
-        if s == ti {
-            continue;
-        }
-        // `safe[s]` only bounds N/S top cashers in suit `s`; skip shape scans if N/S lacks the master.
-        let ns_s = state.ns_cards[0][s] | state.ns_cards[1][s];
-        if ns_s == 0 || (opp[s] != 0 && top_rank(ns_s) <= top_rank(opp[s])) {
+        let opp_s = opp[s];
+        let n_s = state.ns_cards[0][s];
+        let s_s = state.ns_cards[1][s];
+        let ns_s = n_s | s_s;
+        let ns_master = ns_s > opp_s;
+
+        let need_safe = check_ruff && Some(s) != ti_opt && if !ns_master {
             safe[s] = 0;
+            false
+        } else {
+            true
+        };
+        let need_max = if opp_s == 0 {
+            false
+        } else if (opp_s & (opp_s - 1)) == 0 {
+            max_opp[s] = 1;
+            false
+        } else if !ns_master
+            || ((n_s & n_s.wrapping_sub(1)) == 0 && (s_s & s_s.wrapping_sub(1)) == 0)
+        {
+            max_opp[s] = 13;
+            false
+        } else {
+            true
+        };
+
+        if !need_safe && !need_max {
             continue;
         }
-        let (min_e, max_e) = east_orig_range(state, ctx, s);
-        let min_rem_e = min_e - state.played_e[s];
-        let min_rem_w = (ctx.opp_counts[s] - max_e) - state.played_w[s];
-        safe[s] = match (e_has_trump, w_has_trump) {
-            (true, true) => min_rem_e.min(min_rem_w),
-            (true, false) => min_rem_e,
-            (false, true) => min_rem_w,
-            (false, false) => 13,
+        let (min_e, max_e) = match single_shape {
+            Some(sh) => (sh[s], sh[s]),
+            None => east_orig_range(state, ctx, s),
         };
+        if need_safe {
+            let min_rem_e = min_e - state.played_e[s];
+            let min_rem_w = (ctx.opp_counts[s] - max_e) - state.played_w[s];
+            safe[s] = match (e_has_trump, w_has_trump) {
+                (true, true) => min_rem_e.min(min_rem_w),
+                (true, false) => min_rem_e,
+                (false, true) => min_rem_w,
+                (false, false) => 13,
+            };
+        }
+        if need_max {
+            let max_rem_e = max_e.saturating_sub(state.played_e[s]);
+            let max_rem_w =
+                (ctx.opp_counts[s].saturating_sub(min_e)).saturating_sub(state.played_w[s]);
+            max_opp[s] = max_rem_e.max(max_rem_w);
+        }
     }
-    safe
+    (safe, max_opp)
 }
 
 /// For each suit `s`, computes how many rounds E/W can lead `s` before either North or South
@@ -1634,37 +1783,6 @@ fn nth_top_rank(mut m: SuitMask, mut k: u8) -> u8 {
         k -= 1;
     }
     r
-}
-
-/// For each suit `s`, computes the maximum remaining length either defender can hold across all
-/// shapes in `state.valid_shapes` (short-circuiting suits where N/S cannot establish length tricks).
-fn compute_max_opp_len(state: &State, ctx: &RootContext, opp: &[SuitMask; 4]) -> [u8; 4] {
-    let mut out = [0u8; 4];
-    for s in 0..4 {
-        let opp_s = opp[s];
-        if opp_s == 0 {
-            continue;
-        }
-        if (opp_s & (opp_s - 1)) == 0 {
-            out[s] = 1;
-            continue;
-        }
-        let n_s = state.ns_cards[0][s];
-        let s_s = state.ns_cards[1][s];
-        let ns_s = n_s | s_s;
-        // `max_opp_len[s]` only matters when a hand has >= 2 cards including the master above `opp_s`.
-        if ((n_s & (n_s.wrapping_sub(1))) == 0 && (s_s & (s_s.wrapping_sub(1))) == 0)
-            || ns_s <= opp_s
-        {
-            out[s] = 13;
-            continue;
-        }
-        let (min_e, max_e) = east_orig_range(state, ctx, s);
-        let max_rem_e = max_e.saturating_sub(state.played_e[s]);
-        let max_rem_w = (ctx.opp_counts[s].saturating_sub(min_e)).saturating_sub(state.played_w[s]);
-        out[s] = max_rem_e.max(max_rem_w);
-    }
-    out
 }
 
 /// Sound lower bound on tricks `leader_hand` can cash directly while staying on lead,
@@ -3613,5 +3731,153 @@ mod tests {
         p_tb.allowed_east_shapes = Some(vec![[3, 1, 1, 2]]);
         let (ctx_tb, s_tb) = RootContext::build(&p_tb).unwrap();
         assert!(ew_stop_cashout_with_ranks(&s_tb, &ctx_tb, 4).is_some());
+    }
+
+    #[test]
+    fn fast_path_equivalence_single_index_rel_key_and_qt_makes() {
+        use crate::types::ShapeSet;
+
+        // 1. `ShapeSet::single_index` exactness across 0, 1, and 2 set bits in all 5 words.
+        assert_eq!(ShapeSet::EMPTY.single_index(), None);
+        for i in 0..320 {
+            let mut one = ShapeSet::EMPTY;
+            one.set(i);
+            assert_eq!(one.single_index(), Some(i));
+            for j in [0usize, 63, 64, 129, 255, 319] {
+                if j != i {
+                    let mut two = one;
+                    two.set(j);
+                    assert_eq!(two.single_index(), None);
+                }
+            }
+        }
+
+        // 2. `public_strategy_key` disjoint-range O(1) closed forms match the bit-scan reference.
+        let ref_rel = |ns_s: u16, opp_s: u16| -> u64 {
+            if opp_s == 0 {
+                return 0;
+            }
+            let mut m = ns_s | opp_s;
+            let mut bits = 0u64;
+            let mut pos = 0u32;
+            while m != 0 {
+                let low = m & m.wrapping_neg();
+                m ^= low;
+                bits |= u64::from((opp_s & low) != 0) << pos;
+                pos += 1;
+            }
+            bits | (1u64 << pos)
+        };
+        let fast_rel = |ns_s: u16, opp_s: u16| -> u64 {
+            if opp_s == 0 {
+                0
+            } else if ns_s == 0 {
+                (2u64 << opp_s.count_ones()) - 1
+            } else if opp_s < (ns_s & ns_s.wrapping_neg()) {
+                let ko = opp_s.count_ones();
+                let kn = ns_s.count_ones();
+                ((1u64 << ko) - 1) | (1u64 << (ko + kn))
+            } else if ns_s < (opp_s & opp_s.wrapping_neg()) {
+                let ko = opp_s.count_ones();
+                let kn = ns_s.count_ones();
+                ((2u64 << ko) - 1) << kn
+            } else {
+                ref_rel(ns_s, opp_s)
+            }
+        };
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..20_000 {
+            let a = (next_u64() as u16) & 0x1FFF;
+            let b = ((next_u64() as u16) & 0x1FFF) & !a;
+            let split = (next_u64() % 13) as u32;
+            let lo_m = (1u16 << split) - 1;
+            assert_eq!(fast_rel(a, b), ref_rel(a, b));
+            assert_eq!(fast_rel(a & !lo_m, b & lo_m), ref_rel(a & !lo_m, b & lo_m));
+            assert_eq!(fast_rel(a & lo_m, b & !lo_m), ref_rel(a & lo_m, b & !lo_m));
+        }
+
+        // 3. `quick_tricks_{ns,ew}_makes` exact equivalence against `quick_tricks_{ns,ew}_with_cutoff`
+        //    (including suit trump-draw + side-casher states and 2-branch conditional states).
+        let trumps = [None, Some(Suit::Spades), Some(Suit::Hearts)];
+        let leaders = [Player::North, Player::South, Player::East, Player::West];
+        for case in 0..600usize {
+            let k = (3 + (case % 5)) as usize;
+            let mut deck = [0u8; 52];
+            for (i, d) in deck.iter_mut().enumerate() {
+                *d = i as u8;
+            }
+            for i in (1..52).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                deck.swap(i, j);
+            }
+            let mut hands = [[0u16; 4]; 4];
+            for h in 0..4 {
+                for c in 0..k {
+                    let cd = deck[h * k + c];
+                    hands[h][(cd / 13) as usize] |= 1u16 << (cd % 13);
+                }
+            }
+            let mut opp = [0u16; 4];
+            let mut pe = [0u16; 4];
+            let mut pw = [0u16; 4];
+            for s in 0..4 {
+                opp[s] = hands[2][s] | hands[3][s];
+                if (next_u64() & 3) == 0 && hands[2][s] != 0 {
+                    pe[s] = 1u16 << top_rank(hands[2][s]);
+                }
+                if (next_u64() & 3) == 0 && hands[3][s] != 0 {
+                    pw[s] = 1u16 << top_rank(hands[3][s]);
+                }
+            }
+            let prob = crate::DealProblem {
+                north: hands[0],
+                south: hands[1],
+                opp_cards: opp,
+                trump: trumps[case % trumps.len()],
+                lead: leaders[case % leaders.len()],
+                pinned_east: pe,
+                pinned_west: pw,
+                allowed_east_shapes: if case % 3 == 0 {
+                    Some(vec![[
+                        hands[2][0].count_ones() as u8,
+                        hands[2][1].count_ones() as u8,
+                        hands[2][2].count_ones() as u8,
+                        hands[2][3].count_ones() as u8,
+                    ]])
+                } else {
+                    None
+                },
+            };
+            let (ctx, st) = RootContext::build(&prob).unwrap();
+            for need in 0..=(k as u8 + 1) {
+                if st.lead.is_declarer_side() {
+                    let got = quick_tricks_ns_makes(&st, &ctx, need);
+                    let exp = if need == 0 {
+                        true
+                    } else if need > k as u8 {
+                        false
+                    } else {
+                        quick_tricks_ns_with_cutoff(&st, &ctx, need).0 >= need
+                    };
+                    assert_eq!(got.is_some(), exp, "ns case={case} need={need}");
+                } else {
+                    let got = quick_tricks_ew_makes(&st, &ctx, need);
+                    let exp = if need == 0 {
+                        true
+                    } else if need > k as u8 {
+                        false
+                    } else {
+                        quick_tricks_ew_with_cutoff(&st, &ctx, need).0 >= need
+                    };
+                    assert_eq!(got.is_some(), exp, "ew case={case} need={need}");
+                }
+            }
+        }
     }
 }

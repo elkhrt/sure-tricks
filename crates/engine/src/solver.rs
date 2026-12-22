@@ -95,6 +95,16 @@ pub(crate) fn public_strategy_key(state: &State, trump: Option<Suit>) -> u64 {
             // All remaining cards in `s` belong to E/W: count alone determines the order type.
             let k = opp_s.count_ones();
             (2u64 << k) - 1
+        } else if opp_s < (ns_s & ns_s.wrapping_neg()) {
+            // All E/W cards strictly below all N/S cards: O(1) closed form (no bit loop).
+            let ko = opp_s.count_ones();
+            let kn = ns_s.count_ones();
+            ((1u64 << ko) - 1) | (1u64 << (ko + kn))
+        } else if ns_s < (opp_s & opp_s.wrapping_neg()) {
+            // All N/S cards strictly below all E/W cards: O(1) closed form (no bit loop).
+            let ko = opp_s.count_ones();
+            let kn = ns_s.count_ones();
+            ((2u64 << ko) - 1) << kn
         } else {
             let mut m = ns_s | opp_s;
             let mut bits = 0u64;
@@ -1408,9 +1418,9 @@ impl Solver {
 
             if self.config.use_quick_tricks && rem >= 2 {
                 if state.lead.is_declarer_side() {
-                    let (qt, mr) =
-                        quick_tricks::quick_tricks_ns_with_cutoff(state, ctx, need_rem);
-                    if qt >= need_rem {
+                    if let Some(mr) =
+                        quick_tricks::quick_tricks_ns_makes(state, ctx, need_rem)
+                    {
                         return (true, None, mr, false);
                     }
                     if rem >= 3 && need_rem < rem {
@@ -1427,9 +1437,9 @@ impl Solver {
                     }
                 } else {
                     let need_ew = rem - need_rem + 1;
-                    let (qt, mr) =
-                        quick_tricks::quick_tricks_ew_with_cutoff(state, ctx, need_ew);
-                    if qt >= need_ew {
+                    if let Some(mr) =
+                        quick_tricks::quick_tricks_ew_makes(state, ctx, need_ew)
+                    {
                         return (false, None, mr, false);
                     }
                     if rem >= 3 {
