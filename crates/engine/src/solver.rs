@@ -704,7 +704,9 @@ impl Solver {
 
     /// Sets whether successful `can_make_following_hints` calls commit newly discovered empty keys.
     #[inline]
-    pub(crate) fn set_commit_empty_follow_hints(&mut self, enable: bool) -> bool {
+    /// Controls whether `can_make_following_hints` commits newly discovered hints for empty slots
+    /// reached after defender play leaves the existing hint tree. Returns the previous setting.
+    pub fn set_commit_empty_follow_hints(&mut self, enable: bool) -> bool {
         let prev = self.commit_empty_follow_hints;
         self.commit_empty_follow_hints = enable;
         prev
@@ -933,7 +935,9 @@ impl Solver {
         b2.extract_witness_for_shape(ctx, sidx)
     }
 
-    pub(crate) fn dd_witness_fails(
+    /// Fast concrete double-dummy witness refutation: returns `(true, nodes_used)` if a sampled
+    /// concrete layout inside `state` provably cannot make `target_total_ns` tricks even DD.
+    pub fn dd_witness_fails(
         &mut self,
         state: &State,
         ctx: &RootContext,
@@ -1045,11 +1049,13 @@ impl Solver {
         self.root_rem = rem;
         self.root_target = target_total_ns;
         self.last_hint_restricted = false;
-        // Fast root dual-branch DD witness pre-check for `follow_hints_only` on 2-branch native
-        // unions: refutes DD-dead conditional unions in ~0.05ms before traversing the tree.
+        // Fast root concrete DD witness pre-check for `follow_hints_only`: runs on 2-branch native
+        // conditional unions and when `commit_empty_follow_hints` is active (e.g. external
+        // multi-target fixed-strategy evaluation), avoiding redundant DD work in Phase A sweeps
+        // that already ran `phase_a_dd_loss`.
         if self.follow_hints_only
             && self.config.use_quick_tricks
-            && state.has_cond()
+            && (state.has_cond() || self.commit_empty_follow_hints)
             && rem >= 5
             && state.tricks_ns < target_total_ns
             && state.tricks_ns + rem >= target_total_ns

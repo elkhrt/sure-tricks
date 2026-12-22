@@ -665,7 +665,9 @@ pub(crate) fn generalize_merged_state(
 /// Insert a proven-disjoint, proven-mergeable `new_st` into `combo`, coalescing identical-pin
 /// states and rebuilding exact `layouts`, `prob_pct`, and `clauses`.
 /// Returns the exact disjoint `State` pieces in `seed \ combo`.
-pub(crate) fn subtract_combo_from_state(
+/// Exact set difference `seed \ combo.states`: returns a pairwise-disjoint list of regions whose
+/// union equals all layouts in `seed` not covered by `combo`.
+pub fn subtract_combo_from_state(
     root: &State,
     ctx: &RootContext,
     seed: &State,

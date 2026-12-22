@@ -17,10 +17,11 @@ pub(crate) use crate::exact_oracle::{extract_up_to_two_witnesses, SharedState};
 pub use crate::region_algebra::{
     add_state_shape_counts, compute_fail_clauses, intersect_states_count,
 };
+pub use crate::region_algebra::subtract_combo_from_state;
 pub(crate) use crate::region_algebra::{
     build_state_with_explicit_pins, compress_states_by_pins, explicit_pins_relative_to_root,
     generalize_merged_state, insert_merged_state_into_combo, insert_merged_states_into_combo,
-    subtract_combo_from_state, subtract_state_from_region, uncovered_weight_vs_combo,
+    subtract_state_from_region, uncovered_weight_vs_combo,
 };
 pub use crate::union_solver::can_make_union;
 pub(crate) use crate::union_solver::{
