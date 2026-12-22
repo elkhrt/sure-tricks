@@ -621,6 +621,7 @@ pub(super) fn core_dd_screen(
     ctx: &RootContext,
     target: u8,
 ) -> CoreDdResult {
+    let shared = SharedState::from_state(probe, ctx);
     let mut dd_sum = 0u64;
     let mut low_pair = None;
     let mut hi_pair = None;
@@ -636,9 +637,8 @@ pub(super) fn core_dd_screen(
         } else {
             hi_pair = Some((ew, ww));
         }
-        let dd = crate::dd::DdState::from_concrete(probe, ctx, ew, ww);
         dd_concrete.reset_search_limits(Some(6_000));
-        let (ok, _) = dd_concrete.can_make(&dd, target);
+        let (ok, _) = dd_concrete.can_make(&shared.to_dd_state(ew, ww), target);
         dd_sum = dd_sum.saturating_add(dd_concrete.nodes());
         if dd_concrete.aborted() {
             return CoreDdResult::Aborted;
@@ -651,9 +651,8 @@ pub(super) fn core_dd_screen(
             if low_pair == Some((ew, ww)) || hi_pair == Some((ew, ww)) {
                 continue;
             }
-            let dd = crate::dd::DdState::from_concrete(probe, ctx, ew, ww);
             dd_concrete.reset_search_limits(Some(5_000));
-            let (ok, _) = dd_concrete.can_make(&dd, target);
+            let (ok, _) = dd_concrete.can_make(&shared.to_dd_state(ew, ww), target);
             dd_sum = dd_sum.saturating_add(dd_concrete.nodes());
             if dd_concrete.aborted() {
                 return CoreDdResult::Aborted;

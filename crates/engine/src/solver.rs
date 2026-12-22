@@ -2486,7 +2486,7 @@ impl Solver {
         } else {
             ([0; 4], false)
         };
-        let mut scores = [0i32; 52];
+        let mut scores = [0i32; 32];
         for (i, &c) in moves.iter().enumerate() {
             let score = if Some(c) == tt_best {
                 100_000

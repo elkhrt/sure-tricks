@@ -981,6 +981,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             // Strictly heaviest-first locked-domain extension: tries zero-fill -> unlocked-slot
             // fill -> single-shape necessary-condition screen + `try_synth` rewrite in descending
             // weight order, so a tiny tail shape never locks out a heavier multi-break adaptation!
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut strict_dirty = true;
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut strict_base = 0usize;
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut strict_cache: Vec<(bool, u64, Vec<u64>)> = Vec::new();
             for (idx_r, &(w, si)) in rem.iter().enumerate() {
                 if fail_nodes >= fail_cap
                     || tot_nodes >= tot_cap
@@ -989,6 +995,48 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     break;
                 }
                 rem_left = rem_left.saturating_sub(w);
+                #[cfg(not(target_arch = "wasm32"))]
+                if strict_dirty
+                    && core_locked_ok
+                    && rem.len() - idx_r >= 8
+                    && parallel_phase_a::is_parallel()
+                {
+                    strict_dirty = false;
+                    strict_base = idx_r;
+                    let batch_states: Vec<State> = rem[idx_r..]
+                        .iter()
+                        .filter_map(|&(_, bsi)| {
+                            let mut one = ShapeSet::EMPTY;
+                            one.set(bsi);
+                            build_after(one)
+                        })
+                        .collect();
+                    strict_cache = if batch_states.len() == rem.len() - idx_r {
+                        parallel_phase_a::run_phase_b_strict_batch(
+                            &batch_states,
+                            full_hull,
+                            self.ctx,
+                            self.target,
+                            &self.solver,
+                            ext_fill_b.saturating_mul(2),
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if core_locked_ok && !strict_cache.is_empty() {
+                    let (s_ok, s_nodes, ref s_locks) = strict_cache[idx_r - strict_base];
+                    if s_ok {
+                        for &lk in s_locks {
+                            core_locked.insert(lk);
+                        }
+                        tot_nodes = tot_nodes.saturating_add(s_nodes);
+                        cert_sh.set(si);
+                        cert_w = cert_w.saturating_add(w);
+                        continue;
+                    }
+                }
                 let mut one = ShapeSet::EMPTY;
                 one.set(si);
                 let Some(st_a) = build_after(one) else {
@@ -1008,6 +1056,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         ext_fill_b,
                         2,
                     );
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if e_ok {
+                        strict_dirty = true;
+                        strict_cache.clear();
+                    }
                     (e_ok, e_nodes, true)
                 } else {
                     let mut cand_sh = cert_sh;
@@ -1049,6 +1102,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     if s_ok {
                         cert_sh = cand_sh;
                         cert_w = cert_w.saturating_add(w);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            strict_dirty = true;
+                            strict_cache.clear();
+                        }
                         if idx_r + 1 < rem.len() {
                             core_locked = LockedHintSet::new();
                             core_locked_ok = if let Some(cert_a) = build_after(cert_sh) {

@@ -1443,6 +1443,7 @@ impl HintWalkPolicy for ExtendLocked<'_> {
                 } else {
                     let sub_tx = self.solver.begin_hint_tx();
                     let sub_lcp = self.locked.checkpoint();
+                    let sub_mcp = self.memo_undo.len();
                     self.locked.insert(key);
                     ok = walk_strict_state(
                         self,
@@ -1455,6 +1456,9 @@ impl HintWalkPolicy for ExtendLocked<'_> {
                     );
                     self.solver.finish_hint_tx(sub_tx, ok);
                     self.locked.finish(sub_lcp, ok);
+                    if !ok {
+                        self.rollback_memo(sub_mcp);
+                    }
                 }
             }
         }
