@@ -276,7 +276,7 @@ pub fn encode_rel_owners(
         let pe = pinned_e[s];
         let pw = pinned_w[s];
         let fl = floating[s];
-        let mut m = n | so | pe | pw | fl;
+        let m = n | so | pe | pw | fl;
         live[s] = m;
         if m == 0 || m == n {
             s += 1;
@@ -301,24 +301,19 @@ pub fn encode_rel_owners(
             continue;
         }
 
+        // Branchless 3-bit owner decode (`n=0, so=1, pe=2, pw=3, fl=4` on disjoint masks):
+        // iterates high-to-low via bit-reversed `trailing_zeros` with zero data-dependent branches.
+        let b0 = (so | pw) as u32;
+        let b1 = (pe | pw) as u32;
+        let b2 = fl as u32;
+        let mut rev = (m as u32).reverse_bits() >> 19;
         let mut packed = 0u64;
         let mut shift = 0u32;
-        while m != 0 {
-            let r = top_rank(m);
-            let bit = 1u16 << r;
-            m ^= bit;
-            let owner: u64 = if (fl & bit) != 0 {
-                4
-            } else if (n & bit) != 0 {
-                0
-            } else if (so & bit) != 0 {
-                1
-            } else if (pe & bit) != 0 {
-                2
-            } else {
-                3
-            };
-            packed |= owner << shift;
+        while rev != 0 {
+            let r = 12 - rev.trailing_zeros();
+            rev &= rev - 1;
+            let owner = ((b0 >> r) & 1) | (((b1 >> r) & 1) << 1) | (((b2 >> r) & 1) << 2);
+            packed |= (owner as u64) << shift;
             shift += 4;
         }
         rel_owners[s] = packed;
@@ -567,29 +562,30 @@ impl TranspositionTable {
         let mut best_move: Option<Card> = None;
 
         for i in 0..WAYS {
-            let slot = self.entries[base + i];
+            let slot = &self.entries[base + i];
             if slot.epoch != epoch || slot.bucket_key != bucket_key {
                 continue;
             }
             if !rel_owners_match(cur_rel_owners, &slot.rel_owners, &slot.rel_k) {
                 continue;
             }
+            let bc = slot.best_card();
             if slot.lower() >= need_rem {
                 self.hits += 1;
                 return TTProbeResult {
-                    cutoff: Some((true, slot.best_card(), slot.rel_k)),
-                    best_move: slot.best_card(),
+                    cutoff: Some((true, bc, slot.rel_k)),
+                    best_move: bc,
                 };
             }
             if slot.upper() < need_rem {
                 self.hits += 1;
                 return TTProbeResult {
-                    cutoff: Some((false, slot.best_card(), slot.rel_k)),
-                    best_move: slot.best_card(),
+                    cutoff: Some((false, bc, slot.rel_k)),
+                    best_move: bc,
                 };
             }
             if best_move.is_none() {
-                best_move = slot.best_card();
+                best_move = bc;
             }
         }
 

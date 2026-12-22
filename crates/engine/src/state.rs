@@ -851,24 +851,35 @@ impl State {
                             return None;
                         }
                     }
-                } else {
-                    if in_floating {
-                        let min_e =
-                            (next.played_e[s] + next.pinned_e[s].count_ones() as u8) as usize;
-                        if min_e > 13 {
-                            return None;
-                        }
-                        next.valid_shapes = next.valid_shapes.and(ctx.mask_ge[s][min_e]);
+                    if in_floating || showed_out {
+                        next.propagate_forced_pins(ctx);
                     }
+                } else if in_floating {
+                    let min_e =
+                        (next.played_e[s] + next.pinned_e[s].count_ones() as u8) as usize;
+                    if min_e > 13 {
+                        return None;
+                    }
+                    let prev_vs = next.valid_shapes;
+                    next.valid_shapes = prev_vs.and(ctx.mask_ge[s][min_e]);
                     if next.valid_shapes.is_empty() {
                         return None;
                     }
-                }
-                // Playing a pinned card while following suit leaves `valid_shapes`, `cond_shapes`,
-                // `played_e + |pinned_e|`, and `played_w + |pinned_w|` invariant, so no new forced
-                // pins can arise.
-                if in_floating || showed_out {
-                    next.propagate_forced_pins(ctx);
+                    if showed_out || next.valid_shapes != prev_vs {
+                        next.propagate_forced_pins(ctx);
+                    } else if next.floating[s] != 0
+                        && (min_e + 1 > 13 || prev_vs.is_disjoint(&ctx.mask_ge[s][min_e + 1]))
+                    {
+                        next.pinned_w[s] |= next.floating[s];
+                        next.floating[s] = 0;
+                    }
+                } else {
+                    if next.valid_shapes.is_empty() {
+                        return None;
+                    }
+                    if showed_out {
+                        next.propagate_forced_pins(ctx);
+                    }
                 }
             }
             Player::West => {
@@ -980,21 +991,35 @@ impl State {
                             return None;
                         }
                     }
-                } else {
-                    if in_floating {
-                        let min_w = next.played_w[s] + next.pinned_w[s].count_ones() as u8;
-                        if min_w > ctx.opp_counts[s] {
-                            return None;
-                        }
-                        let max_e = (ctx.opp_counts[s] - min_w) as usize;
-                        next.valid_shapes = next.valid_shapes.and(ctx.mask_le[s][max_e]);
+                    if in_floating || showed_out {
+                        next.propagate_forced_pins(ctx);
                     }
+                } else if in_floating {
+                    let min_w = next.played_w[s] + next.pinned_w[s].count_ones() as u8;
+                    if min_w > ctx.opp_counts[s] {
+                        return None;
+                    }
+                    let max_e = (ctx.opp_counts[s] - min_w) as usize;
+                    let prev_vs = next.valid_shapes;
+                    next.valid_shapes = prev_vs.and(ctx.mask_le[s][max_e]);
                     if next.valid_shapes.is_empty() {
                         return None;
                     }
-                }
-                if in_floating || showed_out {
-                    next.propagate_forced_pins(ctx);
+                    if showed_out || next.valid_shapes != prev_vs {
+                        next.propagate_forced_pins(ctx);
+                    } else if next.floating[s] != 0
+                        && (max_e == 0 || prev_vs.is_disjoint(&ctx.mask_le[s][max_e - 1]))
+                    {
+                        next.pinned_e[s] |= next.floating[s];
+                        next.floating[s] = 0;
+                    }
+                } else {
+                    if next.valid_shapes.is_empty() {
+                        return None;
+                    }
+                    if showed_out {
+                        next.propagate_forced_pins(ctx);
+                    }
                 }
             }
         }
@@ -1008,6 +1033,29 @@ impl State {
     pub(crate) fn apply_declarer_card_unchecked(&self, ctx: &RootContext, card: Card) -> State {
         let mut next = *self;
         next.ns_cards[self.current_player().ns_index()][card.suit_idx()] &= !card.bit();
+        next.finalize_played_card(ctx, card);
+        next
+    }
+
+    /// Fast unchecked single-branch defender follow from `pinned_e`/`pinned_w` (caller guarantees
+    /// `!self.has_cond()`, `self.trick_len > 0`, `card.suit() == self.trick_cards[0].suit()`, and
+    /// `card` is in the current defender's `pinned_*`): leaves `valid_shapes` and forced pins invariant.
+    #[inline(always)]
+    pub(crate) fn apply_defender_pinned_follow_unchecked(
+        &self,
+        ctx: &RootContext,
+        card: Card,
+        is_east: bool,
+    ) -> State {
+        let mut next = *self;
+        let s = card.suit_idx();
+        if is_east {
+            next.pinned_e[s] &= !card.bit();
+            next.played_e[s] += 1;
+        } else {
+            next.pinned_w[s] &= !card.bit();
+            next.played_w[s] += 1;
+        }
         next.finalize_played_card(ctx, card);
         next
     }
@@ -1511,13 +1559,15 @@ impl State {
                     let i2 = self.lead.next().ns_index();
                     let ns2 = self.ns_cards[i2][s];
                     let ns4 = self.ns_cards[1 - i2][s];
-                    // If 4th-hand declarer is forced (singleton in `s`) and either declarer hand
-                    // must follow above `run_top`, `c2` can neither win nor reach an unhinted
-                    // 4th-hand decision (2nd hand sees only 1 card of `run_mask`).
-                    let ns4_singleton = ns4 != 0 && (ns4 & (ns4 - 1)) == 0;
-                    let ns_forced_beat = ns4_singleton
-                        && ((ns4 & below_top) == 0 || (ns2 != 0 && (ns2 & below_top) == 0));
-                    !ns_forced_beat
+                    // If 2nd-hand declarer must follow strictly above `run_top`, 2nd hand always
+                    // covers both 1st and 3rd hand's cards in `run_mask`, so `c2` can neither win
+                    // nor change 4th-hand declarer's `public_strategy_key` (3rd hand gets the
+                    // losing defender token either way). Likewise if 4th-hand declarer holds a
+                    // forced singleton strictly above `run_top`.
+                    let ns2_beats = ns2 != 0 && (ns2 & below_top) == 0;
+                    let ns4_singleton_beats =
+                        ns4 != 0 && (ns4 & (ns4 - 1)) == 0 && (ns4 & below_top) == 0;
+                    !(ns2_beats || ns4_singleton_beats)
                 } else {
                     let c0 = self.trick_cards[0];
                     if Some(suit) == ctx.trump && c0.suit() != suit {
@@ -1937,6 +1987,39 @@ mod tests {
             ms.iter().filter(|c| c.suit() == Suit::Hearts).count(),
             1,
             "partner void in ♥ must collapse floating ♥T987 to 1 lead: {ms:?}"
+        );
+
+        // 2nd-hand North forced above `♠T987` (`N:♠AQ`) collapses West's lead even with multi-card
+        // 4th-hand `S:♠43`, and incremental single-suit pin propagation + unchecked pinned follow
+        // match full `apply_move`/`propagate_forced_pins` bit-for-bit.
+        let (ctx2, r2) = RootContext::build(&DealProblem {
+            north: parse_hand("AQ.32..").unwrap(),
+            south: parse_hand("43.54..").unwrap(),
+            opp_cards: parse_hand("T987.T987..").unwrap(),
+            trump: None,
+            lead: Player::West,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        })
+        .unwrap();
+        r2.legal_moves_equiv(&ctx2, &mut ms);
+        assert_eq!(ms.iter().filter(|c| c.suit() == Suit::Spades).count(), 1);
+        let mut cur = r2;
+        for mv in [c("S7"), c("SQ"), c("S8"), c("S3")] {
+            let nxt = cur.apply_move(&ctx2, mv).unwrap();
+            let mut full = nxt;
+            full.propagate_forced_pins(&ctx2);
+            assert_eq!(nxt, full);
+            cur = nxt;
+        }
+        let mut pf = r2.apply_move(&ctx2, c("S7")).unwrap();
+        pf.pinned_e[0] = pf.floating[0];
+        pf.floating[0] = 0;
+        let pf = pf.apply_move(&ctx2, c("SQ")).unwrap();
+        assert_eq!(
+            pf.apply_defender_pinned_follow_unchecked(&ctx2, c("S8"), true),
+            pf.apply_move(&ctx2, c("S8")).unwrap()
         );
     }
 }

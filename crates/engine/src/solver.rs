@@ -102,9 +102,7 @@ pub(crate) fn public_strategy_key(state: &State, trump: Option<Suit>) -> u64 {
             while m != 0 {
                 let low = m & m.wrapping_neg();
                 m ^= low;
-                if (opp_s & low) != 0 {
-                    bits |= 1u64 << pos;
-                }
+                bits |= u64::from((opp_s & low) != 0) << pos;
                 pos += 1;
             }
             bits | (1u64 << pos)
@@ -1296,6 +1294,11 @@ impl Solver {
                         if let Some(mr) =
                             quick_tricks::ew_stop_cashout_with_ranks(state, ctx, need_rem)
                         {
+                            if let Some((key, rel_owners, live)) = tt_info {
+                                let rel_k = min_rank_to_rel_k(&mr, &live);
+                                self.tt
+                                    .store(key, &rel_owners, rel_k, 0, need_rem - 1, None, rem);
+                            }
                             return (false, None, mr, false);
                         }
                     }
@@ -1310,6 +1313,11 @@ impl Solver {
                         if let Some(mr) =
                             quick_tricks::ns_stop_cashout_with_ranks(state, ctx, need_rem)
                         {
+                            if let Some((key, rel_owners, live)) = tt_info {
+                                let rel_k = min_rank_to_rel_k(&mr, &live);
+                                self.tt
+                                    .store(key, &rel_owners, rel_k, need_rem, rem, None, rem);
+                            }
                             return (true, None, mr, false);
                         }
                     }
@@ -1319,27 +1327,53 @@ impl Solver {
 
         let player = state.current_player();
         let ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
-        // Fast path for forced single-card declarer follow (~40% of declarer nodes): zero
-        // strategy-key hashing, hint lookup, move generation, stack array init, or move ordering.
-        if player.is_declarer_side() && state.trick_len > 0 {
+        // Fast path for forced single-card follow (~40% of mid-trick nodes): zero strategy-key
+        // hashing, hint lookup, `MoveBuf`/`run_bounds` stack init, move generation, or ordering.
+        if state.trick_len > 0 {
             let ls = state.trick_cards[0].suit_idx();
-            let m = state.ns_cards[player.ns_index()][ls];
-            if m != 0 && (m & (m - 1)) == 0 {
-                let c = Card::new(Suit::from_usize(ls), m.trailing_zeros() as u8);
-                let next = state.apply_declarer_card_unchecked(ctx, c);
-                let (ok, _, mut child_mr, child_restr) =
-                    self.can_make_inner(&next, ctx, target_total_ns);
-                if self.aborted {
-                    return (false, None, [0; 4], true);
+            if player.is_declarer_side() {
+                let m = state.ns_cards[player.ns_index()][ls];
+                if m != 0 && (m & (m - 1)) == 0 {
+                    let c = Card::new(Suit::from_usize(ls), m.trailing_zeros() as u8);
+                    let next = state.apply_declarer_card_unchecked(ctx, c);
+                    let (ok, _, mut child_mr, child_restr) =
+                        self.can_make_inner(&next, ctx, target_total_ns);
+                    if self.aborted {
+                        return (false, None, [0; 4], true);
+                    }
+                    if state.trick_len == 3 {
+                        update_trick_min_rank(state.lead, &next, &mut child_mr);
+                    }
+                    if ok {
+                        self.record_killer(ply, player.index(), c);
+                        return (true, Some(c), child_mr, false);
+                    }
+                    return (false, None, child_mr, child_restr);
                 }
-                if state.trick_len == 3 {
-                    update_trick_min_rank(state.lead, &next, &mut child_mr);
+            } else if !state.has_cond() && state.floating[ls] == 0 {
+                let is_east = player == Player::East;
+                let m = if is_east {
+                    state.pinned_e[ls]
+                } else {
+                    state.pinned_w[ls]
+                };
+                if m != 0 && (m & (m - 1)) == 0 {
+                    let c = Card::new(Suit::from_usize(ls), m.trailing_zeros() as u8);
+                    let next = state.apply_defender_pinned_follow_unchecked(ctx, c, is_east);
+                    let (ok, _, mut child_mr, child_restr) =
+                        self.can_make_inner(&next, ctx, target_total_ns);
+                    if self.aborted {
+                        return (false, None, [0; 4], true);
+                    }
+                    if state.trick_len == 3 {
+                        update_trick_min_rank(state.lead, &next, &mut child_mr);
+                    }
+                    if !ok {
+                        self.record_killer(ply, player.index(), c);
+                        return (false, Some(c), child_mr, child_restr);
+                    }
+                    return (true, None, child_mr, false);
                 }
-                if ok {
-                    self.record_killer(ply, player.index(), c);
-                    return (true, Some(c), child_mr, false);
-                }
-                return (false, None, child_mr, child_restr);
             }
         }
         let mut decl_key = 0u64;
@@ -1350,24 +1384,16 @@ impl Solver {
             None
         };
 
-        let mut moves = MoveBuf::new();
-        let mut run_bounds = [(0u8, 0u8); 52];
-        // Fast path under `follow_hints_only`: when declarer already has a legal hinted card,
-        // skip full move generation, `run_bounds` tracking, and `order_moves` completely.
-        let mut locked_single = false;
-        let mut node_hint_restricted = false;
+        // Direct fast path under `follow_hints_only` when declarer has a legal hinted card: skip
+        // `MoveBuf`, 104-byte `run_bounds` zeroing, `order_moves`, and the OR-node ID loop.
         if self.follow_hints_only {
             if let Some(h) = decl_hint {
                 let hand = state.ns_cards[player.ns_index()];
                 let hs = h.suit_idx();
                 let led = state.led_suit();
-                let legal = (hand[hs] & h.bit()) != 0
-                    && led.is_none_or(|ls| ls.index() == hs || hand[ls.index()] == 0);
-                if legal {
-                    moves.push(h);
-                    run_bounds[h.0 as usize] = (h.rank(), h.rank());
-                    locked_single = true;
-                    // Only mark restricted when declarer actually had a second legal card pruned.
+                if (hand[hs] & h.bit()) != 0
+                    && led.is_none_or(|ls| ls.index() == hs || hand[ls.index()] == 0)
+                {
                     let legal_cnt = match led {
                         Some(ls) if hand[ls.index()] != 0 => hand[ls.index()].count_ones(),
                         _ => {
@@ -1377,39 +1403,111 @@ impl Solver {
                                 + hand[3].count_ones()
                         }
                     };
-                    node_hint_restricted = legal_cnt > 1;
+                    let next = state.apply_declarer_card_unchecked(ctx, h);
+                    if state.has_cond()
+                        && self.config.use_quick_tricks
+                        && rem >= 5
+                        && rem.saturating_add(2) >= self.root_rem
+                        && next.has_cond()
+                        && next.tricks_ns < target_total_ns
+                    {
+                        let dd_cap = self
+                            .config
+                            .max_nodes
+                            .map(|m| (m.saturating_sub(self.nodes) / 4).min(8_000))
+                            .unwrap_or(8_000);
+                        if dd_cap >= 512 {
+                            let (dead, used) =
+                                self.dd_witness_fails(&next, ctx, target_total_ns, dd_cap);
+                            self.nodes = self.nodes.saturating_add(used);
+                            if self.config.max_nodes.is_some_and(|lim| self.nodes > lim) {
+                                self.aborted = true;
+                                return (false, None, [0; 4], true);
+                            }
+                            if dead {
+                                let restr = legal_cnt > 1;
+                                if !restr {
+                                    if let Some((key, rel_owners, live)) = tt_info {
+                                        let rel_k = min_rank_to_rel_k(&[0; 4], &live);
+                                        self.tt.store(
+                                            key,
+                                            &rel_owners,
+                                            rel_k,
+                                            0,
+                                            need_rem - 1,
+                                            None,
+                                            rem,
+                                        );
+                                    }
+                                }
+                                return (false, None, [0; 4], restr);
+                            }
+                        }
+                    }
+                    let hint_mark = self.pending_hints.len();
+                    let (ok, _, mut child_mr, child_restr) =
+                        self.can_make_inner(&next, ctx, target_total_ns);
+                    if self.aborted {
+                        self.pending_hints.truncate(hint_mark);
+                        return (false, None, [0; 4], true);
+                    }
+                    if state.trick_len == 3 {
+                        update_trick_min_rank(state.lead, &next, &mut child_mr);
+                    }
+                    if ok {
+                        self.record_killer(ply, player.index(), h);
+                        if self.pending_hints.len() < HINT_TT_SIZE || ply < 28 {
+                            self.pending_hints.push((decl_key, h));
+                        }
+                        if let Some((key, rel_owners, live)) = tt_info {
+                            let rel_k = min_rank_to_rel_k(&child_mr, &live);
+                            self.tt
+                                .store(key, &rel_owners, rel_k, need_rem, rem, Some(h), rem);
+                        }
+                        return (true, Some(h), child_mr, false);
+                    }
+                    self.pending_hints.truncate(hint_mark);
+                    let restr = (legal_cnt > 1) | child_restr;
+                    if !restr {
+                        if let Some((key, rel_owners, live)) = tt_info {
+                            let rel_k = min_rank_to_rel_k(&child_mr, &live);
+                            self.tt
+                                .store(key, &rel_owners, rel_k, 0, need_rem - 1, None, rem);
+                        }
+                    }
+                    return (false, None, child_mr, restr);
                 }
             }
         }
-        if !locked_single {
-            state.legal_moves_equiv_with_runs(ctx, &mut moves, &mut run_bounds);
-            if moves.is_empty() {
-                return (player.is_defender(), None, [0; 4], false);
-            }
-            if tt_best.is_none() {
-                tt_best = decl_hint;
-            }
-            if moves.len() > 1 {
-                self.order_moves(state, ctx, ply, tt_best, &mut moves);
-            }
+
+        let mut moves = MoveBuf::new();
+        let mut run_bounds = [(0u8, 0u8); 52];
+        state.legal_moves_equiv_with_runs(ctx, &mut moves, &mut run_bounds);
+        if moves.is_empty() {
+            return (player.is_defender(), None, [0; 4], false);
+        }
+        if tt_best.is_none() {
+            tt_best = decl_hint;
+        }
+        if moves.len() > 1 {
+            self.order_moves(state, ctx, ply, tt_best, &mut moves);
         }
 
         if player.is_declarer_side() {
             // OR node: first winning move cuts off.
             let mut acc_min_rank = [13u8; 4];
-            let mut any_restricted = node_hint_restricted;
+            let mut any_restricted = false;
             let shallow_cond_dd = state.has_cond()
                 && self.config.use_quick_tricks
                 && rem >= 5
                 && rem.saturating_add(2) >= self.root_rem
-                && (moves.len() >= 2 || self.follow_hints_only);
+                && moves.len() >= 2;
             // Escalating fair node slices across sibling moves at shallow trick-start declarer
             // OR-nodes (`rem + 2 >= root_rem`, `rem >= 5`) so one slow move never starves a fast
             // winning sibling move (including after mid-trick roots where `can_make` enters on a
             // defender ply). Preserves exact `min_rank`, `any_restricted`, and hint rollback.
             let saved_limit = self.config.max_nodes;
-            let use_id = !locked_single
-                && self.config.use_quick_tricks
+            let use_id = self.config.use_quick_tricks
                 && (state.trick_len == 0 || self.nodes == 1)
                 && rem >= 5
                 && rem.saturating_add(2) >= self.root_rem
@@ -1447,12 +1545,7 @@ impl Solver {
                             }
                         }
                     }
-                    let Some(next) = state.apply_move(ctx, c) else {
-                        if use_id {
-                            survived[mi] = false;
-                        }
-                        continue;
-                    };
+                    let next = state.apply_declarer_card_unchecked(ctx, c);
                     // On shallow 2-branch native unions, check a concrete witness in each branch
                     // (~0.03ms via DD TT) on the first pass so any declarer play losing either
                     // branch is pruned immediately.

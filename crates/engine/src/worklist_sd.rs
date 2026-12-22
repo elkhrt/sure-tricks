@@ -62,7 +62,7 @@ mod parallel_phase_a {
             Self {
                 dd: DdSolver::new(2),
                 solver: Solver::new(SolveConfig {
-                    tt_mb: 2,
+                    tt_mb: 4,
                     max_nodes: Some(60_000),
                     use_quick_tricks: true,
                     use_dd_upper_bound: true,
@@ -72,9 +72,10 @@ mod parallel_phase_a {
         }
     }
 
-    /// Fixed chunk size independent of thread count so every parallel Phase A scan is 100%
-    /// bit-for-bit deterministic across runs and across machines (DESIGN_PRINCIPLES.md #5).
-    const DET_CHUNK: usize = 8;
+    /// Fixed chunk and wave sizes independent of thread count so every parallel Phase A scan is
+    /// 100% bit-for-bit deterministic across runs and core counts (DESIGN_PRINCIPLES.md #5).
+    const DET_CHUNK: usize = 4;
+    pub(super) const WAVE_SIZE: usize = 24;
 
     static PHASE_A_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
@@ -109,9 +110,9 @@ mod parallel_phase_a {
     }
 
     pub(super) enum PhaseAOutcome {
-        DdLoss(([SuitMask; 4], [SuitMask; 4])),
+        DdLoss(([SuitMask; 4], [SuitMask; 4]), u64),
         Win(Vec<(u64, Card)>),
-        NonWin,
+        NonWin(u64),
     }
 
     pub(super) fn run_phase_a(
@@ -135,27 +136,8 @@ mod parallel_phase_a {
                         let mut dd_aborts = 0u32;
                         let mut dd_kills = 0u32;
                         for &(n_fl, _, _, probe) in chunk {
-                            if phase_a_b > 0 {
-                                if !solver_ready {
-                                    w.solver.reset_worker_with_hints(active_hints);
-                                    solver_ready = true;
-                                }
-                                if crate::exact_sd::can_make_union_strict_hints_with_hull(
-                                    std::slice::from_ref(&probe),
-                                    probe.valid_shapes,
-                                    ctx,
-                                    target,
-                                    &w.solver,
-                                    2_048,
-                                )
-                                .0
-                                {
-                                    out.push(PhaseAOutcome::Win(Vec::new()));
-                                    continue;
-                                }
-                            }
                             if dd_kills > 0 || dd_aborts < 4 {
-                                let (lw, _, ab) = super::phase_a_dd_loss(
+                                let (lw, dd_n, ab) = super::phase_a_dd_loss(
                                     &mut w.dd,
                                     &probe,
                                     ctx,
@@ -166,7 +148,7 @@ mod parallel_phase_a {
                                 );
                                 if let Some(lw) = lw {
                                     dd_kills += 1;
-                                    out.push(PhaseAOutcome::DdLoss(lw));
+                                    out.push(PhaseAOutcome::DdLoss(lw, dd_n));
                                     continue;
                                 }
                                 if ab {
@@ -174,8 +156,12 @@ mod parallel_phase_a {
                                 }
                             }
                             if phase_a_b == 0 {
-                                out.push(PhaseAOutcome::NonWin);
+                                out.push(PhaseAOutcome::NonWin(0));
                                 continue;
+                            }
+                            if !solver_ready {
+                                w.solver.reset_worker_with_hints(active_hints);
+                                solver_ready = true;
                             }
                             w.solver.clear_hint_write_log();
                             let tx = w.solver.begin_hint_tx();
@@ -185,8 +171,9 @@ mod parallel_phase_a {
                                 w.solver.finish_hint_tx(tx, false);
                                 out.push(PhaseAOutcome::Win(writes));
                             } else {
+                                let used = w.solver.nodes();
                                 w.solver.finish_hint_tx(tx, false);
-                                out.push(PhaseAOutcome::NonWin);
+                                out.push(PhaseAOutcome::NonWin(used));
                             }
                         }
                         out
@@ -1174,51 +1161,53 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             if let Some(bi) = self.best_line_idx() {
                 let best_lb = self.lines[bi].lb();
                 let best_lead = self.lines[bi].combo.leads.first().copied();
-                let same_pick = if full_alt {
-                    self.lines
-                        .iter()
-                        .enumerate()
-                        .filter(|&(i, l)| {
-                            i != bi
-                                && l.combo.leads.first().copied() == best_lead
-                                && l.has_work()
-                                && l.lb() > 0
-                                && l.ub() > best_lb
-                                && (l.steps_taken >= 1
-                                    || l.combo.states.len() >= 2
-                                    || !l.forbidden.is_empty())
-                        })
-                        .max_by_key(|&(_, l)| {
-                            let denom = (l.swept_pins.len() as u128).saturating_add(1);
-                            l.lb() / denom
-                        })
-                        .map(|(i, _)| i)
+                let peer_1pins: Vec<([u16; 4], [u16; 4])> = if !full_alt {
+                    let mut v = Vec::new();
+                    for l in &self.lines {
+                        for st in &l.combo.states {
+                            let (pe, pw) =
+                                explicit_pins_relative_to_root(st, &self.root, self.ctx);
+                            let np: u32 =
+                                pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum();
+                            if np == 1 && !v.contains(&(pe, pw)) {
+                                v.push((pe, pw));
+                            }
+                        }
+                    }
+                    v
                 } else {
-                    None
+                    Vec::new()
                 };
-                let prefer_same_lead = self.step_count % 16 == 14
+                let same_pick = self
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, l)| {
+                        i != bi
+                            && l.combo.leads.first().copied() == best_lead
+                            && l.has_work()
+                            && l.lb() > 0
+                            && l.ub() > best_lb
+                            && (l.steps_taken >= 1
+                                || l.combo.states.len() >= 2
+                                || !l.forbidden.is_empty())
+                            && (full_alt
+                                || peer_1pins
+                                    .iter()
+                                    .any(|p| !l.swept_pins.contains_key(p)))
+                    })
+                    .max_by_key(|&(_, l)| {
+                        let denom = (l.swept_pins.len() as u128).saturating_add(1);
+                        l.lb() / denom
+                    })
+                    .map(|(i, _)| i);
+                let prefer_same_lead = full_alt
+                    && self.step_count % 16 == 14
                     && same_pick.is_some_and(|si| {
                         self.lines[si].lb().saturating_mul(5) >= best_lb.saturating_mul(2)
                     });
                 let mut ran_alt = false;
                 if !prefer_same_lead && self.lines[bi].combo.states.len() >= 3 {
-                    let peer_1pins: Vec<([u16; 4], [u16; 4])> = if !full_alt {
-                        let mut v = Vec::new();
-                        for l in &self.lines {
-                            for st in &l.combo.states {
-                                let (pe, pw) =
-                                    explicit_pins_relative_to_root(st, &self.root, self.ctx);
-                                let np: u32 =
-                                    pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum();
-                                if np == 1 && !v.contains(&(pe, pw)) {
-                                    v.push((pe, pw));
-                                }
-                            }
-                        }
-                        v
-                    } else {
-                        Vec::new()
-                    };
                     let mut best_per_lead: Vec<(Option<Card>, usize, u128)> = Vec::new();
                     for (i, l) in self.lines.iter().enumerate() {
                         let ld = l.combo.leads.first().copied();
@@ -1265,11 +1254,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         }
                     }
                 }
-                if !ran_alt {
+                if !ran_alt && (full_alt || self.lines[bi].combo.states.len() >= 2) {
                     if let Some(si) = same_pick {
                         let pre = self.lines[si].lb();
                         self.try_resweep_line_active_pin(si, false);
-                        if self.lines[si].lb() > pre && self.lines[si].combo.states.len() >= 2 {
+                        if full_alt && self.lines[si].lb() > pre && self.lines[si].combo.states.len() >= 2 {
                             self.try_resweep_line_active_pin(si, false);
                         }
                     }
@@ -4425,37 +4414,165 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         #[cfg(not(target_arch = "wasm32"))]
         if to_check.len() >= 4 && parallel_phase_a::is_parallel() {
             ran_parallel = true;
-            let active_hints = self.solver.active_hint_slots();
-            let outcomes = parallel_phase_a::run_phase_a(
-                &to_check,
-                self.ctx,
-                self.target,
-                phase_a_b,
-                swept_n_pins <= 1,
-                &active_hints,
-            );
-            for (&(n_fl, uncov, sh_st, probe), outcome) in to_check.iter().zip(outcomes) {
-                match outcome {
-                    parallel_phase_a::PhaseAOutcome::DdLoss(lw) => {
-                        let sidx = sh_st.valid_shapes.iter_ones().next().unwrap_or(0);
-                        let entry = self
-                            .lead_shape_dd_losses
-                            .entry((first_lead, sidx))
-                            .or_default();
-                        if entry.len() < 16 && !entry.contains(&lw) {
-                            entry.push(lw);
-                        }
-                        if swept_n_pins == 1 {
-                            mixed_1pin_for_2pin.push((uncov, sh_st, probe));
+            // Deterministic wave-batched parallel Phase A:
+            //   1. Main-thread O(1) read-only strict-hint sweep certifies all already-hinted
+            //      shapes before and after every hint-extending wave (~0.01ms/shape).
+            //   2. Fixed `WAVE_SIZE` batches (thread-count-independent = 100% deterministic) run
+            //      DD pre-filter + hint-guided search in parallel, applying the exact same anytime
+            //      `phase_a_fail_cap` and blame-free cold-suit-length dampening as sequential mode
+            //      while propagating wave-1 hint discoveries into wave 2+ with zero clobbering.
+            let par_fail_cap = budget.saturating_mul(6);
+            let mut pa_fail_nodes = 0u64;
+            let mut any_pa_win = false;
+            let mut sl_wins = [[0u16; 14]; 4];
+            let mut sl_fails = [[0u16; 14]; 4];
+            let mut sl_iso_fails = [[0u16; 14]; 4];
+            for cst in &self.lines[idx].combo.states {
+                let (cpe, cpw) = explicit_pins_relative_to_root(cst, &self.root, self.ctx);
+                if cpe == pe && cpw == pw {
+                    any_pa_win = true;
+                    for csi in cst.valid_shapes.iter_ones() {
+                        let csh = self.ctx.shapes[csi];
+                        for s in 0..4 {
+                            sl_wins[s][csh[s] as usize] =
+                                sl_wins[s][csh[s] as usize].saturating_add(1);
                         }
                     }
-                    parallel_phase_a::PhaseAOutcome::Win(writes) => {
-                        self.solver.replay_hint_writes(&writes);
+                }
+            }
+            let mut has_hints = !self.solver.hint_tt_is_empty();
+            let mut hints_dirty = true;
+            let mut active_hints: Vec<(usize, u64)> = Vec::new();
+            let mut wave: Vec<(u32, u128, State, State)> =
+                Vec::with_capacity(parallel_phase_a::WAVE_SIZE);
+            let mut cursor = 0usize;
+            while cursor < to_check.len() {
+                wave.clear();
+                while cursor < to_check.len() && wave.len() < parallel_phase_a::WAVE_SIZE {
+                    let item @ (n_fl, uncov, sh_st, probe) = to_check[cursor];
+                    cursor += 1;
+                    let sidx = sh_st.valid_shapes.iter_ones().next().unwrap_or(0);
+                    let sh = self.ctx.shapes[sidx];
+                    if phase_a_b > 0
+                        && has_hints
+                        && crate::exact_sd::can_make_union_strict_hints_with_hull(
+                            std::slice::from_ref(&probe),
+                            probe.valid_shapes,
+                            self.ctx,
+                            self.target,
+                            &self.solver,
+                            4_096,
+                        )
+                        .0
+                    {
+                        any_pa_win = true;
+                        for s in 0..4 {
+                            sl_wins[s][sh[s] as usize] =
+                                sl_wins[s][sh[s] as usize].saturating_add(1);
+                        }
                         winners.push(sh_st);
                         win_weight = win_weight.saturating_add(uncov);
+                        continue;
                     }
-                    parallel_phase_a::PhaseAOutcome::NonWin => {
+                    if phase_a_b > 0 && pa_fail_nodes >= par_fail_cap {
                         non_winners.push((n_fl, uncov, sh_st, probe));
+                        continue;
+                    }
+                    let has_cold_len = (0..4).any(|s| {
+                        let l = sh[s] as usize;
+                        sl_wins[s][l] == 0
+                            && (sl_fails[s][l] >= zero_win_cap
+                                || sl_iso_fails[s][l] >= iso_fail_cap)
+                    });
+                    let has_untested_len = !any_pa_win
+                        && (0..4).any(|s| {
+                            let l = sh[s] as usize;
+                            sl_wins[s][l] == 0 && sl_fails[s][l] == 0
+                        });
+                    if phase_a_b > 0 && has_cold_len && !has_untested_len {
+                        non_winners.push((n_fl, uncov, sh_st, probe));
+                        continue;
+                    }
+                    wave.push(item);
+                }
+                if wave.is_empty() {
+                    break;
+                }
+                if phase_a_b > 0 && hints_dirty {
+                    active_hints = self.solver.active_hint_slots();
+                    hints_dirty = false;
+                }
+                let outcomes = parallel_phase_a::run_phase_a(
+                    &wave,
+                    self.ctx,
+                    self.target,
+                    phase_a_b,
+                    swept_n_pins <= 1,
+                    &active_hints,
+                );
+                for (&(n_fl, uncov, sh_st, probe), outcome) in wave.iter().zip(outcomes) {
+                    let sidx = sh_st.valid_shapes.iter_ones().next().unwrap_or(0);
+                    let sh = self.ctx.shapes[sidx];
+                    match outcome {
+                        parallel_phase_a::PhaseAOutcome::DdLoss(lw, dd_n) => {
+                            pa_fail_nodes = pa_fail_nodes.saturating_add(dd_n / 4);
+                            let entry = self
+                                .lead_shape_dd_losses
+                                .entry((first_lead, sidx))
+                                .or_default();
+                            if entry.len() < 16 && !entry.contains(&lw) {
+                                entry.push(lw);
+                            }
+                            if swept_n_pins == 1 {
+                                mixed_1pin_for_2pin.push((uncov, sh_st, probe));
+                            }
+                        }
+                        parallel_phase_a::PhaseAOutcome::Win(writes) => {
+                            if !writes.is_empty() {
+                                self.solver.replay_hint_writes(&writes);
+                                has_hints = true;
+                                hints_dirty = true;
+                            }
+                            any_pa_win = true;
+                            for s in 0..4 {
+                                sl_wins[s][sh[s] as usize] =
+                                    sl_wins[s][sh[s] as usize].saturating_add(1);
+                            }
+                            winners.push(sh_st);
+                            win_weight = win_weight.saturating_add(uncov);
+                        }
+                        parallel_phase_a::PhaseAOutcome::NonWin(used) => {
+                            pa_fail_nodes = pa_fail_nodes.saturating_add(used);
+                            if phase_a_b > 0 {
+                                let mut non_hot_cnt = 0u8;
+                                let mut last_non_hot = 0usize;
+                                for s in 0..4 {
+                                    if sl_wins[s][sh[s] as usize] == 0 {
+                                        non_hot_cnt += 1;
+                                        last_non_hot = s;
+                                    }
+                                }
+                                if any_pa_win && non_hot_cnt == 1 {
+                                    let li = sh[last_non_hot] as usize;
+                                    sl_iso_fails[last_non_hot][li] =
+                                        sl_iso_fails[last_non_hot][li].saturating_add(1);
+                                }
+                                let mut cold_s = [false; 4];
+                                for s in 0..4 {
+                                    let l = sh[s] as usize;
+                                    cold_s[s] = sl_wins[s][l] == 0
+                                        && (sl_fails[s][l] >= zero_win_cap
+                                            || sl_iso_fails[s][l] >= iso_fail_cap);
+                                }
+                                for s in 0..4 {
+                                    if !(0..4).any(|s2| s2 != s && cold_s[s2]) {
+                                        let l = sh[s] as usize;
+                                        sl_fails[s][l] = sl_fails[s][l].saturating_add(1);
+                                    }
+                                }
+                            }
+                            non_winners.push((n_fl, uncov, sh_st, probe));
+                        }
                     }
                 }
             }
@@ -4668,8 +4785,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // picked up a meaningful family directly from `hint_tt` (`>= 1/32` of candidate weight),
         // merge those proven shapes immediately without speculative joint-warm searches; anytime
         // re-sweeps (`800K -> 1.6M -> ...`) and cold pins run full joint warming.
-        let skip_initial_warm = run_seq
-            && budget <= 600_000
+        let skip_initial_warm = budget <= 600_000
             && !winners.is_empty()
             && win_weight.saturating_mul(32) >= total_cand_weight;
         if warm_if_miss && !warmed_joint && !skip_initial_warm && !non_winners.is_empty() {
@@ -4721,8 +4837,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             let warm_mult = if (!winners.is_empty()
                 && budget <= 800_000
                 && win_weight.saturating_mul(32) >= total_cand_weight)
-                || (run_seq
-                    && swept_n_pins >= 2
+                || (swept_n_pins >= 2
                     && budget <= 600_000
                     && !self.lines[idx].combo.states.is_empty())
             {
@@ -5023,11 +5138,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             // expensive multi-hundred-K rejections respect `total_warm_b` on mobile.
                             let rej_div = if swept_n_pins >= 2 { 4 } else { 8 };
                             let min_charge = (per_probe_b / rej_div).max(20_000);
-                            let charge = if run_seq {
-                                warm_nodes.clamp(min_charge, per_probe_b)
-                            } else {
-                                min_charge
-                            };
+                            let charge = warm_nodes.clamp(min_charge, per_probe_b);
                             spent = spent.saturating_add(charge);
                             if compat_with_core0 && uncov_r > core0_upgrade_w {
                                 core0_upgrade_seed = Some(sh_st);
@@ -5043,9 +5154,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                 let seed_tx = self.solver.begin_hint_tx();
                                 self.solver.reset_search_limits(Some(per_probe_b));
                                 let (ok, _) = self.solver.can_make(&probe, self.ctx, self.target);
-                                if run_seq {
-                                    spent = spent.saturating_add(self.solver.nodes() / 2);
-                                }
+                                spent = spent.saturating_add(self.solver.nodes() / 2);
                                 let solo_ok = !self.solver.aborted() && ok;
                                 // Never leak an incompatible seed's strategy into `lines[idx]`!
                                 self.solver.finish_hint_tx(seed_tx, false);
@@ -5118,7 +5227,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let mut newly_merged: Vec<State> = Vec::new();
         let mut rejected_winners: Vec<State> = Vec::new();
         let phase_b_total = if warm_if_miss {
-            budget.saturating_mul(if run_seq { 8 } else { 12 })
+            budget.saturating_mul(8)
         } else {
             budget.saturating_mul(2)
         };
@@ -6695,7 +6804,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     // `first_lead` yet failed `line`'s `hint_tt` strategy and aborted full union,
                     // it represents a major alternative continuation (e.g. `♣T → ♣9` vs `♣T → ♣AK`,
                     // or `♥K` on `♥3-3` vs `♥4-2`). Offer it as a contending challenger line!
-                    if r_individually_ok && item.budget >= 2_000_000 {
+                    if r_individually_ok && item.budget >= 800_000 {
                         let (r_pe, r_pw) =
                             explicit_pins_relative_to_root(&r_st, &self.root, self.ctx);
                         let n_pins: u32 = r_pe
@@ -6703,7 +6812,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             .chain(r_pw.iter())
                             .map(|m| m.count_ones())
                             .sum();
-                        let max_abort_spawn_pins = (item.budget / 1_000_000) as u32;
+                        let max_abort_spawn_pins =
+                            1u32.saturating_add((item.budget / 2_000_000) as u32);
                         if n_pins <= max_abort_spawn_pins {
                             self.offer_incompatible_seed(idx, r_st, vec![first_lead]);
                         }
