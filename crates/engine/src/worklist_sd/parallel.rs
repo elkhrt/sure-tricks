@@ -347,8 +347,9 @@ pub(super) mod parallel_phase_a {
                             let ws = extract_up_to_two_witnesses(&st, ctx);
                             let mut any_win = false;
                             let mut any_lose = false;
+                            let dd_lim = dead_b.max(100_000);
                             for &(ew, ww) in &ws {
-                                w.dd.reset_search_limits(Some(100_000));
+                                w.dd.reset_search_limits(Some(dd_lim));
                                 let (ok, _) = w.dd.can_make(&shared.to_dd_state(ew, ww), target);
                                 if !w.dd.aborted() {
                                     if ok {
@@ -362,7 +363,7 @@ pub(super) mod parallel_phase_a {
                             if !any_win && any_lose {
                                 if let Some((ew, ww)) = super::high_to_east_witness(&st, ctx) {
                                     if !ws.contains(&(ew, ww)) {
-                                        w.dd.reset_search_limits(Some(100_000));
+                                        w.dd.reset_search_limits(Some(dd_lim));
                                         let (ok, _) =
                                             w.dd.can_make(&shared.to_dd_state(ew, ww), target);
                                         if !w.dd.aborted() && ok {

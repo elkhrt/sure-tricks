@@ -1768,9 +1768,6 @@ impl Solver {
                     }
                     if ok {
                         self.record_killer(ply, player.index(), h);
-                        let k = *decl_key
-                            .get_or_insert_with(|| public_strategy_key(state, ctx.trump));
-                        self.pending_hints.push((k, h));
                         if let Some((key, rel_owners, live)) = tt_info {
                             let rel_k = min_rank_to_rel_k(&child_mr, &live);
                             self.tt
