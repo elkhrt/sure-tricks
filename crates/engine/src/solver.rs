@@ -1292,6 +1292,13 @@ impl Solver {
                     if qt >= need_rem {
                         return (true, None, mr, false);
                     }
+                    if rem >= 3 && need_rem < rem {
+                        if let Some(mr) =
+                            quick_tricks::ew_stop_cashout_with_ranks(state, ctx, need_rem)
+                        {
+                            return (false, None, mr, false);
+                        }
+                    }
                 } else {
                     let need_ew = rem - need_rem + 1;
                     let (qt, mr) =

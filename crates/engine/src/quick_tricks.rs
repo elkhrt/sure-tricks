@@ -1786,19 +1786,19 @@ fn ew_casher_quick_tricks(
         (state.ns_cards[0][ti] | state.ns_cards[1][ti]) == 0
     });
     if active_suits == 0 {
-        if ns_no_trumps {
-            if let Some(res) = ew_no_ns_trump_length_and_cross(
-                state,
-                ctx,
-                leader_is_e,
-                pinned_leader,
-                pinned_partner,
-                rem,
-                0,
-                cutoff,
-            ) {
-                return res;
-            }
+        if let Some(res) = ew_length_trump_and_cross(
+            state,
+            ctx,
+            ns_safe,
+            ns_no_trumps,
+            leader_is_e,
+            pinned_leader,
+            pinned_partner,
+            rem,
+            0,
+            cutoff,
+        ) {
+            return res;
         }
         return (0, [13; 4]);
     }
@@ -1865,11 +1865,13 @@ fn ew_casher_quick_tricks(
         }
     }
 
-    // 3. No-NS-trump length establishment + 1-cross to partner (`leader -> partner via e -> cash`).
-    if ns_no_trumps && best < cutoff {
-        if let Some(res) = ew_no_ns_trump_length_and_cross(
+    // 3. Length establishment, partner 1/2-cross, shared-suit unblock, and trump-draw cashout.
+    if best < cutoff {
+        if let Some(res) = ew_length_trump_and_cross(
             state,
             ctx,
+            ns_safe,
+            ns_no_trumps,
             leader_is_e,
             pinned_leader,
             pinned_partner,
@@ -1900,16 +1902,19 @@ fn ew_casher_quick_tricks(
     (best, mr)
 }
 
-/// Exact existential EW cashout bound when N/S hold no trumps (`ctx.trump.is_none()` or both N/S
-/// trump-void), covering:
-///   (a) leader multi-suit top + length-established cashers, and
-///   (b) leader disjoint top/length cashers -> 1 entry cross in `e` -> partner multi-suit
-///       top + length-established cashers,
-/// with an exact PartitionTT `min_rank` witness (leaving established spot cards unconstrained).
+/// Exact existential EW cashout bound on a single valid shape witness, covering:
+///   - When N/S hold no trumps: leader length establishment, 1-cross, shared-suit unblocking
+///     (`A x` -> `K Q J x x`) into partner's cashers, and 2-cross round-trip cashing.
+///   - When N/S hold trumps: unruffed (`<= ns_safe[s]`) leader/partner 1-cross cashing plus
+///     leader or partner trump-drawing (`>= max_ns[ti]`) followed by unrestricted side cashers,
+///     ensuring neither defender is ever forced to ruff their partner's side winners.
+/// Returns an exact PartitionTT `min_rank` witness (established spot cards stay unconstrained).
 #[allow(clippy::too_many_arguments)]
-fn ew_no_ns_trump_length_and_cross(
+fn ew_length_trump_and_cross(
     state: &State,
     ctx: &RootContext,
+    ns_safe: &[u8; 4],
+    ns_no_trumps: bool,
     leader_is_e: bool,
     pinned_l: &[SuitMask; 4],
     pinned_p: &[SuitMask; 4],
@@ -1917,57 +1922,76 @@ fn ew_no_ns_trump_length_and_cross(
     prev_best: u8,
     cutoff: u8,
 ) -> Option<(u8, [u8; 4])> {
-    // Per suit and side (0 = leader, 1 = partner): prefix bitmasks `pref[side][s][k]` of the top
-    // `k` consecutive opponent masters above `ns_s` not pinned to the opposite defender, plus
-    // lowest rank `pref_lr[side][s][k]` of those `k` masters.
     let mut pref = [[[0u16; 14]; 4]; 2];
     let mut pref_lr = [[[13u8; 14]; 4]; 2];
     let mut tlen = [[0u8; 4]; 2];
+    let mut all_pref = [[0u16; 14]; 4];
+    let mut all_lr = [[13u8; 14]; 4];
+    let mut alen = [0u8; 4];
     let mut max_ns = [0u8; 4];
-    let mut ceil = 0u8;
+    let mut ceil_full = 0u8;
+    let mut ceil_safe = 0u8;
 
     for s in 0..4 {
         let opp_s = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
         let ns_s = state.ns_cards[0][s] | state.ns_cards[1][s];
-        if opp_s <= ns_s {
-            continue;
-        }
         let mn = (state.ns_cards[0][s].count_ones() as u8)
             .max(state.ns_cards[1][s].count_ones() as u8);
         max_ns[s] = mn;
+        if opp_s <= ns_s {
+            continue;
+        }
         let above = if ns_s == 0 {
             opp_s
         } else {
             opp_s & !((1u16 << (top_rank(ns_s) + 1)) - 1)
         };
-        for side in 0..2 {
-            let opp_pin = if side == 0 { pinned_p[s] } else { pinned_l[s] };
-            let mut m = above;
-            let mut k = 0usize;
-            let mut acc = 0u16;
-            while m != 0 {
-                let r = top_rank(m);
-                let bit = 1u16 << r;
-                m ^= bit;
-                if (opp_pin & bit) != 0 {
-                    break;
+        let mut am = above;
+        let mut ak = 0usize;
+        let mut aacc = 0u16;
+        let mut blocked = [false; 2];
+        while am != 0 {
+            let r = top_rank(am);
+            let bit = 1u16 << r;
+            am ^= bit;
+            ak += 1;
+            aacc |= bit;
+            all_pref[s][ak] = aacc;
+            all_lr[s][ak] = r;
+            for side in 0..2 {
+                if !blocked[side] {
+                    let opp_pin = if side == 0 { pinned_p[s] } else { pinned_l[s] };
+                    if (opp_pin & bit) != 0 {
+                        blocked[side] = true;
+                    } else {
+                        pref[side][s][ak] = aacc;
+                        pref_lr[side][s][ak] = r;
+                        tlen[side][s] = ak as u8;
+                    }
                 }
-                k += 1;
-                acc |= bit;
-                pref[side][s][k] = acc;
-                pref_lr[side][s][k] = r;
             }
-            tlen[side][s] = k as u8;
         }
-        let max_tl = tlen[0][s].max(tlen[1][s]);
-        let suit_cap = if max_tl >= mn.max(1) || mn == 0 {
-            opp_s.count_ones() as u8
+        alen[s] = ak as u8;
+        let opp_cnt = opp_s.count_ones() as u8;
+        let suit_cap = if ak as u8 >= mn.max(1) || mn == 0 {
+            opp_cnt
         } else {
-            max_tl
+            ak as u8
         };
-        ceil = ceil.saturating_add(suit_cap);
+        ceil_full = ceil_full.saturating_add(suit_cap);
+        ceil_safe = ceil_safe.saturating_add(suit_cap.min(ns_safe[s]));
     }
-    if ceil.min(rem) <= prev_best || (cutoff < rem && ceil < cutoff) {
+    let ceil = if ns_no_trumps {
+        ceil_full
+    } else {
+        let ti = ctx.trump.unwrap().index();
+        if tlen[0][ti].max(tlen[1][ti]) >= max_ns[ti] {
+            ceil_full
+        } else {
+            ceil_safe
+        }
+    };
+    if ceil.min(rem) <= prev_best || ceil < cutoff {
         return None;
     }
 
@@ -1985,11 +2009,11 @@ fn ew_no_ns_trump_length_and_cross(
     ];
     let fl = state.floating;
 
-    // Max consecutive tricks `side` can win in suit `s` (keeping lead in `side`) on a shape with
-    // remaining lengths `(my_rem, ot_rem)`, returning `(tricks, min_rank_s)`.
-    let suit_run = |side: usize, s: usize, my_rem: u8, ot_rem: u8| -> (u8, u8) {
+    // Max consecutive tricks `side` can win in `s` (capped by `cap`), returning `(tricks, mr_s)`.
+    let suit_run = |side: usize, s: usize, my_rem: u8, ot_rem: u8, cap: u8| -> (u8, u8) {
         let tl = tlen[side][s];
-        if tl == 0 || my_rem == 0 {
+        let lim = my_rem.min(cap);
+        if tl == 0 || lim == 0 {
             return (0, 13);
         }
         let (my_pin, ot_pin) = if side == 0 {
@@ -1998,16 +2022,12 @@ fn ew_no_ns_trump_length_and_cross(
             (pinned_p[s], pinned_l[s])
         };
         let mn = max_ns[s];
-        // Pure-floating or pure-pinned void-NS suit: completely rank-free (`mr = 13`).
         if mn == 0 && ot_pin == 0 && (my_pin == 0 || fl[s] == 0) {
-            return (my_rem, 13);
+            return (lim, 13);
         }
-        // Largest `k <= min(tl, my_rem)` s.t. `|my_pin ∪ (pref[k] & fl)| <= my_rem`.
         let mut c_top = 0u8;
-        let max_k = tl.min(my_rem);
-        for k in (1..=max_k).rev() {
-            let need = (my_pin | (pref[side][s][k as usize] & fl[s])).count_ones() as u8;
-            if need <= my_rem {
+        for k in (1..=tl.min(lim)).rev() {
+            if ((my_pin | (pref[side][s][k as usize] & fl[s])).count_ones() as u8) <= my_rem {
                 c_top = k;
                 break;
             }
@@ -2018,20 +2038,15 @@ fn ew_no_ns_trump_length_and_cross(
         let mut best_c = c_top;
         let mut best_mr = pref_lr[side][s][c_top as usize];
 
-        // Length establishment: play top `mn_eff = mn.max(1)` masters (exhausting both N and S),
-        // then run remaining cards that strictly outrank all of opposite defender's remaining cards.
         let mn_eff = mn.max(1);
-        if tl >= mn_eff && my_rem > best_c {
+        if tl >= mn_eff && lim > best_c {
             let req = pref[side][s][mn_eff as usize];
             if ((my_pin | (req & fl[s])).count_ones() as u8) <= my_rem {
                 let len_c = if ot_rem <= mn_eff {
-                    // Opposite defender shows out by round `mn_eff` -> all `my_rem` cards cash!
-                    my_rem
+                    lim
                 } else if ot_pin == 0 {
-                    // Assign opposite defender the `ot_rem` lowest floating cards; every floating
-                    // card assigned to `side` outranks all of opposite defender's remaining cards.
                     let my_low_pin = (my_pin & !req).count_ones() as u8;
-                    my_rem.saturating_sub(my_low_pin)
+                    my_rem.saturating_sub(my_low_pin).min(lim)
                 } else {
                     0
                 };
@@ -2043,6 +2058,81 @@ fn ew_no_ns_trump_length_and_cross(
         }
         (best_c, best_mr)
     };
+
+    // Shared-suit unblock (`leader` cashes `k1` top masters in `u`, then leads a low `u` to
+    // `partner`'s next masters + established length), transferring lead to `partner`.
+    let unblock_to_partner = |u: usize, lr: u8, pr: u8| -> (u8, u8) {
+        let max_k1 = tlen[0][u]
+            .min(lr.saturating_sub(1))
+            .min(pr.saturating_sub(1));
+        if max_k1 == 0 || alen[u] < 2 {
+            return (0, 13);
+        }
+        let (mut best_u, mut best_umr) = (0u8, 13u8);
+        for k1 in 1..=max_k1 {
+            let top_k1 = all_pref[u][k1 as usize];
+            if ((pinned_l[u] | (top_k1 & fl[u])).count_ones() as u8) > lr {
+                break;
+            }
+            // Count consecutive masters `k1 + 1 ..= k1 + k2_max` not pinned to leader.
+            let mut k2_max = 0u8;
+            while k1 + k2_max < alen[u] {
+                let nxt = all_pref[u][(k1 + k2_max + 1) as usize] ^ all_pref[u][(k1 + k2_max) as usize];
+                if (pinned_l[u] & nxt) != 0 {
+                    break;
+                }
+                k2_max += 1;
+            }
+            if k2_max == 0 {
+                continue;
+            }
+            let max_k2 = k2_max.min(pr - k1);
+            let mut c_top = 0u8;
+            for k2 in (1..=max_k2).rev() {
+                let mid = all_pref[u][(k1 + k2) as usize] ^ top_k1;
+                if ((pinned_p[u] | (mid & fl[u])).count_ones() as u8) <= pr {
+                    c_top = k1 + k2;
+                    break;
+                }
+            }
+            if c_top > best_u {
+                best_u = c_top;
+                best_umr = all_lr[u][c_top as usize];
+            }
+            // Length establishment after `m_need = max(max_ns[u], k1 + 1)` rounds.
+            let m_need = max_ns[u].max(k1 + 1);
+            if k1 + k2_max >= m_need && pr >= m_need && pr > best_u {
+                let mid = all_pref[u][m_need as usize] ^ top_k1;
+                if ((pinned_p[u] | (mid & fl[u])).count_ones() as u8) <= pr {
+                    let len_u = if lr <= m_need {
+                        pr
+                    } else if (pinned_l[u] & !top_k1) == 0 {
+                        let p_low_pin = (pinned_p[u] & !mid).count_ones() as u8;
+                        pr.saturating_sub(p_low_pin.saturating_sub(k1))
+                    } else {
+                        0
+                    };
+                    if len_u > best_u {
+                        best_u = len_u;
+                        best_umr = all_lr[u][m_need as usize];
+                    }
+                }
+            }
+        }
+        (best_u, best_umr)
+    };
+
+    // Memoize `suit_run` per `(side, s, my_rem, full_flag)` (since `ot_rem = opp_cnt[s] - my_rem`
+    // is uniquely determined by `my_rem`) so multi-shape states evaluate each length at most once.
+    let mut sr_cache = [[[(255u8, 13u8); 14]; 4]; 4];
+    let mut suit_run_cached =
+        |side: usize, s: usize, my_rem: u8, ot_rem: u8, cap: u8| -> (u8, u8) {
+            let slot = &mut sr_cache[side * 2 + usize::from(cap == 13)][s][my_rem as usize];
+            if slot.0 == 255 {
+                *slot = suit_run(side, s, my_rem, ot_rem, cap);
+            }
+            *slot
+        };
 
     let mut best = prev_best;
     let mut best_mr = [13u8; 4];
@@ -2072,69 +2162,732 @@ fn ew_no_ns_trump_length_and_cross(
             continue;
         }
 
-        let mut lc = [0u8; 4];
-        let mut lmr = [13u8; 4];
-        let mut pc = [0u8; 4];
-        let mut pmr = [13u8; 4];
-        let mut l_sum = 0u8;
-        let mut p_sum = 0u8;
-        for s in 0..4 {
-            let (c0, m0) = suit_run(0, s, l_rem[s], p_rem[s]);
-            lc[s] = c0;
-            lmr[s] = m0;
-            l_sum = l_sum.saturating_add(c0);
-            let (c1, m1) = suit_run(1, s, p_rem[s], l_rem[s]);
-            pc[s] = c1;
-            pmr[s] = m1;
-            p_sum = p_sum.saturating_add(c1);
-        }
-
-        // (a) Leader alone cashes top + length-established suits.
-        let l_tot = l_sum.min(rem);
-        if l_tot > best {
-            best = l_tot;
-            best_mr = lmr;
-            if best >= cutoff {
-                return Some((best, best_mr));
-            }
-        }
-
-        // (b) Leader cashes disjoint suits (`pc[s] == 0`), crosses in `e` (`l_rem[e] >= 1`,
-        //     `pc[e] >= 1`), and partner cashes all `pc` suits (`p_sum` tricks including `e`).
-        let p_tot = p_sum.min(rem);
-        if p_tot == 0 {
-            continue;
-        }
-        let has_entry = (0..4).any(|e| pc[e] > 0 && l_rem[e] > 0);
-        if !has_entry {
-            continue;
-        }
-        let mut mr = pmr;
-        let mut tot = p_tot;
-        if tot < rem {
-            let mut spare = rem - tot;
+        if ns_no_trumps {
+            let (mut lc, mut lmr) = ([0u8; 4], [13u8; 4]);
+            let (mut pc, mut pmr) = ([0u8; 4], [13u8; 4]);
+            let (mut l_sum, mut p_sum) = (0u8, 0u8);
             for s in 0..4 {
-                if spare == 0 {
-                    break;
+                let (c0, m0) = suit_run_cached(0, s, l_rem[s], p_rem[s], 13);
+                lc[s] = c0;
+                lmr[s] = m0;
+                l_sum = l_sum.saturating_add(c0);
+                let (c1, m1) = suit_run_cached(1, s, p_rem[s], l_rem[s], 13);
+                pc[s] = c1;
+                pmr[s] = m1;
+                p_sum = p_sum.saturating_add(c1);
+            }
+
+            // (a1) Leader alone cashes top + length-established suits.
+            let l_tot = l_sum.min(rem);
+            if l_tot > best {
+                best = l_tot;
+                best_mr = lmr;
+                if best >= cutoff {
+                    return Some((best, best_mr));
                 }
-                if pc[s] == 0 && lc[s] > 0 {
-                    let add = lc[s].min(spare);
-                    tot += add;
-                    spare -= add;
-                    mr[s] = mr[s].min(lmr[s]);
+            }
+
+            // (a2) 1-cross: leader disjoint suits -> `e` -> partner cashes all `pc` suits.
+            if p_sum > 0 && (0..4).any(|e| pc[e] > 0 && l_rem[e] > 0) {
+                let mut mr = pmr;
+                let mut tot = p_sum.min(rem);
+                for s in 0..4 {
+                    if tot >= rem {
+                        break;
+                    }
+                    if pc[s] == 0 && lc[s] > 0 {
+                        tot += lc[s].min(rem - tot);
+                        mr[s] = mr[s].min(lmr[s]);
+                    }
+                }
+                if tot > best {
+                    best = tot;
+                    best_mr = mr;
+                    if best >= cutoff {
+                        return Some((best, best_mr));
+                    }
+                }
+
+                // (a3) 2-cross round-trip: leader pre-cash -> `e1` -> partner mid-cash -> `e2` -> leader.
+                for e1 in 0..4 {
+                    if pc[e1] == 0 || l_rem[e1] == 0 || pc[e1] >= rem {
+                        continue;
+                    }
+                    for e2 in 0..4 {
+                        if e2 == e1 || lc[e2] == 0 || p_rem[e2] == 0 {
+                            continue;
+                        }
+                        let mut mr2 = [13u8; 4];
+                        mr2[e1] = pmr[e1];
+                        let mut after_p = pc[e1];
+                        for s in 0..4 {
+                            if s != e1 && s != e2 && pc[s] > lc[s] && after_p < rem {
+                                after_p += pc[s].min(rem - after_p);
+                                mr2[s] = pmr[s];
+                            }
+                        }
+                        if after_p >= rem {
+                            continue;
+                        }
+                        let mut tot2 = after_p + lc[e2].min(rem - after_p);
+                        mr2[e2] = lmr[e2];
+                        for s in 0..4 {
+                            if s != e1 && s != e2 && lc[s] >= pc[s] && lc[s] > 0 && tot2 < rem {
+                                tot2 += lc[s].min(rem - tot2);
+                                mr2[s] = lmr[s];
+                            }
+                        }
+                        if tot2 > best {
+                            best = tot2;
+                            best_mr = mr2;
+                            if best >= cutoff {
+                                return Some((best, best_mr));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // (a4) Shared-suit unblock: leader cashes top `k1` in `u`, crosses in `u` to partner's
+            //      remaining winners in `u`, then partner cashes `pc[s]` (`s != u`), with optional
+            //      pre-cash of disjoint `lc[s]` (`pc[s] == 0, s != u`) by leader.
+            for u in 0..4 {
+                if p_rem[u] <= pc[u] || l_rem[u] < 2 {
+                    continue;
+                }
+                let (uc, umr) = unblock_to_partner(u, l_rem[u], p_rem[u]);
+                if uc <= pc[u] {
+                    continue;
+                }
+                let mut mr = [13u8; 4];
+                mr[u] = umr;
+                let mut tot = uc.min(rem);
+                for s in 0..4 {
+                    if s != u && pc[s] > 0 && tot < rem {
+                        tot += pc[s].min(rem - tot);
+                        mr[s] = pmr[s];
+                    }
+                }
+                for s in 0..4 {
+                    if s != u && pc[s] == 0 && lc[s] > 0 && tot < rem {
+                        tot += lc[s].min(rem - tot);
+                        mr[s] = lmr[s];
+                    }
+                }
+                if tot > best {
+                    best = tot;
+                    best_mr = mr;
+                    if best >= cutoff {
+                        return Some((best, best_mr));
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Trump contract with at least one N/S trump remaining (`ti`, `max_ns_t >= 1`).
+        let ti = ctx.trump.unwrap().index();
+        let max_ns_t = max_ns[ti];
+        let (mut lc_s, mut lmr_s) = ([0u8; 4], [13u8; 4]);
+        let (mut pc_s, mut pmr_s) = ([0u8; 4], [13u8; 4]);
+        for s in 0..4 {
+            let (c0, m0) = suit_run_cached(0, s, l_rem[s], p_rem[s], ns_safe[s]);
+            lc_s[s] = c0;
+            lmr_s[s] = m0;
+            let (c1, m1) = suit_run_cached(1, s, p_rem[s], l_rem[s], ns_safe[s]);
+            pc_s[s] = c1;
+            pmr_s[s] = m1;
+        }
+
+        // (b1) Leader alone (trump winners first, then unruffed side winners while partner still
+        //      holds non-trump cards so partner is never forced to ruff).
+        {
+            let lt = lc_s[ti];
+            let draws_all = lt >= max_ns_t;
+            let side_cap = rem.saturating_sub(p_rem[ti].max(lt));
+            let mut mr = [13u8; 4];
+            if lt > 0 {
+                mr[ti] = lmr_s[ti];
+            }
+            let mut side_tot = 0u8;
+            for s in 0..4 {
+                if s == ti || side_tot >= side_cap {
+                    continue;
+                }
+                let (cs, ms) = if draws_all {
+                    suit_run_cached(0, s, l_rem[s], p_rem[s], 13)
+                } else {
+                    (lc_s[s], lmr_s[s])
+                };
+                if cs > 0 {
+                    side_tot += cs.min(side_cap - side_tot);
+                    mr[s] = ms;
+                }
+            }
+            let tot = lt + side_tot;
+            if tot > best {
+                best = tot;
+                best_mr = mr;
+                if best >= cutoff {
+                    return Some((best, best_mr));
+                }
+            }
+
+            // (b1') Leader draws all N/S trumps (`lt >= max_ns_t`), cashes optional disjoint side
+            //       suits, then crosses in `e != ti` to partner's unrestricted side cashers.
+            if draws_all {
+                let mut pc_f = [0u8; 4];
+                let mut pmr_f = [13u8; 4];
+                let mut has_e = false;
+                for s in 0..4 {
+                    if s != ti {
+                        let (c1, m1) = suit_run_cached(1, s, p_rem[s], l_rem[s], 13);
+                        pc_f[s] = c1;
+                        pmr_f[s] = m1;
+                        if c1 > 0 && l_rem[s] > 0 {
+                            has_e = true;
+                        }
+                    }
+                }
+                let both_side_cap = rem.saturating_sub(l_rem[ti].max(p_rem[ti]));
+                if has_e && both_side_cap > 0 {
+                    let mut mr2 = [13u8; 4];
+                    mr2[ti] = lmr_s[ti];
+                    let mut used = 0u8;
+                    // Cash an entry suit `e` first so `used >= 1` guarantees crossing succeeded.
+                    let e0 = (0..4).find(|&e| e != ti && pc_f[e] > 0 && l_rem[e] > 0).unwrap();
+                    used += pc_f[e0].min(both_side_cap);
+                    mr2[e0] = pmr_f[e0];
+                    for s in 0..4 {
+                        if s != ti && s != e0 && pc_f[s] > 0 && used < both_side_cap {
+                            used += pc_f[s].min(both_side_cap - used);
+                            mr2[s] = pmr_f[s];
+                        }
+                    }
+                    for s in 0..4 {
+                        if s != ti && pc_f[s] == 0 && used < both_side_cap {
+                            let (c0, m0) = suit_run_cached(0, s, l_rem[s], p_rem[s], 13);
+                            if c0 > 0 {
+                                used += c0.min(both_side_cap - used);
+                                mr2[s] = m0;
+                            }
+                        }
+                    }
+                    let tot2 = lt + used;
+                    if tot2 > best {
+                        best = tot2;
+                        best_mr = mr2;
+                        if best >= cutoff {
+                            return Some((best, best_mr));
+                        }
+                    }
                 }
             }
         }
-        if tot > best {
-            best = tot;
-            best_mr = mr;
-            if best >= cutoff {
-                return Some((best, best_mr));
+
+        // (b2) Leader crosses in trump (`l_rem[ti] > 0`) to partner who draws all N/S trumps
+        //      (`pc_s[ti] >= max_ns_t`) and runs unrestricted side cashers.
+        if pc_s[ti] >= max_ns_t && l_rem[ti] > 0 {
+            let pt = pc_s[ti];
+            let side_cap = rem.saturating_sub(l_rem[ti].max(pt));
+            let mut mr = [13u8; 4];
+            mr[ti] = pmr_s[ti];
+            let mut side_tot = 0u8;
+            for s in 0..4 {
+                if s != ti && side_tot < side_cap {
+                    let (c1, m1) = suit_run_cached(1, s, p_rem[s], l_rem[s], 13);
+                    if c1 > 0 {
+                        side_tot += c1.min(side_cap - side_tot);
+                        mr[s] = m1;
+                    }
+                }
+            }
+            let tot = pt + side_tot;
+            if tot > best {
+                best = tot;
+                best_mr = mr;
+                if best >= cutoff {
+                    return Some((best, best_mr));
+                }
+            }
+        }
+
+        // (b3) Unruffed 1-cross with N/S trumps still out: disjoint suits (`<= ns_safe[s]`), total
+        //      side tricks `<= rem - max(l_rem[ti], p_rem[ti])` so neither defender can ever be
+        //      forced to ruff or discard a kept winner.
+        if let Some(e0) = (0..4).find(|&e| pc_s[e] > 0 && l_rem[e] > 0) {
+            let pt = pc_s[ti];
+            let pre_t = if pt == 0 { lc_s[ti] } else { 0 };
+            let side_cap = rem.saturating_sub(l_rem[ti].max(p_rem[ti]));
+            if e0 == ti || side_cap > 0 {
+                let mut mr = [13u8; 4];
+                if pt > 0 {
+                    mr[ti] = pmr_s[ti];
+                } else if pre_t > 0 {
+                    mr[ti] = lmr_s[ti];
+                }
+                let mut used = 0u8;
+                if e0 != ti {
+                    used += pc_s[e0].min(side_cap);
+                    mr[e0] = pmr_s[e0];
+                }
+                for s in 0..4 {
+                    if s != ti && s != e0 && pc_s[s] > 0 && used < side_cap {
+                        used += pc_s[s].min(side_cap - used);
+                        mr[s] = pmr_s[s];
+                    }
+                }
+                for s in 0..4 {
+                    if s != ti && pc_s[s] == 0 && lc_s[s] > 0 && used < side_cap {
+                        used += lc_s[s].min(side_cap - used);
+                        mr[s] = lmr_s[s];
+                    }
+                }
+                let tot = pre_t + pt + used;
+                if tot > best {
+                    best = tot;
+                    best_mr = mr;
+                    if best >= cutoff {
+                        return Some((best, best_mr));
+                    }
+                }
             }
         }
     }
 
     (best > prev_best).then_some((best, best_mr))
+}
+
+/// Exact existential defense stop-and-cashout refutation when N/S is on lead (`trick_len == 0`,
+/// `need_ew = rem - need_rem + 1 >= 2`), in both NT and trump contracts.
+///
+/// Returns `Some(min_rank)` when there exists a valid layout `(E, W)` and bank defender `H` holding
+/// `B >= need_ew` un-squeezable top/length-established winners (with at least one partner entry
+/// card in a bank suit) such that N/S can score at most `D < need_rem` tricks (including any trump
+/// tricks or side-suit ruffs) before losing the lead, with exact anti-squeeze and unruffed-bank
+/// invariants (`D + B + n_stop_H <= rem`, `D + 1 + n_stop_P <= rem`, and in trump contracts every
+/// side bank suit satisfies `b[s] <= ns_safe[s] - (D + 1)` and partner keeps non-trumps throughout).
+pub(crate) fn ew_stop_cashout_with_ranks(
+    state: &State,
+    ctx: &RootContext,
+    need_rem: u8,
+) -> Option<[u8; 4]> {
+    if state.trick_len != 0
+        || !state.lead.is_declarer_side()
+        || state.valid_shapes.is_empty()
+    {
+        return None;
+    }
+    let rem = ctx.cards_per_hand.saturating_sub(state.tricks_played);
+    if rem < 3 || need_rem == 0 || need_rem >= rem {
+        return None;
+    }
+    let need_ew = rem - need_rem + 1;
+    if state.has_cond() {
+        let (b1, b2) = state.split_cond_branches(ctx);
+        return ew_stop_cashout_with_ranks(&b1, ctx, need_rem)
+            .or_else(|| ew_stop_cashout_with_ranks(&b2, ctx, need_rem));
+    }
+    let ti_opt = ctx.trump.map(Suit::index);
+    let ns_trumps_total: u8 = ti_opt.map_or(0, |ti| {
+        (state.ns_cards[0][ti].count_ones() + state.ns_cards[1][ti].count_ones()) as u8
+    });
+    let ns_safe = if ns_trumps_total > 0 {
+        compute_ew_safe_rounds(state, ctx)
+    } else {
+        [13; 4]
+    };
+
+    // Fast O(1) reject: at least one suit must have an unruffable opponent master strictly above N/S.
+    let mut any_master = false;
+    for s in 0..4 {
+        if ns_safe[s] >= 1 || Some(s) == ti_opt {
+            let opp_s = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
+            if opp_s > (state.ns_cards[0][s] | state.ns_cards[1][s]) {
+                any_master = true;
+                break;
+            }
+        }
+    }
+    if !any_master {
+        return None;
+    }
+
+    // Precompute per-suit top opponent master runs for East (0) and West (1) and stopper info.
+    // `pos_stop_side[s]`: `0` = East guards `Kx` behind North's lone `A`, `1` = West guards `Kx`
+    // behind South's lone `A`, `2` = none (`ca == 1` positional single-honor stop: unfinessable
+    // because the defender sitting directly after the lone `A` plays `K` on any non-`A` lead and
+    // ducks `x` under `A`).
+    let mut pref = [[[0u16; 14]; 4]; 2];
+    let mut pref_lr = [[[13u8; 14]; 4]; 2];
+    let mut tlen = [[0u8; 4]; 2];
+    let mut max_ns = [0u8; 4];
+    let mut stop_rank = [13u8; 4];
+    let mut stop_mask = [0u16; 4];
+    let mut ns_above_stop = [0u8; 4];
+    let mut pos_stop_bit = [0u16; 4];
+    let mut pos_stop_rank = [13u8; 4];
+    let mut pos_stop_side = [2u8; 4];
+    let mut bank_ceil = [0u8; 2];
+    let mut min_d_side = 0u8;
+    let mut forced_nonbank_side = false;
+
+    for s in 0..4 {
+        let is_trump = Some(s) == ti_opt;
+        let opp_s = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
+        let ns_s = state.ns_cards[0][s] | state.ns_cards[1][s];
+        let mn = (state.ns_cards[0][s].count_ones() as u8)
+            .max(state.ns_cards[1][s].count_ones() as u8);
+        max_ns[s] = mn;
+        if opp_s == 0 {
+            if !is_trump {
+                min_d_side = min_d_side.saturating_add(mn);
+                if mn > 0 {
+                    forced_nonbank_side = true;
+                }
+            }
+            continue;
+        }
+        let r_hi = top_rank(opp_s);
+        if opp_s <= ns_s {
+            if !is_trump && mn > 0 {
+                forced_nonbank_side = true;
+            }
+            // When `ns_trumps_total == 0`, N/S cannot ruff out a side stopper, so to cap N/S at
+            // `ca` tricks without a finesse either:
+            //   (1) one defender holds `ca + 1` splitters above all N/S cards below `r_hi`
+            //       (e.g. `KQ` under `A`, `QJT` under `AK`), or
+            //   (2) `ca == 1` and the defender directly after N/S's lone `A` (East behind North,
+            //       West behind South) holds guarded `Kx` (`rem >= 2`).
+            if ns_trumps_total == 0 {
+                let ca = (ns_s >> (r_hi + 1)).count_ones() as u8;
+                if ca < mn {
+                    let mut can_stop = false;
+                    if ca == 1 {
+                        pos_stop_bit[s] = 1u16 << r_hi;
+                        pos_stop_rank[s] = r_hi;
+                        pos_stop_side[s] = if (state.ns_cards[0][s] >> (r_hi + 1)) != 0 {
+                            0 // East sits directly after North's lone top card
+                        } else {
+                            1 // West sits directly after South's lone top card
+                        };
+                        can_stop = true;
+                    }
+                    let ns_below = ns_s & ((1u16 << r_hi) - 1);
+                    let split_pool = if ns_below == 0 {
+                        opp_s
+                    } else {
+                        opp_s & !((1u16 << (top_rank(ns_below) + 1)) - 1)
+                    };
+                    if (split_pool.count_ones() as u8) > ca {
+                        let mut pm = split_pool;
+                        let mut sm = 0u16;
+                        let mut lr = r_hi;
+                        for _ in 0..=ca {
+                            lr = top_rank(pm);
+                            let b = 1u16 << lr;
+                            pm ^= b;
+                            sm |= b;
+                        }
+                        stop_rank[s] = lr;
+                        stop_mask[s] = sm;
+                        can_stop = true;
+                    }
+                    if can_stop {
+                        ns_above_stop[s] = ca;
+                        min_d_side = min_d_side.saturating_add(ca);
+                        continue;
+                    }
+                }
+            }
+            if !is_trump {
+                min_d_side = min_d_side.saturating_add(mn);
+            }
+            continue;
+        }
+        // `opp_s > ns_s`: when `ns_trumps_total == 0`, lone `r_hi` stops suit `s` (`ca = 0`).
+        if ns_trumps_total == 0 {
+            stop_rank[s] = r_hi;
+            stop_mask[s] = 1u16 << r_hi;
+        }
+        let above = if ns_s == 0 {
+            opp_s
+        } else {
+            opp_s & !((1u16 << (top_rank(ns_s) + 1)) - 1)
+        };
+        let opp_cnt = opp_s.count_ones() as u8;
+        for side in 0..2 {
+            let opp_pin = if side == 0 { state.pinned_w[s] } else { state.pinned_e[s] };
+            let mut m = above;
+            let mut k = 0usize;
+            let mut acc = 0u16;
+            while m != 0 {
+                let r = top_rank(m);
+                let bit = 1u16 << r;
+                m ^= bit;
+                if (opp_pin & bit) != 0 {
+                    break;
+                }
+                k += 1;
+                acc |= bit;
+                pref[side][s][k] = acc;
+                pref_lr[side][s][k] = r;
+            }
+            tlen[side][s] = k as u8;
+            let lim = if is_trump { 13 } else { ns_safe[s] };
+            let cap = if k as u8 >= mn.max(1) { opp_cnt } else { k as u8 };
+            bank_ceil[side] = bank_ceil[side].saturating_add(cap.min(lim));
+        }
+        if !is_trump && mn > 0 && (ns_safe[s] == 0 || (tlen[0][s] == 0 && tlen[1][s] == 0)) {
+            forced_nonbank_side = true;
+            if ns_trumps_total > 0 {
+                min_d_side = min_d_side.saturating_add(mn);
+            }
+        }
+    }
+    if ns_trumps_total > 0 {
+        let ti = ti_opt.unwrap();
+        if forced_nonbank_side || (tlen[0][ti] == 0 && tlen[1][ti] == 0) {
+            min_d_side = min_d_side.saturating_add(ns_trumps_total);
+        }
+    }
+    if min_d_side >= need_rem || (bank_ceil[0] < need_ew && bank_ceil[1] < need_ew) {
+        return None;
+    }
+
+    let fix_e = [
+        state.played_e[0] + state.pinned_e[0].count_ones() as u8,
+        state.played_e[1] + state.pinned_e[1].count_ones() as u8,
+        state.played_e[2] + state.pinned_e[2].count_ones() as u8,
+        state.played_e[3] + state.pinned_e[3].count_ones() as u8,
+    ];
+    let fix_w = [
+        state.played_w[0] + state.pinned_w[0].count_ones() as u8,
+        state.played_w[1] + state.pinned_w[1].count_ones() as u8,
+        state.played_w[2] + state.pinned_w[2].count_ones() as u8,
+        state.played_w[3] + state.pinned_w[3].count_ones() as u8,
+    ];
+    let fl = state.floating;
+
+    for idx in state.valid_shapes.iter_ones() {
+        let sh = ctx.shapes[idx];
+        let mut ok_sh = true;
+        let mut er = [0u8; 4];
+        let mut wr = [0u8; 4];
+        for s in 0..4 {
+            let wo = ctx.opp_counts[s] - sh[s];
+            if sh[s] < fix_e[s] || wo < fix_w[s] {
+                ok_sh = false;
+                break;
+            }
+            er[s] = sh[s] - state.played_e[s];
+            wr[s] = wo - state.played_w[s];
+        }
+        if !ok_sh {
+            continue;
+        }
+
+        for side in 0..2 {
+            if bank_ceil[side] < need_ew {
+                continue;
+            }
+            let (h_rem, p_rem, pin_h, pin_p) = if side == 0 {
+                (&er, &wr, &state.pinned_e, &state.pinned_w)
+            } else {
+                (&wr, &er, &state.pinned_w, &state.pinned_e)
+            };
+            // Compute available bank tricks in each suit for `H` (ordering suits with `p_rem > 0`
+            // and `max_ns > 0` first so we secure `s_cross` and block NS suits simultaneously).
+            let mut avail = [(0u8, 13u8, 0u8); 4]; // (max_b, full_mr, top_b)
+            let mut avail_sum = 0u8;
+            for s in 0..4 {
+                let tl = tlen[side][s];
+                let hr = h_rem[s];
+                let lim = hr.min(ns_safe[s]);
+                if tl == 0 || lim == 0 {
+                    continue;
+                }
+                let mut c_top = 0u8;
+                for k in (1..=tl.min(lim)).rev() {
+                    if ((pin_h[s] | (pref[side][s][k as usize] & fl[s])).count_ones() as u8) <= hr {
+                        c_top = k;
+                        break;
+                    }
+                }
+                if c_top == 0 {
+                    continue;
+                }
+                let (mut bc, mut bmr) = (c_top, pref_lr[side][s][c_top as usize]);
+                let mn_eff = max_ns[s].max(1);
+                if tl >= mn_eff && lim > bc {
+                    let req = pref[side][s][mn_eff as usize];
+                    if ((pin_h[s] | (req & fl[s])).count_ones() as u8) <= hr {
+                        let lc = if p_rem[s] <= mn_eff {
+                            lim
+                        } else if pin_p[s] == 0 {
+                            hr.saturating_sub((pin_h[s] & !req).count_ones() as u8).min(lim)
+                        } else {
+                            0
+                        };
+                        if lc > bc {
+                            bc = lc;
+                            bmr = pref_lr[side][s][mn_eff as usize];
+                        }
+                    }
+                }
+                avail[s] = (bc, bmr, c_top);
+                avail_sum = avail_sum.saturating_add(bc);
+            }
+            if avail_sum < need_ew {
+                continue;
+            }
+            let mut used_s = [false; 4];
+            let mut b = [0u8; 4];
+            let mut mr = [13u8; 4];
+            let mut b_sum = 0u8;
+            let mut has_cross = false;
+            for _ in 0..4 {
+                if b_sum >= need_ew {
+                    break;
+                }
+                let mut pick = 4usize;
+                let mut pick_key = (0u8, 0u8, 0u8, 0u8);
+                for s in 0..4 {
+                    if used_s[s] || avail[s].0 == 0 {
+                        continue;
+                    }
+                    let key = (
+                        u8::from(!has_cross && p_rem[s] > 0),
+                        u8::from(Some(s) == ti_opt),
+                        max_ns[s],
+                        avail[s].0,
+                    );
+                    if pick == 4 || key > pick_key {
+                        pick = s;
+                        pick_key = key;
+                    }
+                }
+                if pick == 4 {
+                    break;
+                }
+                used_s[pick] = true;
+                let s = pick;
+                let (bc, bmr, c_top) = avail[s];
+                let take = bc.min(need_ew - b_sum);
+                b[s] = take;
+                b_sum += take;
+                if p_rem[s] > 0 {
+                    has_cross = true;
+                }
+                mr[s] = if max_ns[s] == 0 && pin_p[s] == 0 && (pin_h[s] == 0 || fl[s] == 0) {
+                    13
+                } else if take <= c_top {
+                    pref_lr[side][s][take as usize]
+                } else {
+                    bmr
+                };
+            }
+            if b_sum < need_ew || !has_cross {
+                continue;
+            }
+
+            let mut d_sum = 0u8;
+            let mut n_stop_h = 0u8;
+            let mut n_stop_p = 0u8;
+            for s in 0..4 {
+                if Some(s) == ti_opt || b[s] > 0 || max_ns[s] == 0 {
+                    continue;
+                }
+                let sm = stop_mask[s];
+                let pb = pos_stop_bit[s];
+                let p_side = 1 - side as u8;
+                let ca = ns_above_stop[s];
+                if ns_trumps_total == 0 && (sm != 0 || pb != 0) && ca < max_ns[s] {
+                    // Check partner stop first (preferring 1-card positional `Kx` for higher `mr`),
+                    // then bank defender `H` stop.
+                    let p_pos = pb != 0
+                        && pos_stop_side[s] == p_side
+                        && (pin_h[s] & pb) == 0
+                        && p_rem[s] >= 2;
+                    let p_spl = sm != 0
+                        && (pin_h[s] & sm) == 0
+                        && p_rem[s] > ca
+                        && ((pin_p[s] | (sm & fl[s])).count_ones() as u8) <= p_rem[s];
+                    if p_pos || p_spl {
+                        d_sum = d_sum.saturating_add(ca);
+                        n_stop_p += 1;
+                        let r_w = if p_pos { pos_stop_rank[s] } else { stop_rank[s] };
+                        mr[s] = mr[s].min(r_w);
+                        continue;
+                    }
+                    let h_pos = pb != 0
+                        && pos_stop_side[s] == side as u8
+                        && (pin_p[s] & pb) == 0
+                        && h_rem[s] >= 2;
+                    let h_spl = sm != 0
+                        && (pin_p[s] & sm) == 0
+                        && h_rem[s] > ca
+                        && ((pin_h[s] | (sm & fl[s])).count_ones() as u8) <= h_rem[s];
+                    if h_pos || h_spl {
+                        d_sum = d_sum.saturating_add(ca);
+                        n_stop_h += 1;
+                        let r_w = if h_pos { pos_stop_rank[s] } else { stop_rank[s] };
+                        mr[s] = mr[s].min(r_w);
+                        continue;
+                    }
+                }
+                d_sum = d_sum.saturating_add(max_ns[s]);
+            }
+            if let Some(ti) = ti_opt {
+                if ns_trumps_total > 0 {
+                    let has_nonbank_side =
+                        (0..4).any(|s| s != ti && b[s] == 0 && max_ns[s] > 0);
+                    if b[ti] == 0 || has_nonbank_side {
+                        d_sum = d_sum.saturating_add(ns_trumps_total);
+                    }
+                }
+                if d_sum >= need_rem {
+                    continue;
+                }
+                let b_side = b_sum - b[ti];
+                if b_side > 0 {
+                    let p_t_after = p_rem[ti].saturating_sub(b[ti]);
+                    if p_t_after > 0
+                        && d_sum
+                            .saturating_add(1)
+                            .saturating_add(b_side)
+                            .saturating_add(p_t_after)
+                            > rem
+                    {
+                        continue;
+                    }
+                    if ns_trumps_total > 0 {
+                        let disc_after_stop = d_sum.saturating_add(1);
+                        let mut ruff_safe = true;
+                        for s in 0..4 {
+                            if s != ti
+                                && b[s] > 0
+                                && b[s] > ns_safe[s].saturating_sub(disc_after_stop)
+                            {
+                                ruff_safe = false;
+                                break;
+                            }
+                        }
+                        if !ruff_safe {
+                            continue;
+                        }
+                    }
+                }
+            }
+            if d_sum < need_rem
+                && d_sum.saturating_add(b_sum).saturating_add(n_stop_h) <= rem
+                && d_sum.saturating_add(1).saturating_add(n_stop_p) <= rem
+            {
+                return Some(mr);
+            }
+        }
+    }
+    None
 }
 
 /// Returns `true` iff there exists at least one valid East/West layout (shape in
@@ -2781,5 +3534,84 @@ mod tests {
         assert_eq!(eqt, 5);
         // Spot spades below `♠K` (rank 11) must stay unconstrained (`emr[0] == 11`).
         assert_eq!(emr[0], 11);
+    }
+
+    #[test]
+    fn test_ew_unblock_2cross_trump_and_stop_cashout() {
+        // 1. Shared-suit unblock in NT: W on lead with `♠A2`, E with `♠KQJ5` -> 4 spade tricks.
+        let mut p_ub = make_problem("874.A2..", "963.K3..", "AKQJ52.8765..", None, Player::West);
+        p_ub.pinned_west = parse_hand("A2.865..").unwrap();
+        p_ub.pinned_east = parse_hand("KQJ5.7..").unwrap();
+        p_ub.allowed_east_shapes = Some(vec![[4, 1, 0, 0]]);
+        let (ctx_ub, s_ub) = RootContext::build(&p_ub).unwrap();
+        let (qt_ub, mr_ub) = quick_tricks_ew_with_ranks(&s_ub, &ctx_ub);
+        assert_eq!(qt_ub, 4);
+        assert_eq!(mr_ub[0], 9); // ♠J
+
+        // 2. 2-cross round-trip in NT: W (`♠2 ♥AK2 ♦-`) -> `♠` to E (`♠A ♥- ♦2 ♣AK`) -> `♥` back to W = 5/5.
+        let mut p_2c = make_problem("54.54.3.", "63.63.4.", "A2.AK2.876.AK", None, Player::West);
+        p_2c.pinned_west = parse_hand("2.AK2.6.").unwrap();
+        p_2c.pinned_east = parse_hand("A..87.AK").unwrap();
+        p_2c.allowed_east_shapes = Some(vec![[1, 0, 2, 2]]);
+        let (ctx_2c, s_2c) = RootContext::build(&p_2c).unwrap();
+        assert_eq!(quick_tricks_ew(&s_2c, &ctx_2c), 5);
+
+        // 3. Trump draw-and-cross: W leads `♠2` to E's `♠AK` (drawing N/S's lone `♠Q`), then E runs
+        //    `♥AK4` past N's void in `♥` = 5/5!
+        let mut p_td = make_problem("Q..6543.", "3.65.87.", "AK2.AK42.AK2.", Some(Suit::Spades), Player::West);
+        p_td.pinned_west = parse_hand("2.2.AK2.").unwrap();
+        p_td.pinned_east = parse_hand("AK.AK4..").unwrap();
+        p_td.allowed_east_shapes = Some(vec![[2, 3, 0, 0]]);
+        let (ctx_td, s_td) = RootContext::build(&p_td).unwrap();
+        assert_eq!(quick_tricks_ew(&s_td, &ctx_td), 5);
+
+        // 4. `ew_stop_cashout_with_ranks`: positional `♥Kx` in East behind North's `♥AQ` stops ♥ at
+        //    1 trick (while East banks `♦AKQ` entered from West's `♦2`), refuting `need_rem = 3`;
+        //    swapping `♥Kx` to West (finessable!) must return `None`.
+        let mut p_pos = make_problem(".AQJ.654.", ".542.873.", ".K3.AKQJT2.5432", None, Player::South);
+        p_pos.pinned_east = parse_hand(".K3.AKQJ.").unwrap();
+        p_pos.pinned_west = parse_hand("..T2.5432").unwrap();
+        p_pos.allowed_east_shapes = Some(vec![[0, 2, 4, 0]]);
+        let (ctx_pos, s_pos) = RootContext::build(&p_pos).unwrap();
+        assert!(ew_stop_cashout_with_ranks(&s_pos, &ctx_pos, 3).is_some());
+        assert!(ew_stop_cashout_with_ranks(&s_pos, &ctx_pos, 2).is_none());
+
+        let mut p_fin = make_problem(".AQJ.654.", ".542.873.", ".K3.AKQJT2.5432", None, Player::South);
+        p_fin.pinned_east = parse_hand("..AKQJ.32").unwrap();
+        p_fin.pinned_west = parse_hand(".K3.T2.54").unwrap();
+        p_fin.allowed_east_shapes = Some(vec![[0, 0, 4, 2]]);
+        let (ctx_fin, s_fin) = RootContext::build(&p_fin).unwrap();
+        assert!(ew_stop_cashout_with_ranks(&s_fin, &ctx_fin, 3).is_none());
+
+        // 5. Trump stopper-ruff-out regression: South on lead in 10-card `♠` contract holds
+        //    `♥AQJT9 ♣A` and dummy holds `♠2` (void in `♥`), so South cashes `♥A`, ruffs out West's
+        //    `♥K2` with `♠2`, returns to `♣A`, and runs `♥QJT` for 6 tricks despite East's `♠AKQJ ♦A`
+        //    bank — `ew_stop_cashout_with_ranks(..., 6)` MUST return `None`.
+        let mut p_ro = make_problem(
+            "2..QJT98.5432",
+            ".AQJT9.6543.A",
+            "AKQJ98.K76542.AK.KQT987",
+            Some(Suit::Spades),
+            Player::South,
+        );
+        p_ro.pinned_east = parse_hand("AKQJ.7654.A.7").unwrap();
+        p_ro.pinned_west = parse_hand("98.K2.K.KQT98").unwrap();
+        p_ro.allowed_east_shapes = Some(vec![[4, 4, 1, 1]]);
+        let (ctx_ro, s_ro) = RootContext::build(&p_ro).unwrap();
+        assert!(ew_stop_cashout_with_ranks(&s_ro, &ctx_ro, 6).is_none());
+        // Exact trump bank refutation (`b[♠]=3, b[♦]=1`, `d_sum = 1(♥)+1(♣)+1(♠) = 3 < 4`,
+        // `b_side = 1 <= ns_safe[♦](5) - 4 = 1`, `p_t_after = 1`):
+        let mut p_tb = make_problem(
+            "2.A.65432.",
+            ".K.JT987.2",
+            "AKQ5.876.AK.AQJ98",
+            Some(Suit::Spades),
+            Player::South,
+        );
+        p_tb.pinned_east = parse_hand("AKQ.7.A.AJ").unwrap();
+        p_tb.pinned_west = parse_hand("5.86.K.Q98").unwrap();
+        p_tb.allowed_east_shapes = Some(vec![[3, 1, 1, 2]]);
+        let (ctx_tb, s_tb) = RootContext::build(&p_tb).unwrap();
+        assert!(ew_stop_cashout_with_ranks(&s_tb, &ctx_tb, 4).is_some());
     }
 }

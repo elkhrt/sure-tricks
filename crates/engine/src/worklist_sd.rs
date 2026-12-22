@@ -1172,7 +1172,36 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             //   core confirmed SD% without repeating causal-split DD searches.
             let full_alt = self.step_count % 8 == 6;
             if let Some(bi) = self.best_line_idx() {
-                if self.lines[bi].combo.states.len() >= 3 {
+                let best_lb = self.lines[bi].lb();
+                let best_lead = self.lines[bi].combo.leads.first().copied();
+                let same_pick = if full_alt {
+                    self.lines
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, l)| {
+                            i != bi
+                                && l.combo.leads.first().copied() == best_lead
+                                && l.has_work()
+                                && l.lb() > 0
+                                && l.ub() > best_lb
+                                && (l.steps_taken >= 1
+                                    || l.combo.states.len() >= 2
+                                    || !l.forbidden.is_empty())
+                        })
+                        .max_by_key(|&(_, l)| {
+                            let denom = (l.swept_pins.len() as u128).saturating_add(1);
+                            l.lb() / denom
+                        })
+                        .map(|(i, _)| i)
+                } else {
+                    None
+                };
+                let prefer_same_lead = self.step_count % 16 == 14
+                    && same_pick.is_some_and(|si| {
+                        self.lines[si].lb().saturating_mul(5) >= best_lb.saturating_mul(2)
+                    });
+                let mut ran_alt = false;
+                if !prefer_same_lead && self.lines[bi].combo.states.len() >= 3 {
                     let peer_1pins: Vec<([u16; 4], [u16; 4])> = if !full_alt {
                         let mut v = Vec::new();
                         for l in &self.lines {
@@ -1190,7 +1219,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     } else {
                         Vec::new()
                     };
-                    let best_lead = self.lines[bi].combo.leads.first().copied();
                     let mut best_per_lead: Vec<(Option<Card>, usize, u128)> = Vec::new();
                     for (i, l) in self.lines.iter().enumerate() {
                         let ld = l.combo.leads.first().copied();
@@ -1222,10 +1250,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         })
                         .map(|(_, i, _)| i);
                     if let Some(ai) = pick {
+                        ran_alt = true;
                         let pre = self.lines[ai].lb();
                         self.try_resweep_line_active_pin(ai, false);
                         if !full_alt {
-                            // Chain a second unswept peer 1-pin while `lines[ai]`'s hints are hot!
                             if peer_1pins
                                 .iter()
                                 .any(|p| !self.lines[ai].swept_pins.contains_key(p))
@@ -1234,6 +1262,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             }
                         } else if self.lines[ai].lb() > pre && self.lines[ai].combo.states.len() >= 3 {
                             self.try_resweep_line_active_pin(ai, true);
+                        }
+                    }
+                }
+                if !ran_alt {
+                    if let Some(si) = same_pick {
+                        let pre = self.lines[si].lb();
+                        self.try_resweep_line_active_pin(si, false);
+                        if self.lines[si].lb() > pre && self.lines[si].combo.states.len() >= 2 {
+                            self.try_resweep_line_active_pin(si, false);
                         }
                     }
                 }
@@ -1505,11 +1542,22 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         if let Some((_, prev_b, cand_w, pe, pw)) = best_fam {
             let was_queued_2pin = self.lines[bi].queued_2pins.remove(&(pe, pw)).is_some();
             let base_floor = self.cfg.initial_leaf_budget.max(400_000);
+            let purely_unpinned = self.lines[bi].combo.states.len() == 1
+                && explicit_pins_relative_to_root(
+                    &self.lines[bi].combo.states[0],
+                    &self.root,
+                    self.ctx,
+                ) == ([0; 4], [0; 4]);
+            let min_unpin_steps = if purely_unpinned {
+                if !self.lines[bi].forbidden.is_empty() { 0 } else { 3 }
+            } else {
+                16
+            };
             if self.lines[bi].combo.states.len() <= 1
                 && pe == [0; 4]
                 && pw == [0; 4]
                 && prev_b > 0
-                && self.lines[bi].steps_taken < 16
+                && self.lines[bi].steps_taken < min_unpin_steps
             {
                 return;
             }
@@ -3588,9 +3636,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         for st in &self.lines[p_idx].combo.states {
                             let (ope, opw) =
                                 explicit_pins_relative_to_root(st, &self.root, self.ctx);
-                            if ope == pe && opw == pw {
-                                continue;
-                            }
                             let w = count_layouts(st, self.ctx);
                             if w > 0 {
                                 peer_fams.push((w, *st, ope, opw));
@@ -3694,6 +3739,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             }
                         }
                         let mut failed_shapes: Vec<[u8; 4]> = Vec::new();
+                        let mut direct_false_reps: Vec<State> = Vec::new();
                         let mut fam_compat = false;
                         let mut saw_false = false;
                         let max_rep_tries = if conflict_parent.is_some() && active_reps_after.len() >= 2 {
@@ -3762,6 +3808,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                     Some(false) => {
                                         saw_false = true;
                                         failed_shapes.push(rep_sh);
+                                        direct_false_reps.push(rep_st);
                                         continue;
                                     }
                                     None => {
@@ -3790,6 +3837,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                 Some(false) => {
                                     saw_false = true;
                                     failed_shapes.push(rep_sh);
+                                    if active_reps_after.len() == 1 {
+                                        direct_false_reps.push(rep_st);
+                                    }
                                 }
                                 None => {
                                     aborts_seen += 1;
@@ -3803,13 +3853,13 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         // commitment while keeping overlapping sub-cells compatible with `(pe, pw)`
                         // (e.g. `peer_st ∧ x∈W` when `clean_seed` pins `x∈W` and only `peer_st ∧ x∈E`
                         // conflicts!) completely open for the new branch to harvest.
-                        if conflict_parent.is_some() && !fam_compat && saw_false {
+                        let narrow_forb = |base_forb: State| -> State {
                             let (anti_pe, anti_pw) = if orig_npins == 2 {
                                 (orig_pe, orig_pw)
                             } else {
                                 (pe, pw)
                             };
-                            let forb_st = if anti_pe != [0; 4] || anti_pw != [0; 4] {
+                            if anti_pe != [0; 4] || anti_pw != [0; 4] {
                                 let mut ape = ope;
                                 let mut apw = opw;
                                 for s in 0..4 {
@@ -3820,7 +3870,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                 build_state_with_explicit_pins(
                                     &self.root,
                                     self.ctx,
-                                    peer_st.valid_shapes,
+                                    base_forb.valid_shapes,
                                     &ape,
                                     &apw,
                                 )
@@ -3834,13 +3884,31 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                     .iter()
                                     .any(|p| count_layouts(p, self.ctx) > 0)
                                 })
-                                .unwrap_or(peer_st)
+                                .unwrap_or(base_forb)
                             } else {
-                                peer_st
-                            };
-                            let fw = count_layouts(&forb_st, self.ctx);
-                            forbidden_d.push(forb_st);
+                                base_forb
+                            }
+                        };
+                        if conflict_parent.is_some() && !fam_compat && saw_false && (ope != pe || opw != pw) {
+                            let base_forb = narrow_forb(peer_st);
+                            let fw = count_layouts(&base_forb, self.ctx);
+                            forbidden_d.push(base_forb);
                             forbidden_w = forbidden_w.saturating_add(fw);
+                        } else if conflict_parent.is_some() && !direct_false_reps.is_empty() {
+                            // Same-pin or partial within-family conflict: forbid only the exact
+                            // shapes directly proven 2-state incompatible with `clean_seed`,
+                            // leaving all compatible sibling shapes free while guaranteeing
+                            // `D_child ⊋ D_parent` strictly (preventing empty-`D` upgrade loops).
+                            for fr in direct_false_reps {
+                                let forb_st = if ope == pe && opw == pw {
+                                    fr
+                                } else {
+                                    narrow_forb(fr)
+                                };
+                                let fw = count_layouts(&forb_st, self.ctx);
+                                forbidden_d.push(forb_st);
+                                forbidden_w = forbidden_w.saturating_add(fw);
+                            }
                         }
                     }
                 }
@@ -6261,7 +6329,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 self.solver.drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
                 self.lines[idx].subtract_from_pending(&self.root, self.ctx, &gen_st);
                 let (pe, pw) = explicit_pins_relative_to_root(&gen_st, &self.root, self.ctx);
-                self.sweep_pin_with_hints(idx, pe, pw, item.budget.max(400_000), true, true, true);
+                let sib_b =
+                    self.stepped_pin_sweep_budget(idx, pe, pw, item.budget.max(400_000), true);
+                self.sweep_pin_with_hints(idx, pe, pw, sib_b, true, true, true);
                 return;
             }
 
@@ -6490,7 +6560,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     self.solver.drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
                     self.lines[idx].subtract_from_pending(&self.root, self.ctx, &gen_st);
                     let (pe, pw) = explicit_pins_relative_to_root(&gen_st, &self.root, self.ctx);
-                    self.sweep_pin_with_hints(idx, pe, pw, item.budget.max(400_000), true, true, true);
+                    let sib_b =
+                        self.stepped_pin_sweep_budget(idx, pe, pw, item.budget.max(400_000), true);
+                    self.sweep_pin_with_hints(idx, pe, pw, sib_b, true, true, true);
                     return;
                 }
                 Some(false) => {
@@ -6746,6 +6818,35 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         self.sweep_pin_list_with_1pin_promotion(idx, first_lead, r_st, pins, sweep_b);
     }
 
+    /// Smoothly escalates per-pin sweep budgets (`init_pin_b -> 2× -> 4× -> ... -> target_b`)
+    /// so a single deeply re-queued residual (`item.budget` in the multi-millions) never jumps a
+    /// brand-new pin family directly to a multi-million-node multi-shape scan in one step, while
+    /// keeping `init_pin_b` strictly unbounded with `steps_taken` for full anytime convergence.
+    fn stepped_pin_sweep_budget(
+        &self,
+        idx: usize,
+        pe: [u16; 4],
+        pw: [u16; 4],
+        target_b: u64,
+        direct_merge: bool,
+    ) -> u64 {
+        let base = if direct_merge { 800_000 } else { 400_000 };
+        let init_pin_b = self
+            .cfg
+            .initial_leaf_budget
+            .max(base)
+            .saturating_mul(1u64.saturating_add(self.lines[idx].steps_taken / 16));
+        let prev_b = self.lines[idx]
+            .swept_pins
+            .get(&(pe, pw))
+            .copied()
+            .unwrap_or(0);
+        if prev_b == u64::MAX {
+            return target_b;
+        }
+        prev_b.saturating_mul(2).max(init_pin_b).min(target_b)
+    }
+
     fn sweep_pin_list_with_1pin_promotion(
         &mut self,
         idx: usize,
@@ -6754,7 +6855,13 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         mut pins: Vec<([u16; 4], [u16; 4])>,
         sweep_b: u64,
     ) {
-        let max_pin_sweep = 2u32.saturating_add((sweep_b / 1_000_000) as u32);
+        let eff_cap_b = self
+            .cfg
+            .initial_leaf_budget
+            .max(400_000)
+            .saturating_mul(1u64.saturating_add(self.lines[idx].steps_taken / 16))
+            .min(sweep_b);
+        let max_pin_sweep = 2u32.saturating_add((eff_cap_b / 1_000_000) as u32);
         pins.retain(|&(pe, pw)| {
             pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum::<u32>() <= max_pin_sweep
         });
@@ -6828,6 +6935,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
         }
         let mut promoted_merged: Vec<([u16; 4], [u16; 4])> = Vec::new();
+        let max_sync_sweeps = 3usize.saturating_add((eff_cap_b / 800_000) as usize);
+        let mut sync_sweeps = 0usize;
         for (p_pe, p_pw) in pins {
             let p_npins: u32 = p_pe.iter().chain(p_pw.iter()).map(|m| m.count_ones()).sum();
             // Skip redundant `r ∧ add` once its standalone 1-pin superset `add` already merged.
@@ -6838,9 +6947,35 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             {
                 continue;
             }
+            if self.lines[idx]
+                .swept_pins
+                .get(&(p_pe, p_pw))
+                .is_some_and(|&prev_b| prev_b >= sweep_b)
+            {
+                continue;
+            }
+            // Keep per-step latency crisp when a split yields many candidate pins: defer overflow
+            // 2-pins into `queued_2pins` (and overflow 1-pins at `swept_pins = 0`) for immediate
+            // priority promotion on subsequent re-sweep ticks; `max_sync_sweeps` scales unboundedly.
+            if sync_sweeps >= max_sync_sweeps {
+                if p_npins == 2 && !self.lines[idx].swept_pins.contains_key(&(p_pe, p_pw)) {
+                    let live = self.root.valid_shapes.and_not(self.dead_shapes);
+                    let w2 = build_state_with_explicit_pins(&self.root, self.ctx, live, &p_pe, &p_pw)
+                        .map_or(0, |s2| {
+                            uncovered_weight_vs_combo(&self.root, self.ctx, &s2, &self.lines[idx].combo)
+                        });
+                    if w2 > 0 {
+                        let e = self.lines[idx].queued_2pins.entry((p_pe, p_pw)).or_insert(0);
+                        *e = (*e).max(w2);
+                    }
+                }
+                continue;
+            }
+            sync_sweeps += 1;
+            let pin_b = self.stepped_pin_sweep_budget(idx, p_pe, p_pw, sweep_b, false);
             let can_spawn = self.lines.len() == pre_spawn_lines;
             let pre_lb = self.lines[idx].lb();
-            self.sweep_pin_with_hints(idx, p_pe, p_pw, sweep_b, false, can_spawn, true);
+            self.sweep_pin_with_hints(idx, p_pe, p_pw, pin_b, false, can_spawn, true);
             let p_gain = self.lines[idx].lb().saturating_sub(pre_lb);
             if p_npins == 1 && p_gain > 0 {
                 if r_npins >= 1 {
@@ -6849,7 +6984,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 if p_gain.saturating_mul(32) >= pre_lb.max(1)
                     && !self.lines[idx].swept_pins.contains_key(&(p_pw, p_pe))
                 {
-                    self.sweep_pin_with_hints(idx, p_pw, p_pe, sweep_b, false, false, true);
+                    let mir_b = self.stepped_pin_sweep_budget(idx, p_pw, p_pe, sweep_b, false);
+                    self.sweep_pin_with_hints(idx, p_pw, p_pe, mir_b, false, false, true);
                 }
             }
         }
@@ -7046,12 +7182,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             (old_lb / drop_div).max(r_w).max(projected_gain)
         };
         let shape_b = (warm_b / 3).max(160_000);
+        let keep_node_cap = warm_b.saturating_mul(6);
         let mut tx = tx;
         let mut cegis_tried = !same_fam;
         let (mut kept_root, dropped_root, dropped_w) = 'keep_scan: loop {
             let mut kept: Vec<State> = Vec::with_capacity(old_states.len() + 8);
             let mut dropped: Vec<(u128, State)> = Vec::new();
             let mut dw_sum = 0u128;
+            let mut keep_spent = 0u64;
             let mut exceeded = false;
             for st in &old_states {
                 if let Some(st_a) = st.apply_move(self.ctx, first_lead) {
@@ -7060,13 +7198,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     let whole_ok = self
                         .solver
                         .can_make_following_hints(&st_a, self.ctx, self.target);
+                    keep_spent = keep_spent.saturating_add(self.solver.nodes());
                     self.solver.finish_hint_tx(sub_tx, whole_ok);
                     if whole_ok {
                         kept.push(*st);
                         continue;
                     }
                 }
-                if st.valid_shapes.count_ones() <= 1 {
+                if st.valid_shapes.count_ones() <= 1 || keep_spent >= keep_node_cap {
                     let dw = count_layouts(st, self.ctx);
                     dw_sum = dw_sum.saturating_add(dw);
                     if dw > 0 {
@@ -7084,27 +7223,32 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     one_st.valid_shapes = ShapeSet::EMPTY;
                     one_st.valid_shapes.set(si);
                     one_st.propagate_forced_pins(self.ctx);
-                    let ok = one_st.apply_move(self.ctx, first_lead).is_some_and(|oa| {
-                        if crate::exact_sd::can_make_union_strict_hints_with_hull(
-                            std::slice::from_ref(&oa),
-                            oa.valid_shapes,
-                            self.ctx,
-                            self.target,
-                            &self.solver,
-                            4_096,
-                        )
-                        .0
-                        {
-                            return true;
-                        }
-                        let sub_tx = self.solver.begin_hint_tx();
-                        self.solver.reset_search_limits(Some(shape_b));
-                        let r = self
-                            .solver
-                            .can_make_following_hints(&oa, self.ctx, self.target);
-                        self.solver.finish_hint_tx(sub_tx, r);
-                        r
-                    });
+                    let ok = if keep_spent >= keep_node_cap {
+                        false
+                    } else {
+                        one_st.apply_move(self.ctx, first_lead).is_some_and(|oa| {
+                            if crate::exact_sd::can_make_union_strict_hints_with_hull(
+                                std::slice::from_ref(&oa),
+                                oa.valid_shapes,
+                                self.ctx,
+                                self.target,
+                                &self.solver,
+                                4_096,
+                            )
+                            .0
+                            {
+                                return true;
+                            }
+                            let sub_tx = self.solver.begin_hint_tx();
+                            self.solver.reset_search_limits(Some(shape_b));
+                            let r = self
+                                .solver
+                                .can_make_following_hints(&oa, self.ctx, self.target);
+                            keep_spent = keep_spent.saturating_add(self.solver.nodes());
+                            self.solver.finish_hint_tx(sub_tx, r);
+                            r
+                        })
+                    };
                     if ok {
                         keep_sh.set(si);
                     } else {
@@ -7202,8 +7346,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
                 sibs.sort_by_key(|x| std::cmp::Reverse(x.0));
                 let sib_cap = if same_fam { warm_b.saturating_mul(2) } else { warm_b };
+                let sib_tot_cap = warm_b.saturating_mul(8);
                 let sib_b = if same_fam { shape_b } else { shape_b / 2 };
                 let mut sib_fail_nodes = 0u64;
+                let mut sib_tot_nodes = 0u64;
                 for (uncov, cand, ca) in sibs {
                     let ok = if crate::exact_sd::can_make_union_strict_hints_with_hull(
                         std::slice::from_ref(&ca),
@@ -7216,14 +7362,16 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     .0
                     {
                         true
-                    } else if sib_fail_nodes < sib_cap {
+                    } else if sib_fail_nodes < sib_cap && sib_tot_nodes < sib_tot_cap {
                         let sub_tx = self.solver.begin_hint_tx();
                         self.solver.reset_search_limits(Some(sib_b));
                         let r = self
                             .solver
                             .can_make_following_hints(&ca, self.ctx, self.target);
+                        let sn = self.solver.nodes();
+                        sib_tot_nodes = sib_tot_nodes.saturating_add(sn);
                         if !r {
-                            sib_fail_nodes = sib_fail_nodes.saturating_add(self.solver.nodes());
+                            sib_fail_nodes = sib_fail_nodes.saturating_add(sn);
                         }
                         self.solver.finish_hint_tx(sub_tx, r);
                         r
@@ -7966,5 +8114,20 @@ mod tests {
                 "lead {c0} line must be backed by a single zero-fusion strategy"
             );
         }
+        // `extract_line_leads` must also populate a valid winning first lead on 0-node quick-tricks wins.
+        let (qt_ctx, qt_root) = RootContext::build(&DealProblem {
+            north: parse_hand("AK.2..").unwrap(),
+            south: parse_hand("32.A..").unwrap(),
+            opp_cards: parse_hand("65.54.32.").unwrap(),
+            trump: None,
+            lead: Player::North,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        })
+        .unwrap();
+        let mut qt_sv = Solver::new(SolveConfig::default());
+        let lds = crate::exact_sd::extract_line_leads(&qt_root, &qt_ctx, 3, &mut qt_sv, 50_000);
+        assert!(!lds.is_empty(), "0-node quick-tricks win must return a winning lead");
     }
 }

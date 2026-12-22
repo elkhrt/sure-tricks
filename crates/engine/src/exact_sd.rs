@@ -11714,23 +11714,21 @@ fn can_make_union_inner(
                 }
             }
         }
-        if s0.lead.is_declarer_side() {
-            if need_rem == rem && crate::solver::declarer_must_lose_first_trick(&s0, ctx).is_some()
-            {
-                if let Some(key) = memo_key {
-                    solver.store_union_cache(key, false, None);
-                }
-                return Some(false);
-            }
+        let union_hull = || -> State {
             let mut hull = s0;
-            let mut common_pe = s0.pinned_e;
-            let mut common_pw = s0.pinned_w;
-            let mut shapes = s0.valid_shapes;
-            for st in &states[1..] {
+            let mut common_pe = [!0u16; 4];
+            let mut common_pw = [!0u16; 4];
+            let mut shapes = ShapeSet::EMPTY;
+            for st in states {
                 shapes = shapes.or(st.valid_shapes);
+                let has_c = st.has_cond();
                 for s in 0..4 {
                     common_pe[s] &= st.pinned_e[s];
                     common_pw[s] &= st.pinned_w[s];
+                    if has_c {
+                        common_pe[s] &= st.alt_e[s];
+                        common_pw[s] &= st.alt_w[s];
+                    }
                 }
             }
             let opp0 = [
@@ -11753,22 +11751,56 @@ fn can_make_union_inner(
             hull.alt_w = [0; 4];
             hull.cond_e = [0; 4];
             hull.cond_w = [0; 4];
-            let (qt, _) = crate::quick_tricks::quick_tricks_ns_with_ranks(&hull, ctx);
+            hull
+        };
+        if s0.lead.is_declarer_side() {
+            if need_rem == rem && crate::solver::declarer_must_lose_first_trick(&s0, ctx).is_some()
+            {
+                if let Some(key) = memo_key {
+                    solver.store_union_cache(key, false, None);
+                }
+                return Some(false);
+            }
+            let hull = union_hull();
+            let (qt, _) =
+                crate::quick_tricks::quick_tricks_ns_with_cutoff(&hull, ctx, need_rem);
             if qt >= need_rem {
                 if let Some(key) = memo_key {
                     solver.store_union_cache(key, true, None);
                 }
                 return Some(true);
             }
+            if rem >= 3 && need_rem < rem {
+                for st in states {
+                    if crate::quick_tricks::ew_stop_cashout_with_ranks(st, ctx, need_rem).is_some()
+                    {
+                        if let Some(key) = memo_key {
+                            solver.store_union_cache(key, false, None);
+                        }
+                        return Some(false);
+                    }
+                }
+            }
         } else {
+            let need_ew = rem - need_rem + 1;
             for st in states {
-                let (qt, _) = crate::quick_tricks::quick_tricks_ew_with_ranks(st, ctx);
-                if rem.saturating_sub(qt) < need_rem {
+                let (qt, _) =
+                    crate::quick_tricks::quick_tricks_ew_with_cutoff(st, ctx, need_ew);
+                if qt >= need_ew {
                     if let Some(key) = memo_key {
                         solver.store_union_cache(key, false, None);
                     }
                     return Some(false);
                 }
+            }
+            if rem >= 3
+                && crate::quick_tricks::ns_stop_cashout_with_ranks(&union_hull(), ctx, need_rem)
+                    .is_some()
+            {
+                if let Some(key) = memo_key {
+                    solver.store_union_cache(key, true, None);
+                }
+                return Some(true);
             }
         }
         // Fast concrete DD-witness upper-bound pruning across ALL states (most-constrained / newest
@@ -14097,13 +14129,30 @@ pub(crate) fn extract_line_leads(
         }
         if cur.current_player().is_declarer_side() {
             solver.reset_search_limits(Some(budget));
-            let (ok, mv_opt) = solver.can_make(&cur, ctx, target);
-            let Some(mv) = mv_opt else {
-                break;
-            };
+            let (ok, mut mv_opt) = solver.can_make(&cur, ctx, target);
             if !ok || solver.aborted() {
                 break;
             }
+            // When `quick_tricks_ns` resolves `cur` at 0 nodes, `mv_opt` is `None`: pick the first
+            // certified winning legal move so `leads` is never left empty on a winnable root.
+            if mv_opt.is_none() {
+                def_moves.clear();
+                cur.legal_moves_equiv(ctx, &mut def_moves);
+                let step_b = (budget / 2).max(50_000);
+                for &cand in &def_moves {
+                    if let Some(ch) = cur.apply_move(ctx, cand) {
+                        solver.reset_search_limits(Some(step_b));
+                        let (c_ok, _) = solver.can_make(&ch, ctx, target);
+                        if !solver.aborted() && c_ok {
+                            mv_opt = Some(cand);
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(mv) = mv_opt else {
+                break;
+            };
             if cur.trick_len == 0 || leads.len() < 4 {
                 leads.push(mv);
             }
