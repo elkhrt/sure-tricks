@@ -7,7 +7,7 @@ use crate::count::count_layouts;
 use crate::dd::{DdSolver, DdState};
 use crate::quick_tricks::quick_tricks_ns_with_ranks;
 use crate::solver::{SolveConfig, Solver};
-use crate::state::{RootContext, State};
+use crate::state::{MoveBuf, RootContext, State};
 use crate::tt::{
     compute_bucket_hash, encode_rel_owners, min_rank_to_rel_k, rel_k_to_min_rank,
     TranspositionTable,
@@ -171,13 +171,13 @@ fn can_ever_make_inner(
     let player = state.current_player();
     let (result, aborted) = if player.is_declarer_side() {
         // Declarer turn (OR node): returns true iff ANY legal move returns true.
-        let mut moves = Vec::with_capacity(16);
-        state.legal_moves_equiv(ctx, &mut moves);
+        let mut moves = MoveBuf::new();
+        state.legal_moves_equiv_buf(ctx, &mut moves);
         order_moves_optimistic(state, ctx, &mut moves, true);
 
         let mut any_aborted = false;
         let mut found = false;
-        for &c in &moves {
+        for &c in &*moves {
             let Some(next) = state.apply_move(ctx, c) else {
                 continue;
             };
@@ -213,7 +213,7 @@ fn can_ever_make_inner(
             gp_masks = pinned;
         }
 
-        let mut gp_moves = Vec::with_capacity(16);
+        let mut gp_moves = MoveBuf::new();
         for s in 0..4 {
             if gp_masks[s] != 0 {
                 push_pinned_equiv(state, s, gp_masks[s], &mut gp_moves);
@@ -227,7 +227,7 @@ fn can_ever_make_inner(
             order_moves_optimistic(state, ctx, &mut gp_moves, true);
             let mut any_aborted = false;
             let mut refuted = false;
-            for &c in &gp_moves {
+            for &c in &*gp_moves {
                 let Some(next) = state.apply_move(ctx, c) else {
                     continue;
                 };
@@ -286,7 +286,7 @@ fn can_ever_make_inner(
 
 /// Pushes one representative (top rank) per touching run of `bucket` (pinned cards in suit `s`)
 /// relative to all live cards in suit `s`.
-fn push_pinned_equiv(state: &State, s: usize, bucket: SuitMask, out: &mut Vec<Card>) {
+fn push_pinned_equiv(state: &State, s: usize, bucket: SuitMask, out: &mut MoveBuf) {
     let suit = Suit::from_usize(s);
     let mut live = state.live_cards_in_suit(s);
     let mut in_run = false;
@@ -319,7 +319,7 @@ fn order_moves_optimistic(
         return;
     }
     let led_suit = state.led_suit();
-    let mut scores = [0i32; 52];
+    let mut scores = [0i32; 32];
     for (i, &c) in moves.iter().enumerate() {
         let base = if let Some(ls) = led_suit {
             if c.suit() == ls {
@@ -1586,7 +1586,7 @@ fn can_ever_make_fast_inner(
     let ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
 
     let (result, aborted, res_mr, best_mv) = if player.is_declarer_side() {
-        let mut moves = Vec::with_capacity(16);
+        let mut moves = MoveBuf::new();
         let mut run_bounds = [(0u8, 0u8); 52];
         state.legal_moves_equiv_with_runs(ctx, &mut moves, &mut run_bounds);
         order_moves_optimistic(state, ctx, &mut moves, true);
@@ -1598,7 +1598,7 @@ fn can_ever_make_fast_inner(
         let mut win_mv: Option<Card> = None;
         let mut acc_mr = [13u8; 4];
 
-        for &c in &moves {
+        for &c in &*moves {
             let Some(next) = state.apply_move(ctx, c) else {
                 continue;
             };
@@ -1814,7 +1814,7 @@ fn can_ever_make_fast_inner(
             Some(cov_mr)
         };
 
-        let push_pin_reps = |s: usize, mask: u16, out: &mut Vec<Card>| {
+        let push_pin_reps = |s: usize, mask: u16, out: &mut MoveBuf| {
             if mask == 0 {
                 return;
             }
@@ -1830,7 +1830,7 @@ fn can_ever_make_fast_inner(
             }
         };
 
-        let push_subset_reps = |s: usize, mask: u16, out: &mut Vec<Card>| {
+        let push_subset_reps = |s: usize, mask: u16, out: &mut MoveBuf| {
             if mask == 0 {
                 return;
             }
@@ -1857,7 +1857,7 @@ fn can_ever_make_fast_inner(
                          run_top: u8,
                          run_second_low: u8,
                          run_last: u8,
-                         out: &mut Vec<Card>| {
+                         out: &mut MoveBuf| {
                 if run_len == 0 {
                     return;
                 }
@@ -1902,11 +1902,11 @@ fn can_ever_make_fast_inner(
 
             if must_follow {
                 // Case 1: Following suit guaranteed!
-                let mut pin_moves = Vec::with_capacity(8);
+                let mut pin_moves = MoveBuf::new();
                 push_pin_reps(ls, pinned[ls], &mut pin_moves);
                 order_moves_optimistic(state, ctx, &mut pin_moves, true);
                 promote_priority_moves(&mut pin_moves, &def_pri);
-                for &c in &pin_moves {
+                for &c in &*pin_moves {
                     if let Some(mr) = eval_cover(
                         &[c],
                         &pinned,
@@ -1927,7 +1927,7 @@ fn can_ever_make_fast_inner(
                     if k_fl >= 1 && m_fl >= k_fl {
                         let cov_sz = m_fl - k_fl + 1;
                         let low_m = lowest_n_bits(state.floating[ls], cov_sz);
-                        let mut c_low = Vec::with_capacity(8);
+                        let mut c_low = MoveBuf::new();
                         push_subset_reps(ls, low_m, &mut c_low);
                         let mut sm = [0u16; 4];
                         sm[ls] = low_m;
@@ -1944,7 +1944,7 @@ fn can_ever_make_fast_inner(
                             refuting_mv = c_low.first().copied();
                         } else if k_fl >= 2 {
                             let hi_m = highest_n_bits(state.floating[ls], cov_sz);
-                            let mut c_high = Vec::with_capacity(8);
+                            let mut c_high = MoveBuf::new();
                             push_subset_reps(ls, hi_m, &mut c_high);
                             sm[ls] = hi_m;
                             if let Some(mr) = eval_cover(
@@ -1964,13 +1964,13 @@ fn can_ever_make_fast_inner(
                 }
             } else if guaranteed_void {
                 // Case 2b: Guaranteed void in `ls` (discard or ruff).
-                let mut pin_moves = Vec::with_capacity(12);
+                let mut pin_moves = MoveBuf::new();
                 for &s in &suit_order {
                     push_pin_reps(s, pinned[s], &mut pin_moves);
                 }
                 order_moves_optimistic(state, ctx, &mut pin_moves, true);
                 promote_priority_moves(&mut pin_moves, &def_pri);
-                for &c in &pin_moves {
+                for &c in &*pin_moves {
                     if let Some(mr) = eval_cover(
                         &[c],
                         &pinned,
@@ -1997,7 +1997,7 @@ fn can_ever_make_fast_inner(
                         if k_fl >= 1 && m_fl >= k_fl {
                             let cov_sz = m_fl - k_fl + 1;
                             let low_m = lowest_n_bits(state.floating[s], cov_sz);
-                            let mut c_low = Vec::with_capacity(8);
+                            let mut c_low = MoveBuf::new();
                             push_subset_reps(s, low_m, &mut c_low);
                             let mut sm = [0u16; 4];
                             sm[s] = low_m;
@@ -2018,24 +2018,27 @@ fn can_ever_make_fast_inner(
                     }
                 }
                 if refuted_mr.is_none() && need_float >= 1 {
-                    let mut all_fl: Vec<(bool, u8, usize)> = Vec::with_capacity(26);
+                    let mut all_fl = [(false, 0u8, 0usize); 26];
+                    let mut all_fl_len = 0usize;
                     for s in 0..4 {
                         let is_tr = ctx.trump.map_or(false, |t| t.index() == s);
                         let mut m = state.floating[s];
                         while m != 0 {
                             let r = m.trailing_zeros() as u8;
                             m &= m - 1;
-                            all_fl.push((is_tr, r, s));
+                            all_fl[all_fl_len] = (is_tr, r, s);
+                            all_fl_len += 1;
                         }
                     }
-                    if all_fl.len() >= need_float as usize {
+                    if all_fl_len >= need_float as usize {
+                        let all_fl = &mut all_fl[..all_fl_len];
                         all_fl.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
                         let skip = (need_float as usize).saturating_sub(1);
                         let mut safe_masks = [0u16; 4];
-                        for &(_, r, s) in all_fl.iter().skip(skip) {
+                        for &(_, r, s) in &all_fl[skip..] {
                             safe_masks[s] |= 1u16 << r;
                         }
-                        let mut c_safe = Vec::with_capacity(16);
+                        let mut c_safe = MoveBuf::new();
                         for &s in &suit_order {
                             push_subset_reps(s, safe_masks[s], &mut c_safe);
                         }
@@ -2055,7 +2058,7 @@ fn can_ever_make_fast_inner(
                 }
             } else {
                 // Case 3: Uncertain void (`pinned[ls] == 0`, `floating[ls] != 0`, `min_ls == 0`).
-                let mut fl_ls = Vec::with_capacity(8);
+                let mut fl_ls = MoveBuf::new();
                 push_subset_reps(ls, state.floating[ls], &mut fl_ls);
                 let mut sm_ls = [0u16; 4];
                 sm_ls[ls] = state.floating[ls];
@@ -2090,7 +2093,7 @@ fn can_ever_make_fast_inner(
                                 f_mr[3].min(v_mr[3]),
                             ]
                         };
-                        let mut pin_moves = Vec::with_capacity(12);
+                        let mut pin_moves = MoveBuf::new();
                         for &s in &suit_order {
                             if s != ls {
                                 push_pin_reps(s, pinned[s], &mut pin_moves);
@@ -2098,7 +2101,7 @@ fn can_ever_make_fast_inner(
                         }
                         order_moves_optimistic(state, ctx, &mut pin_moves, true);
                         promote_priority_moves(&mut pin_moves, &def_pri);
-                        for &c in &pin_moves {
+                        for &c in &*pin_moves {
                             if let Some(v_mr) = eval_cover(
                                 &[c],
                                 &pinned,
@@ -2125,7 +2128,7 @@ fn can_ever_make_fast_inner(
                                 if k_fl >= 1 && m_fl >= k_fl {
                                     let cov_sz = m_fl - k_fl + 1;
                                     let low_m = lowest_n_bits(state.floating[s], cov_sz);
-                                    let mut c_low = Vec::with_capacity(8);
+                                    let mut c_low = MoveBuf::new();
                                     push_subset_reps(s, low_m, &mut c_low);
                                     let mut sm = [0u16; 4];
                                     sm[s] = low_m;
@@ -2146,7 +2149,8 @@ fn can_ever_make_fast_inner(
                             }
                         }
                         if refuted_mr.is_none() && need_float >= 1 {
-                            let mut other_fl: Vec<(bool, u8, usize)> = Vec::with_capacity(26);
+                            let mut other_fl = [(false, 0u8, 0usize); 26];
+                            let mut other_fl_len = 0usize;
                             for s in 0..4 {
                                 if s == ls {
                                     continue;
@@ -2156,19 +2160,21 @@ fn can_ever_make_fast_inner(
                                 while m != 0 {
                                     let r = m.trailing_zeros() as u8;
                                     m &= m - 1;
-                                    other_fl.push((is_tr, r, s));
+                                    other_fl[other_fl_len] = (is_tr, r, s);
+                                    other_fl_len += 1;
                                 }
                             }
-                            if other_fl.len() >= need_float as usize {
+                            if other_fl_len >= need_float as usize {
+                                let other_fl = &mut other_fl[..other_fl_len];
                                 other_fl.sort_unstable_by(|a, b| {
                                     b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
                                 });
                                 let skip = (need_float as usize).saturating_sub(1);
                                 let mut safe_masks = [0u16; 4];
-                                for &(_, r, s) in other_fl.iter().skip(skip) {
+                                for &(_, r, s) in &other_fl[skip..] {
                                     safe_masks[s] |= 1u16 << r;
                                 }
-                                let mut c_safe = Vec::with_capacity(16);
+                                let mut c_safe = MoveBuf::new();
                                 for &s in &suit_order {
                                     if s != ls {
                                         push_subset_reps(s, safe_masks[s], &mut c_safe);
@@ -2193,13 +2199,13 @@ fn can_ever_make_fast_inner(
             }
         } else {
             // Case 2a: Defender on lead (`led_suit == None`).
-            let mut pin_moves = Vec::with_capacity(12);
+            let mut pin_moves = MoveBuf::new();
             for &s in &suit_order {
                 push_pin_reps(s, pinned[s], &mut pin_moves);
             }
             order_moves_optimistic(state, ctx, &mut pin_moves, true);
             promote_priority_moves(&mut pin_moves, &def_pri);
-            for &c in &pin_moves {
+            for &c in &*pin_moves {
                 if let Some(mr) = eval_cover(
                     &[c],
                     &pinned,
@@ -2226,7 +2232,7 @@ fn can_ever_make_fast_inner(
                     if k_fl >= 1 && m_fl >= k_fl {
                         let cov_sz = m_fl - k_fl + 1;
                         let low_m = lowest_n_bits(state.floating[s], cov_sz);
-                        let mut c_low = Vec::with_capacity(8);
+                        let mut c_low = MoveBuf::new();
                         push_subset_reps(s, low_m, &mut c_low);
                         let mut sm = [0u16; 4];
                         sm[s] = low_m;
@@ -2245,7 +2251,7 @@ fn can_ever_make_fast_inner(
                         }
                         if k_fl >= 2 {
                             let hi_m = highest_n_bits(state.floating[s], cov_sz);
-                            let mut c_high = Vec::with_capacity(8);
+                            let mut c_high = MoveBuf::new();
                             push_subset_reps(s, hi_m, &mut c_high);
                             sm[s] = hi_m;
                             if let Some(mr) = eval_cover(
@@ -2267,24 +2273,27 @@ fn can_ever_make_fast_inner(
             }
             // Cross-suit cover over all floating cards when `need_float >= 1`
             if refuted_mr.is_none() && need_float >= 1 {
-                let mut all_fl: Vec<(bool, u8, usize)> = Vec::with_capacity(26);
+                let mut all_fl = [(false, 0u8, 0usize); 26];
+                let mut all_fl_len = 0usize;
                 for s in 0..4 {
                     let is_tr = ctx.trump.map_or(false, |t| t.index() == s);
                     let mut m = state.floating[s];
                     while m != 0 {
                         let r = m.trailing_zeros() as u8;
                         m &= m - 1;
-                        all_fl.push((is_tr, r, s));
+                        all_fl[all_fl_len] = (is_tr, r, s);
+                        all_fl_len += 1;
                     }
                 }
-                if all_fl.len() >= need_float as usize {
+                if all_fl_len >= need_float as usize {
+                    let all_fl = &mut all_fl[..all_fl_len];
                     all_fl.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
                     let skip = (need_float as usize).saturating_sub(1);
                     let mut safe_masks = [0u16; 4];
-                    for &(_, r, s) in all_fl.iter().skip(skip) {
+                    for &(_, r, s) in &all_fl[skip..] {
                         safe_masks[s] |= 1u16 << r;
                     }
-                    let mut c_safe = Vec::with_capacity(16);
+                    let mut c_safe = MoveBuf::new();
                     for &s in &suit_order {
                         push_subset_reps(s, safe_masks[s], &mut c_safe);
                     }

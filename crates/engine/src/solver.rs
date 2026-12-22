@@ -2384,11 +2384,11 @@ impl Solver {
         ctx: &RootContext,
         target_total_ns: u8,
     ) -> Option<Card> {
-        let mut moves = Vec::with_capacity(16);
-        state.legal_moves_equiv(ctx, &mut moves);
+        let mut moves = MoveBuf::new();
+        state.legal_moves_equiv_buf(ctx, &mut moves);
         let ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
         self.order_moves(state, ctx, ply, None, &mut moves);
-        for &c in &moves {
+        for &c in &*moves {
             let Some(next) = state.apply_move(ctx, c) else {
                 continue;
             };
@@ -2411,11 +2411,11 @@ impl Solver {
         ctx: &RootContext,
         target_total_ns: u8,
     ) -> Option<Card> {
-        let mut moves = Vec::with_capacity(16);
-        state.legal_moves_equiv(ctx, &mut moves);
+        let mut moves = MoveBuf::new();
+        state.legal_moves_equiv_buf(ctx, &mut moves);
         let ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
         self.order_moves(state, ctx, ply, None, &mut moves);
-        for &c in &moves {
+        for &c in &*moves {
             let Some(next) = state.apply_move(ctx, c) else {
                 continue;
             };
