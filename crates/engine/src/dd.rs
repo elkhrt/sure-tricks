@@ -1,6 +1,6 @@
 use crate::state::{RootContext, State};
 use crate::tt::NO_MOVE;
-use crate::types::{low_rank, top_rank, Card, Player, Suit, SuitMask};
+use crate::types::{top_rank, Card, Player, Suit, SuitMask};
 
 /// Compact concrete-deal state for fast Double-Dummy solving (all 4 hands known).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -81,22 +81,25 @@ impl DdState {
             }
         }
 
+        Some(self.apply_move_unchecked(p, s, bit, card))
+    }
+
+    #[inline(always)]
+    fn apply_move_unchecked(&self, p: usize, s: usize, bit: SuitMask, card: Card) -> Self {
         let mut next = *self;
         next.hands[p][s] &= !bit;
-        next.trick_cards[next.trick_len as usize] = card;
-        next.trick_len += 1;
-
-        if next.trick_len == 4 {
+        let tl = next.trick_len as usize;
+        next.trick_cards[tl] = card;
+        if tl == 3 {
             let winner = trick_winner(next.lead, &next.trick_cards, next.trump);
             next.lead = winner;
             next.trick_len = 0;
             next.tricks_played += 1;
-            if winner.is_declarer_side() {
-                next.tricks_ns += 1;
-            }
+            next.tricks_ns += winner.is_declarer_side() as u8;
+        } else {
+            next.trick_len = (tl + 1) as u8;
         }
-
-        Some(next)
+        next
     }
 
     /// Generate all legal moves for `self.current_player()` without equivalence collapsing.
@@ -332,22 +335,19 @@ impl DdTranspositionTable {
 
         while cur != TT_EMPTY {
             let node = &self.pool[cur as usize];
-            if node.bucket_key == bucket_key
-                && dd_rel_owners_match(cur_rel_owners, &node.rel_owners, &node.rel_k)
-            {
-                if node.lower >= need_rem {
-                    return DdTTProbe {
-                        cutoff: Some((true, node.best_card(), node.rel_k)),
-                        best_move: node.best_card(),
-                    };
-                }
-                if node.upper < need_rem {
-                    return DdTTProbe {
-                        cutoff: Some((false, node.best_card(), node.rel_k)),
-                        best_move: node.best_card(),
-                    };
-                }
-                if best_move.is_none() {
+            if node.bucket_key == bucket_key {
+                let lo_cut = node.lower >= need_rem;
+                let hi_cut = node.upper < need_rem;
+                if (lo_cut || hi_cut || (best_move.is_none() && node.best_move != NO_MOVE))
+                    && dd_rel_owners_match(cur_rel_owners, &node.rel_owners, &node.rel_k)
+                {
+                    if lo_cut || hi_cut {
+                        let bc = node.best_card();
+                        return DdTTProbe {
+                            cutoff: Some((lo_cut, bc, node.rel_k)),
+                            best_move: bc,
+                        };
+                    }
                     best_move = node.best_card();
                 }
             }
@@ -515,7 +515,7 @@ fn dd_bucket_hash(trump: Option<Suit>, lead: Player, hands: &[[SuitMask; 4]; 4])
 }
 
 /// Encode each suit's live cards highest-to-lowest with 2 bits per card (`0=N, 1=E, 2=S, 3=W`).
-#[inline]
+#[inline(always)]
 fn encode_dd_rel_owners(hands: &[[SuitMask; 4]; 4]) -> ([u32; 4], [SuitMask; 4]) {
     let mut rel_owners = [0u32; 4];
     let mut live = [0u16; 4];
@@ -528,18 +528,16 @@ fn encode_dd_rel_owners(hands: &[[SuitMask; 4]; 4]) -> ([u32; 4], [SuitMask; 4])
         let h3 = hands[3][s];
         let mut m = h0 | h1 | h2 | h3;
         live[s] = m;
+        let odd = h1 | h3;
+        let hi2 = h2 | h3;
 
+        // Scan lowest-to-highest while shifting left by 2 so the highest card sits at bits 0..1.
         let mut packed = 0u32;
-        let mut shift = 0u32;
         while m != 0 {
-            let r = top_rank(m);
-            let bit = 1u16 << r;
-            m &= !bit;
-            let owner = (((h1 & bit) != 0) as u32)
-                | ((((h2 & bit) != 0) as u32) << 1)
-                | ((((h3 & bit) != 0) as u32) * 3);
-            packed |= owner << shift;
-            shift += 2;
+            let bit = m & m.wrapping_neg();
+            m &= m - 1;
+            let owner = (((odd & bit) != 0) as u32) | ((((hi2 & bit) != 0) as u32) << 1);
+            packed = (packed << 2) | owner;
         }
         rel_owners[s] = packed;
         s += 1;
@@ -651,7 +649,7 @@ fn cash_leader_only(
     safe: &[u8; 4],
     trump: Option<Suit>,
     need_tricks: u8,
-) -> (u8, [u8; 4]) {
+) -> (u8, [u8; 4], [u8; 4]) {
     let mut c = [0u8; 4];
     let mut has_others = [false; 4];
     for s in 0..4 {
@@ -684,7 +682,7 @@ fn cash_leader_only(
     // (preferring rank-free suits where `others == 0` first to keep `rel_k` tiny).
     let mut mr = [13u8; 4];
     if tricks == 0 || need_tricks == 0 {
-        return (tricks, mr);
+        return (tricks, mr, c);
     }
 
     let mut rem_need = need_tricks.min(tricks);
@@ -697,7 +695,7 @@ fn cash_leader_only(
                     let take = c[s].min(rem_need);
                     rem_need -= take;
                     if rem_need == 0 {
-                        return (tricks, mr);
+                        return (tricks, mr, c);
                     }
                 }
             }
@@ -707,7 +705,7 @@ fn cash_leader_only(
                     mr[s] = nth_top_rank(leader[s], take);
                     rem_need -= take;
                     if rem_need == 0 {
-                        return (tricks, mr);
+                        return (tricks, mr, c);
                     }
                 }
             }
@@ -722,7 +720,7 @@ fn cash_leader_only(
                 }
                 rem_need -= take;
                 if rem_need == 0 {
-                    return (tricks, mr);
+                    return (tricks, mr, c);
                 }
             }
             // Side-suit cashers (partner may ruff the (p_non_trump+1)-th if c[ti] == 0).
@@ -731,7 +729,7 @@ fn cash_leader_only(
                     let take = c[s].min(rem_need);
                     rem_need -= take;
                     if rem_need == 0 {
-                        return (tricks, mr);
+                        return (tricks, mr, c);
                     }
                 }
             }
@@ -741,14 +739,14 @@ fn cash_leader_only(
                     mr[s] = nth_top_rank(leader[s], take);
                     rem_need -= take;
                     if rem_need == 0 {
-                        return (tricks, mr);
+                        return (tricks, mr, c);
                     }
                 }
             }
         }
     }
 
-    (tricks, mr)
+    (tricks, mr, c)
 }
 
 /// Computes a provably sound lower bound on immediate tricks the side on lead can take
@@ -801,7 +799,7 @@ fn quick_tricks(state: &DdState, rem: u8, need_tricks: u8) -> (u8, [u8; 4]) {
     }
 
     // 1. Leader cashes top winners directly.
-    let (mut best, mut best_mr) =
+    let (mut best, mut best_mr, leader_top) =
         cash_leader_only(leader, partner, &opp, &safe, state.trump, need_tricks);
     if best >= need_tricks {
         return (best.min(rem), best_mr);
@@ -809,23 +807,19 @@ fn quick_tricks(state: &DdState, rem: u8, need_tricks: u8) -> (u8, [u8; 4]) {
 
     // 2. Leader cashes top winners in suits `s != e` where partner follows suit,
     //    then crosses to partner in suit `e` and partner cashes their top winners.
-    let mut leader_top = [0u8; 4];
-    for s in 0..4 {
-        leader_top[s] = count_top_winners(leader[s], partner[s] | opp[s]).min(safe[s]);
-    }
 
     for e in 0..4 {
-        if leader[e] == 0 || partner[e] == 0 || safe[e] == 0 {
+        let le = leader[e];
+        if le == 0 || safe[e] == 0 {
             continue;
         }
-        let l_low = low_rank(leader[e]);
+        let low_bit = le & le.wrapping_neg();
+        // Since `partner[e]`, `opp[e]`, and `low_bit` are disjoint, unsigned `>` holds iff
+        // `partner[e]` is non-empty and its top card strictly beats both `low_bit` and `opp[e]`.
+        if partner[e] <= (opp[e] | low_bit) {
+            continue;
+        }
         let p_top = top_rank(partner[e]);
-        if p_top <= l_low {
-            continue;
-        }
-        if opp[e] != 0 && p_top <= top_rank(opp[e]) {
-            continue;
-        }
 
         let mut l_after = *leader;
         let mut p_after = *partner;
@@ -852,14 +846,14 @@ fn quick_tricks(state: &DdState, rem: u8, need_tricks: u8) -> (u8, [u8; 4]) {
         }
 
         mr[e] = p_top;
-        l_after[e] &= !(1u16 << l_low);
+        l_after[e] &= !low_bit;
         p_after[e] &= !(1u16 << p_top);
         if safe_after[e] < 13 {
             safe_after[e] -= 1;
         }
 
         let post_need = need_tricks.saturating_sub(pre_tricks + 1);
-        let (post_tricks, post_mr) = cash_leader_only(
+        let (post_tricks, post_mr, _) = cash_leader_only(
             &p_after,
             &l_after,
             &opp,
@@ -898,6 +892,9 @@ fn quick_tricks(state: &DdState, rem: u8, need_tricks: u8) -> (u8, [u8; 4]) {
                 if best < 1 {
                     best = 1;
                     best_mr = [13; 4];
+                    if best >= need_tricks {
+                        return (best.min(rem), best_mr);
+                    }
                 }
                 if l_t == 0 {
                     continue;
@@ -914,6 +911,9 @@ fn quick_tricks(state: &DdState, rem: u8, need_tricks: u8) -> (u8, [u8; 4]) {
                     if cross > best {
                         best = cross;
                         best_mr = [13; 4];
+                        if best >= need_tricks {
+                            return (best.min(rem), best_mr);
+                        }
                     }
                 }
             }
@@ -948,21 +948,24 @@ fn later_tricks_opp(state: &DdState, rem: u8, opp_need: u8) -> (u8, [u8; 4]) {
             let mut best = 0u8;
             let mut mr = [13u8; 4];
 
-            // 1. Unconditional top-trump tricks held by a single opponent hand.
-            let c1 = count_top_winners(o1_t, o2_t | lead_t);
-            let c2 = count_top_winners(o2_t, o1_t | lead_t);
-            if c1 >= c2 && c1 > 0 {
-                best = c1;
-                if (o2_t | lead_t) != 0 {
-                    mr[ti] = nth_top_rank(o1_t, c1.min(opp_need));
-                }
-                if best >= opp_need {
-                    return (best.min(rem), mr);
-                }
-            } else if c2 > 0 {
-                best = c2;
-                if (o1_t | lead_t) != 0 {
-                    mr[ti] = nth_top_rank(o2_t, c2.min(opp_need));
+            // 1. Unconditional contiguous master trumps above `lead_t`: every card in `top_mask`
+            //    strictly beats every `lead_side` trump and can only crash with a partner card in
+            //    `top_mask`, so whichever opponent holds more cards in `top_mask` wins at least
+            //    that many distinct trump tricks.
+            let top_mask = if lead_t == 0 {
+                opp_t
+            } else {
+                opp_t & !((1u16 << (top_rank(lead_t) + 1)) - 1)
+            };
+            if top_mask != 0 {
+                let m1 = o1_t & top_mask;
+                let m2 = o2_t & top_mask;
+                let a1 = m1.count_ones() as u8;
+                let a2 = m2.count_ones() as u8;
+                let (win_cnt, win_m) = if a1 >= a2 { (a1, m1) } else { (a2, m2) };
+                best = win_cnt;
+                if lead_t != 0 {
+                    mr[ti] = nth_top_rank(win_m, win_cnt.min(opp_need));
                 }
                 if best >= opp_need {
                     return (best.min(rem), mr);
@@ -970,16 +973,16 @@ fn later_tricks_opp(state: &DdState, rem: u8, opp_need: u8) -> (u8, [u8; 4]) {
             }
 
             // 2. If both opponent hands have >= 2 trumps and together hold the top 2
-            //    remaining trumps, they cannot crash on the same trick => >= 2 tricks.
+            //    remaining trumps (1 in each hand), they cannot crash on the same trick => >= 2.
             if best < 2
+                && (top_mask.count_ones() as u8) >= 2
                 && o1_t.count_ones() >= 2
                 && o2_t.count_ones() >= 2
-                && count_top_winners(opp_t, lead_t) >= 2
             {
                 best = 2;
                 mr = [13; 4];
                 if lead_t != 0 {
-                    mr[ti] = nth_top_rank(opp_t, 2);
+                    mr[ti] = nth_top_rank(top_mask, 2);
                 }
                 if best >= opp_need {
                     return (best.min(rem), mr);
@@ -1145,7 +1148,7 @@ fn later_tricks_opp(state: &DdState, rem: u8, opp_need: u8) -> (u8, [u8; 4]) {
                 }
                 let opp_s = opp1[s] | opp2[s];
                 let lead_s = leader[s] | partner[s];
-                if opp_s == 0 || top_rank(opp_s) <= top_rank(lead_s) {
+                if opp_s <= lead_s {
                     return (0, [13; 4]);
                 }
                 let top_r = top_rank(opp_s);
@@ -1450,7 +1453,8 @@ impl DdSolver {
                 return (winner.is_declarer_side(), Some(cards[0]), min_rank);
             }
 
-            // Concrete QuickTricks cutoff at rem >= 2 (before TT probe to skip hashing on instant cutoffs).
+            // Concrete QuickTricks cutoff at rem >= 2 (before TT probe so ultra-general
+            // quick-tricks `min_rank` witnesses are never shadowed by narrower TT entries).
             let lead_need = if state.lead.is_declarer_side() {
                 need_rem
             } else {
@@ -1487,16 +1491,41 @@ impl DdSolver {
             }
         }
 
+        let player = state.current_player();
+        let p_idx = player.index();
+        let ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
+
+        // Forced single-card follow fast path (~45% of mid-trick nodes): bypasses buffer init,
+        // touching-run scanning, and move ordering.
+        if state.trick_len > 0 {
+            let ls = state.trick_cards[0].suit_idx();
+            let m = state.hands[p_idx][ls];
+            if m != 0 && (m & (m - 1)) == 0 {
+                let c = Card::new(Suit::from_usize(ls), m.trailing_zeros() as u8);
+                let next = state.apply_move_unchecked(p_idx, ls, m, c);
+                let (ok, _, mut child_mr) = self.can_make_inner(&next, target_total_ns);
+                if self.aborted {
+                    return (false, None, [0; 4]);
+                }
+                if state.trick_len == 3 {
+                    update_trick_min_rank(state.lead, &next, &mut child_mr);
+                }
+                if ok == player.is_declarer_side() {
+                    self.record_killer(ply, p_idx, c);
+                    return (ok, Some(c), child_mr);
+                }
+                return (ok, None, child_mr);
+            }
+        }
+
         let mut moves = [Card(0); 13];
         let mut run_tops = [0u8; 13];
         let n_moves = state.legal_moves_equiv_buf(&mut moves, &mut run_tops);
 
-        let player = state.current_player();
         if n_moves == 0 {
             return (player.is_defender(), None, [0; 4]);
         }
 
-        let ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
         if n_moves > 1 {
             self.order_moves(state, ply, tt_best, &mut moves[..n_moves], &mut run_tops[..n_moves]);
         }
@@ -1506,9 +1535,8 @@ impl DdSolver {
             let mut acc_min_rank = [13u8; 4];
             for i in 0..n_moves {
                 let c = moves[i];
-                let Some(next) = state.apply_move(c) else {
-                    continue;
-                };
+                let cs = c.suit_idx();
+                let next = state.apply_move_unchecked(p_idx, cs, c.bit(), c);
                 let (ok, _, mut child_min_rank) = self.can_make_inner(&next, target_total_ns);
                 if self.aborted {
                     return (false, None, [0; 4]);
@@ -1517,7 +1545,7 @@ impl DdSolver {
                     update_trick_min_rank(state.lead, &next, &mut child_min_rank);
                 }
                 if ok {
-                    self.record_killer(ply, player.index(), c);
+                    self.record_killer(ply, p_idx, c);
                     if let Some((key, rel_owners, live)) = tt_info {
                         let rel_k = dd_min_rank_to_rel_k(&child_min_rank, &live);
                         self.tt
@@ -1528,7 +1556,6 @@ impl DdSolver {
                 // All-moves failure relies on skipping higher touching cards `(c.rank()..=run_tops[i]]`.
                 // If any skipped card in this run mattered (`child_min_rank[s] <= run_tops[i]`),
                 // we must pin down to `c.rank()` so those cards stay touching in any TT-matched position.
-                let cs = c.suit_idx();
                 if run_tops[i] > c.rank() && child_min_rank[cs] <= run_tops[i] {
                     child_min_rank[cs] = child_min_rank[cs].min(c.rank());
                 }
@@ -1547,9 +1574,8 @@ impl DdSolver {
             let mut acc_min_rank = [13u8; 4];
             for i in 0..n_moves {
                 let c = moves[i];
-                let Some(next) = state.apply_move(c) else {
-                    continue;
-                };
+                let cs = c.suit_idx();
+                let next = state.apply_move_unchecked(p_idx, cs, c.bit(), c);
                 let (ok, _, mut child_min_rank) = self.can_make_inner(&next, target_total_ns);
                 if self.aborted {
                     return (false, None, [0; 4]);
@@ -1558,7 +1584,7 @@ impl DdSolver {
                     update_trick_min_rank(state.lead, &next, &mut child_min_rank);
                 }
                 if !ok {
-                    self.record_killer(ply, player.index(), c);
+                    self.record_killer(ply, p_idx, c);
                     if let Some((key, rel_owners, live)) = tt_info {
                         let rel_k = dd_min_rank_to_rel_k(&child_min_rank, &live);
                         self.tt
@@ -1638,10 +1664,46 @@ impl DdSolver {
         let opp1_idx = (p_idx + 1) & 3;
         let opp2_idx = (p_idx + 3) & 3;
 
+        let mut fourth_led = 0u16;
+        let mut fourth_t = 0u16;
+        let mut fourth_can_ruff = false;
+        let mut fourth_can_beat_best = false;
+        let mut third_led = 0u16;
+        let mut third_t = 0u16;
+        let mut third_can_ruff = false;
+        let mut partner_covers = false;
         let trick_info = if state.trick_len > 0 {
             let (winner, best_card) = current_trick_best(state);
             let partner_winning = winner == player.partner();
-            Some((state.trick_cards[0].suit(), best_card, partner_winning))
+            let led_suit = state.trick_cards[0].suit();
+            let ls = led_suit.index();
+            if state.trick_len == 2 {
+                let fourth_idx = (state.lead.index() + 3) & 3;
+                fourth_led = state.hands[fourth_idx][ls];
+                if let Some(t) = state.trump {
+                    fourth_t = state.hands[fourth_idx][t.index()];
+                    fourth_can_ruff = t != led_suit && fourth_led == 0 && fourth_t != 0;
+                }
+                fourth_can_beat_best = if fourth_led != 0 {
+                    best_card.suit() == led_suit && fourth_led > (1u16 << best_card.rank())
+                } else if let Some(t) = state.trump {
+                    fourth_t != 0
+                        && (best_card.suit() != t || fourth_t > (1u16 << best_card.rank()))
+                } else {
+                    false
+                };
+            } else if state.trick_len == 1 {
+                let third_idx = (state.lead.index() + 2) & 3;
+                third_led = state.hands[third_idx][ls];
+                let fl = state.hands[partner_idx][ls];
+                if let Some(t) = state.trump {
+                    third_t = state.hands[third_idx][t.index()];
+                    third_can_ruff = t != led_suit && third_led == 0 && third_t != 0;
+                }
+                partner_covers =
+                    !third_can_ruff && fl > (third_led | (1u16 << best_card.rank()));
+            }
+            Some((led_suit, best_card, partner_winning))
         } else {
             None
         };
@@ -1659,7 +1721,6 @@ impl DdSolver {
                 100_000
             } else if let Some((led_suit, best_card, partner_winning)) = trick_info {
                 let beats = card_beats(c, best_card, led_suit, state.trump);
-                let ls = led_suit.index();
                 if c.suit() == led_suit {
                     if state.trick_len == 3 {
                         // 4th hand:
@@ -1673,34 +1734,12 @@ impl DdSolver {
                             1_000 - c.rank() as i32
                         }
                     } else if state.trick_len == 2 {
-                        // 3rd hand:
-                        let fourth_idx = (state.lead.index() + 3) & 3;
-                        let fourth_led = state.hands[fourth_idx][ls];
-                        let fourth_can_ruff = match state.trump {
-                            Some(t) if t != led_suit => {
-                                fourth_led == 0 && state.hands[fourth_idx][t.index()] != 0
-                            }
-                            _ => false,
-                        };
-                        let fourth_can_beat_best = if fourth_led != 0 {
-                            best_card.suit() == led_suit && top_rank(fourth_led) > best_card.rank()
-                        } else if let Some(t) = state.trump {
-                            let ti = t.index();
-                            let fourth_t = state.hands[fourth_idx][ti];
-                            fourth_t != 0
-                                && (best_card.suit() != t || top_rank(fourth_t) > best_card.rank())
-                        } else {
-                            false
-                        };
-
                         if partner_winning && !fourth_can_beat_best {
                             // Partner's trick is already safe: play lowest card first.
                             3_000 - c.rank() as i32
                         } else if beats {
-                            // Prefer lowest card that beats BOTH current winner AND 4th hand's
-                            // best card (and 4th hand can't ruff); otherwise 3rd hand high.
                             let beats_fourth = if fourth_led != 0 {
-                                c.rank() > top_rank(fourth_led)
+                                c.bit() > fourth_led
                             } else {
                                 !fourth_can_ruff
                             };
@@ -1712,48 +1751,19 @@ impl DdSolver {
                         } else {
                             1_000 - c.rank() as i32
                         }
+                    } else if partner_covers {
+                        3_000 - c.rank() as i32
+                    } else if beats && !third_can_ruff && c.bit() > third_led {
+                        // Beats both 1st hand and 3rd hand's highest card: lowest such card.
+                        2_600 - c.rank() as i32
                     } else {
-                        // 2nd hand (trick_len == 1):
-                        // 1st hand = state.lead (opp), 3rd hand = (lead + 2) & 3 (opp),
-                        // 4th hand = partner_idx (partner).
-                        let third_idx = (state.lead.index() + 2) & 3;
-                        let third_led = state.hands[third_idx][ls];
-                        let fourth_led = state.hands[partner_idx][ls];
-                        let third_can_ruff = match state.trump {
-                            Some(t) if t != led_suit => {
-                                third_led == 0 && state.hands[third_idx][t.index()] != 0
-                            }
-                            _ => false,
-                        };
-
-                        // If 4th hand (partner) holds a card strictly higher than 1st hand's lead
-                        // AND higher than 3rd hand's highest card (and 3rd hand can't ruff):
-                        // play lowest card first so partner wins cheaply.
-                        let partner_covers = fourth_led != 0
-                            && !third_can_ruff
-                            && top_rank(fourth_led) > best_card.rank()
-                            && (third_led == 0 || top_rank(fourth_led) > top_rank(third_led));
-
-                        if partner_covers {
-                            3_000 - c.rank() as i32
-                        } else if beats
-                            && !third_can_ruff
-                            && (third_led == 0 || c.rank() > top_rank(third_led))
-                        {
-                            // Beats both 1st hand and 3rd hand's highest card: lowest such card.
-                            2_600 - c.rank() as i32
-                        } else {
-                            // 2nd hand low.
-                            1_600 - c.rank() as i32
-                        }
+                        // 2nd hand low.
+                        1_600 - c.rank() as i32
                     }
                 } else {
                     // Void in led suit.
-                    let trump_pen = if Some(c.suit()) == state.trump {
-                        600
-                    } else {
-                        0
-                    };
+                    let is_tr = Some(c.suit()) == state.trump;
+                    let trump_pen = if is_tr { 600 } else { 0 };
                     if state.trick_len == 3 {
                         if !partner_winning && beats {
                             3_200 - c.rank() as i32
@@ -1761,25 +1771,7 @@ impl DdSolver {
                             1_000 - trump_pen - c.rank() as i32
                         }
                     } else if state.trick_len == 2 {
-                        let fourth_idx = (state.lead.index() + 3) & 3;
-                        let fourth_led = state.hands[fourth_idx][ls];
-                        let fourth_can_beat_best = if fourth_led != 0 {
-                            best_card.suit() == led_suit && top_rank(fourth_led) > best_card.rank()
-                        } else if let Some(t) = state.trump {
-                            let ti = t.index();
-                            let fourth_t = state.hands[fourth_idx][ti];
-                            fourth_t != 0
-                                && (best_card.suit() != t || top_rank(fourth_t) > best_card.rank())
-                        } else {
-                            false
-                        };
-                        let fourth_can_overruff = match state.trump {
-                            Some(t) if c.suit() == t => {
-                                let fourth_t = state.hands[fourth_idx][t.index()];
-                                fourth_led == 0 && fourth_t != 0 && top_rank(fourth_t) > c.rank()
-                            }
-                            _ => false,
-                        };
+                        let fourth_can_overruff = is_tr && fourth_led == 0 && fourth_t > c.bit();
                         if !partner_winning && beats {
                             if !fourth_can_overruff {
                                 2_800 - c.rank() as i32
@@ -1793,27 +1785,16 @@ impl DdSolver {
                         } else {
                             500 - trump_pen - c.rank() as i32
                         }
-                    } else {
-                        // 2nd hand void: winning ruff (penalized if 3rd hand can overruff),
-                        // else lowest non-trump discard.
-                        if beats {
-                            let third_idx = (state.lead.index() + 2) & 3;
-                            let third_led = state.hands[third_idx][ls];
-                            let third_can_overruff = match state.trump {
-                                Some(t) if c.suit() == t => {
-                                    let third_t = state.hands[third_idx][t.index()];
-                                    third_led == 0 && third_t != 0 && top_rank(third_t) > c.rank()
-                                }
-                                _ => false,
-                            };
-                            if !third_can_overruff {
-                                2_500 - c.rank() as i32
-                            } else {
-                                800 - c.rank() as i32
-                            }
+                    } else if beats {
+                        // 2nd hand void: winning ruff (penalized if 3rd hand can overruff).
+                        let third_can_overruff = is_tr && third_led == 0 && third_t > c.bit();
+                        if !third_can_overruff {
+                            2_500 - c.rank() as i32
                         } else {
-                            400 - trump_pen - c.rank() as i32
+                            800 - c.rank() as i32
                         }
+                    } else {
+                        400 - trump_pen - c.rank() as i32
                     }
                 }
             } else {
@@ -2242,6 +2223,35 @@ mod tests {
         });
         let main_res = main_solver.solve(&state, &ctx);
         assert_eq!(main_res.sure_tricks, 4);
+    }
+
+    #[test]
+    fn later_tricks_split_master_trumps_and_rel_owners() {
+        use crate::types::parse_hand;
+        // East holds ♠A,Q,T and West holds ♠K,J above N/S's ♠9: E/W guarantee 3 trump tricks
+        // (and min_rank pins down to ♠Q for opp_need=2, ♠T for opp_need=3).
+        let hands = [
+            parse_hand("9.AKQ..").unwrap(),
+            parse_hand("AQT.2..").unwrap(),
+            parse_hand("8.543..").unwrap(),
+            parse_hand("KJ.76..").unwrap(),
+        ];
+        let st = DdState::new(hands, Some(Suit::Spades), Player::North);
+        let (lt2, mr2) = later_tricks_opp(&st, 4, 2);
+        assert_eq!(lt2, 3);
+        assert_eq!(mr2, [10, 13, 13, 13]); // ♠Q = rank 10
+        let (lt3, mr3) = later_tricks_opp(&st, 4, 3);
+        assert_eq!(lt3, 3);
+        assert_eq!(mr3, [8, 13, 13, 13]); // ♠T = rank 8
+
+        let (ro, live) = encode_dd_rel_owners(&hands);
+        // Spades high-to-low: A(E=1), K(W=3), Q(E=1), J(W=3), T(E=1), 9(N=0), 8(S=2).
+        assert_eq!(live[0].count_ones(), 7);
+        let expected_s0: u32 = 1 | (3 << 2) | (1 << 4) | (3 << 6) | (1 << 8) | (0 << 10) | (2 << 12);
+        assert_eq!(ro[0], expected_s0);
+
+        let mut dd = DdSolver::new(2);
+        assert_eq!(dd.solve(&st).0, 1);
     }
 
     #[test]

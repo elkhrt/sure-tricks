@@ -1194,7 +1194,16 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             && (full_alt
                                 || peer_1pins
                                     .iter()
-                                    .any(|p| !l.swept_pins.contains_key(p)))
+                                    .any(|p| !l.swept_pins.contains_key(p))
+                                || l.queued_2pins.keys().any(|&(qpe, qpw)| {
+                                    !l.swept_pins.contains_key(&(qpe, qpw))
+                                        && qpe
+                                            .iter()
+                                            .chain(qpw.iter())
+                                            .map(|m| m.count_ones())
+                                            .sum::<u32>()
+                                            == 1
+                                }))
                     })
                     .max_by_key(|&(_, l)| {
                         let denom = (l.swept_pins.len() as u128).saturating_add(1);
@@ -1260,7 +1269,24 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     if let Some(si) = same_pick {
                         let pre = self.lines[si].lb();
                         self.try_resweep_line_active_pin(si, false);
-                        if full_alt && self.lines[si].lb() > pre && self.lines[si].combo.states.len() >= 2 {
+                        let has_more_1pin = !full_alt
+                            && (peer_1pins
+                                .iter()
+                                .any(|p| !self.lines[si].swept_pins.contains_key(p))
+                                || self.lines[si].queued_2pins.keys().any(|&(qpe, qpw)| {
+                                    !self.lines[si].swept_pins.contains_key(&(qpe, qpw))
+                                        && qpe
+                                            .iter()
+                                            .chain(qpw.iter())
+                                            .map(|m| m.count_ones())
+                                            .sum::<u32>()
+                                            == 1
+                                }));
+                        if has_more_1pin
+                            || (full_alt
+                                && self.lines[si].lb() > pre
+                                && self.lines[si].combo.states.len() >= 2)
+                        {
                             self.try_resweep_line_active_pin(si, false);
                         }
                     }
@@ -1528,7 +1554,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             })
             .collect();
         for ((pe2, pw2), w2) in queued {
-            consider(0, 1, w2, pe2, pw2);
+            let q_np: u32 = pe2.iter().chain(pw2.iter()).map(|m| m.count_ones()).sum();
+            // Queued causal 1-pins (discovered from mixed non-winning breaks of an unpinned sweep,
+            // e.g. a fallback side-suit finesse or doubleton honor drop on `4-2`) promote at the
+            // same top `prev_b == 0` tier as unswept peer 1-pins; 2-pins stay at `prev_b == 1`.
+            consider(0, if q_np <= 1 { 0 } else { 1 }, w2, pe2, pw2);
         }
         if let Some((_, prev_b, cand_w, pe, pw)) = best_fam {
             let was_queued_2pin = self.lines[bi].queued_2pins.remove(&(pe, pw)).is_some();
@@ -4429,7 +4459,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     })
                 });
             if cached_loss.is_some() {
-                if swept_n_pins == 1 {
+                if swept_n_pins <= 1 {
                     mixed_1pin_for_2pin.push((uncov, sh_st, probe));
                 }
                 continue;
@@ -4553,7 +4583,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             if entry.len() < 16 && !entry.contains(&lw) {
                                 entry.push(lw);
                             }
-                            if swept_n_pins == 1 {
+                            if swept_n_pins <= 1 {
                                 mixed_1pin_for_2pin.push((uncov, sh_st, probe));
                             }
                         }
@@ -4801,7 +4831,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let warmed_joint = win_weight.saturating_mul(4) >= total_cand_weight;
         let mut found_new_warm = false;
         let mut discovered_2pins: Vec<([u16; 4], [u16; 4])> = Vec::new();
-        let mut non_winners_copy_for_2pin: Vec<(u128, State, State)> = if swept_n_pins == 1 {
+        let mut non_winners_copy_for_2pin: Vec<(u128, State, State)> = if swept_n_pins <= 1 {
             let mut v: Vec<(u128, State, State)> = non_winners
                 .iter()
                 .map(|&(_, u, s, p)| (u, s, p))
@@ -5861,8 +5891,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             self.offer_incompatible_seed(idx, seed_st, vec![c0]);
         }
         // Skip synchronous 2-pin fanout on opportunistic hint-only (`!warm_if_miss`) calls and on
-        // freshly spawned conflict branches (they run full 2-pin discovery once scheduled).
+        // freshly spawned pinned conflict branches (unpinned conflict branches still enqueue their
+        // lightweight ~1ms causal 1-pin fallback queue with zero synchronous sub-sweeps).
         let in_fresh_conflict_spawn = !allow_spawn
+            && swept_n_pins >= 1
             && self.lines[idx].steps_taken == 0
             && !self.lines[idx].forbidden.is_empty();
         if !warm_if_miss || in_fresh_conflict_spawn {
@@ -5951,16 +5983,45 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // Only run 2-pin causal refinement discovery when the parent 1-pin merged meaningfully;
         // on initial (`<= 600K`) non-root sweeps, defer 2-pin DD probing to escalated re-sweeps so
         // primary 1-pins complete swiftly across all opening leads.
+        let is_unpinned_initial_sweep =
+            swept_n_pins == 0 && self.lines[idx].combo.states.len() == 1;
         let max_2pins = 4usize.saturating_add((budget / 500_000) as usize);
-        let run_2pin_dd = is_root_1pin_spawn || budget > 600_000;
-        if swept_n_pins == 1
+        let run_2pin_dd = is_root_1pin_spawn || is_unpinned_initial_sweep || budget > 600_000;
+        let mut discovered_pin_suit: Option<usize> = None;
+        if swept_n_pins <= 1
             && run_2pin_dd
             && merged_w > 0
             && merged_w.saturating_mul(32) >= self.lines[idx].lb().max(1)
             && discovered_2pins.len() < max_2pins
             && !non_winners_copy_for_2pin.is_empty()
         {
-            let pin_suit = (0..4).find(|&s| (pe[s] | pw[s]) != 0).unwrap_or(0);
+            // Diversify across the pinned suit's length for 1-pin sweeps, or for 0-pin sweeps
+            // across the most-concentrated (fewest distinct winning lengths) suit of `newly_merged`
+            // so e.g. both `4-2` and `2-4` breaks outside an unpinned `3-3` expose their 1-pin
+            // fallback finesses and doubleton honor drops immediately.
+            let pin_suit = if swept_n_pins == 1 {
+                (0..4).find(|&s| (pe[s] | pw[s]) != 0).unwrap_or(0)
+            } else {
+                let mut win_lmask = [0u16; 4];
+                for mst in &newly_merged {
+                    for msi in mst.valid_shapes.iter_ones() {
+                        let msh = self.ctx.shapes[msi];
+                        for s in 0..4 {
+                            win_lmask[s] |= 1u16 << msh[s];
+                        }
+                    }
+                }
+                (0..4)
+                    .filter(|&s| self.ctx.opp_counts[s] >= 2)
+                    .min_by_key(|&s| {
+                        (
+                            win_lmask[s].count_ones(),
+                            std::cmp::Reverse(self.ctx.opp_counts[s]),
+                        )
+                    })
+                    .unwrap_or(0)
+            };
+            discovered_pin_suit = Some(pin_suit);
             non_winners_copy_for_2pin.sort_unstable_by(|a, b| b.0.cmp(&a.0));
             let max_mixed = 2usize.saturating_add((budget / 600_000) as usize);
             let mut mixed_checked = 0usize;
@@ -6078,14 +6139,25 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
             }
         }
-        // Enqueue discovered 2-pin refinements (plus same-suit Boolean completions) into
-        // `lines[idx].queued_2pins` rather than running 4-7 synchronous 750K sub-sweeps inside
-        // every 1-pin sweep: keeps individual steps fast and responsive while ensuring all primary
-        // 1-pins complete across lines before 2-pin refinements run in descending weight order!
-        if swept_n_pins == 1 && !discovered_2pins.is_empty() && !newly_merged.is_empty() {
+        // Enqueue discovered 1-pin/2-pin causal refinements (plus same-suit Boolean completions
+        // and symmetric 1-pin mirrors) into `lines[idx].queued_2pins` so individual steps stay
+        // sub-second and all primary 1-pins promote in descending uncovered weight order.
+        if swept_n_pins <= 1 && !discovered_2pins.is_empty() && !newly_merged.is_empty() {
             let base_len = discovered_2pins.len();
             for di in 0..base_len {
                 let (dpe, dpw) = discovered_2pins[di];
+                let d_np: u32 = dpe.iter().chain(dpw.iter()).map(|m| m.count_ones()).sum();
+                if swept_n_pins == 0 && d_np == 1 {
+                    // For a 1-pin honor drop/finesse discovered outside an unpinned break (e.g.
+                    // `♥Qx` in West on `4-2`), also queue its symmetric E<->W mirror (`♥Qx` in East
+                    // on `2-4`) when it sits in the break suit `pin_suit`.
+                    if discovered_pin_suit.is_some_and(|ps| (dpe[ps] | dpw[ps]) != 0)
+                        && !discovered_2pins.contains(&(dpw, dpe))
+                    {
+                        discovered_2pins.push((dpw, dpe));
+                    }
+                    continue;
+                }
                 for s in 0..4 {
                     if dpe[s] != 0 && dpw[s] != 0 && (pe[s] | pw[s]) != 0 {
                         let parent_bit = pe[s] | pw[s];
@@ -6130,7 +6202,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     *e = (*e).max(w2);
                 }
             }
-            if is_root_1pin_spawn && self.lines[idx].combo.states.len() <= 2 {
+            if swept_n_pins == 1 && is_root_1pin_spawn && self.lines[idx].combo.states.len() <= 2 {
                 let pin_suit = (0..4).find(|&s| (pe[s] | pw[s]) != 0).unwrap_or(0);
                 for _ in 0..4 {
                     // Prefer same-suit 2-pin completions (e.g. `♥J9(W)` + `♥J9(E)` under `♥J`)

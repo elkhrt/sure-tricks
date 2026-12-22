@@ -10292,13 +10292,13 @@ pub(crate) fn compress_union_states(states: &mut Vec<State>) {
 /// - Every legal card in `diff_mask` is emitted individually.
 /// - Cards NOT in `diff_mask` have identical `(pinned_e, pinned_w, floating)` across all `states`,
 ///   so `diff_mask` acts as a barrier and unbroken touching runs still collapse soundly.
-fn push_refined_def_moves_suit(
+fn push_refined_def_moves_suit<S: crate::state::CardSink>(
     st: &State,
     ctx: &RootContext,
     s: usize,
     diff_mask: SuitMask,
     seen: &mut u64,
-    out: &mut Vec<Card>,
+    out: &mut S,
 ) {
     let player = st.current_player();
     let pinned = if player == Player::East {
@@ -10322,7 +10322,7 @@ fn push_refined_def_moves_suit(
         let c = Card::new(suit, r);
         if (*seen & (1u64 << c.0)) == 0 {
             *seen |= 1u64 << c.0;
-            out.push(c);
+            out.push_card(c);
         }
     }
 
@@ -10361,18 +10361,37 @@ fn push_refined_def_moves_suit(
                          run_top: u8,
                          run_len: &mut u8,
                          seen: &mut u64,
-                         out: &mut Vec<Card>| {
+                         out: &mut S| {
             if let Some(rl) = *run_low {
                 let c1 = Card::new(suit, rl);
                 if (*seen & (1u64 << c1.0)) == 0 {
                     *seen |= 1u64 << c1.0;
-                    out.push(c1);
+                    out.push_card(c1);
                 }
                 if is_floating && st.trick_len < 2 && *run_len >= 2 {
+                    let below_top = (1u16 << run_top) - 1;
                     let can_win = match led_suit {
-                        None => true,
+                        None => {
+                            // Match `State::push_equiv_bucket`: if 2nd-hand declarer must follow
+                            // strictly above `run_top` (or 4th-hand holds a singleton strictly
+                            // above `run_top`), `c2` can neither win nor change any declarer key.
+                            let i2 = st.lead.next().ns_index();
+                            let ns2 = st.ns_cards[i2][s];
+                            let ns4 = st.ns_cards[1 - i2][s];
+                            let ns2_beats = ns2 != 0 && (ns2 & below_top) == 0;
+                            let ns4_sing_beats =
+                                ns4 != 0 && (ns4 & (ns4 - 1)) == 0 && (ns4 & below_top) == 0;
+                            !(ns2_beats || ns4_sing_beats)
+                        }
                         Some(ls) if ls.index() == s => {
-                            trick_top_same_suit.is_none_or(|t| run_top > t)
+                            trick_top_same_suit.is_none_or(|t| run_top > t) && {
+                                let ns3 = if st.trick_len == 1 {
+                                    st.ns_cards[st.lead.partner().ns_index()][s]
+                                } else {
+                                    0
+                                };
+                                ns3 == 0 || (ns3 & below_top) != 0
+                            }
                         }
                         Some(_) => ctx.trump == Some(suit),
                     };
@@ -10381,7 +10400,7 @@ fn push_refined_def_moves_suit(
                             let c2 = Card::new(suit, r2);
                             if (*seen & (1u64 << c2.0)) == 0 {
                                 *seen |= 1u64 << c2.0;
-                                out.push(c2);
+                                out.push_card(c2);
                             }
                         }
                     }
@@ -10888,6 +10907,25 @@ pub(crate) fn can_make_union_strict_hints_with_hull(
             };
             inner(&next, ctx, target, union_shapes, solver, node_budget, nodes, memo)
         } else {
+            if st.trick_len > 0 && !st.has_cond() {
+                let ls = st.trick_cards[0].suit_idx();
+                if st.floating[ls] == 0 {
+                    let is_east = player == Player::East;
+                    let m = if is_east { st.pinned_e[ls] } else { st.pinned_w[ls] };
+                    if m != 0 && (m & (m - 1)) == 0 {
+                        let c = Card::new(Suit::from_usize(ls), m.trailing_zeros() as u8);
+                        let next = st.apply_defender_pinned_follow_unchecked(ctx, c, is_east);
+                        let r =
+                            inner(&next, ctx, target, union_shapes, solver, node_budget, nodes, memo);
+                        if let Some(k) = mkey {
+                            if memo.len() < UNION_MEMO_LIMIT {
+                                memo.insert(k, r);
+                            }
+                        }
+                        return r;
+                    }
+                }
+            }
             let mut moves = crate::state::MoveBuf::new();
             st.legal_moves_equiv_buf(ctx, &mut moves);
             let mut all_ok = true;
@@ -11294,6 +11332,38 @@ pub(crate) fn extend_strict_hints_with_hull(
             }
             ok
         } else {
+            if st.trick_len > 0 && !st.has_cond() {
+                let ls = st.trick_cards[0].suit_idx();
+                if st.floating[ls] == 0 {
+                    let is_east = player == Player::East;
+                    let m = if is_east { st.pinned_e[ls] } else { st.pinned_w[ls] };
+                    if m != 0 && (m & (m - 1)) == 0 {
+                        let c = Card::new(Suit::from_usize(ls), m.trailing_zeros() as u8);
+                        let next = st.apply_defender_pinned_follow_unchecked(ctx, c, is_east);
+                        let r = inner(
+                            &next,
+                            ctx,
+                            target,
+                            union_shapes,
+                            locked,
+                            solver,
+                            node_budget,
+                            per_fill_cap,
+                            repairs_left,
+                            nodes,
+                            memo,
+                            memo_undo,
+                        );
+                        if let Some(k) = mkey {
+                            if memo.len() < UNION_MEMO_LIMIT && !memo.contains_key(&k) {
+                                memo.insert(k.clone(), r);
+                                memo_undo.push(k);
+                            }
+                        }
+                        return r;
+                    }
+                }
+            }
             let mut moves = crate::state::MoveBuf::new();
             st.legal_moves_equiv_buf(ctx, &mut moves);
             let mut all_ok = true;
@@ -11851,6 +11921,31 @@ fn can_make_union_inner(
     let mut chosen_decl_card: Option<Card> = None;
     let ply = ((s0.tricks_played as usize) * 4 + (s0.trick_len as usize)).min(51);
     let res = if player.is_declarer_side() {
+        // Forced single-card follow fast path: skip `MoveBuf`, hint probe, ordering, and hint tx.
+        if s0.trick_len > 0 {
+            let ls = s0.trick_cards[0].suit_idx();
+            let m = s0.ns_cards[player.ns_index()][ls];
+            if m != 0 && (m & (m - 1)) == 0 {
+                let c = Card::new(Suit::from_usize(ls), m.trailing_zeros() as u8);
+                let next_states: Vec<State> = states
+                    .iter()
+                    .map(|st| st.apply_declarer_card_unchecked(ctx, c))
+                    .collect();
+                return can_make_union_inner(
+                    &next_states,
+                    ctx,
+                    target,
+                    root_tricks,
+                    solver,
+                    node_budget,
+                    nodes,
+                    memo,
+                    pending_hints,
+                    decl_killers,
+                    follow_hints_only,
+                );
+            }
+        }
         // Declarer OR node: must play the EXACT SAME card across all active `states[i]`.
         let mut moves = crate::state::MoveBuf::new();
         s0.legal_moves_equiv_buf(ctx, &mut moves);
@@ -11897,19 +11992,12 @@ fn can_make_union_inner(
                 aborted_moves.push(c);
                 continue;
             }
-            let mut next_states = Vec::with_capacity(states.len());
-            let mut all_legal = true;
-            for st in states {
-                if let Some(ns) = st.apply_move(ctx, c) {
-                    next_states.push(ns);
-                } else {
-                    all_legal = false;
-                    break;
-                }
-            }
-            if !all_legal {
-                continue;
-            }
+            // All active states share identical public `ns_cards` and `trick_cards`, and every `c`
+            // is legal for `s0` (re-verified when injected from `hint_tt`), so apply unchecked.
+            let next_states: Vec<State> = states
+                .iter()
+                .map(|st| st.apply_declarer_card_unchecked(ctx, c))
+                .collect();
             // Declarer moves never alter pins or `valid_shapes`, so `next_states` stays compressed.
             let child_budget = if use_two_pass {
                 (*nodes).saturating_add(pass1_slice).min(node_budget)
@@ -11966,19 +12054,10 @@ fn can_make_union_inner(
                     saw_abort = true;
                     break;
                 }
-                let mut next_states = Vec::with_capacity(states.len());
-                let mut all_legal = true;
-                for st in states {
-                    if let Some(ns) = st.apply_move(ctx, c) {
-                        next_states.push(ns);
-                    } else {
-                        all_legal = false;
-                        break;
-                    }
-                }
-                if !all_legal {
-                    continue;
-                }
+                let next_states: Vec<State> = states
+                    .iter()
+                    .map(|st| st.apply_declarer_card_unchecked(ctx, c))
+                    .collect();
                 let rem_ab = (n_ab - idx_ab) as u64;
                 let rem_left = node_budget.saturating_sub(*nodes);
                 let p2_budget = (*nodes)
@@ -12034,7 +12113,7 @@ fn can_make_union_inner(
     } else {
         // Defender AND node: must cover EVERY legal defensive card in EVERY `states[i]`.
         let mut seen = 0u64;
-        let mut def_moves = Vec::with_capacity(16);
+        let mut def_moves = crate::state::MoveBuf::new();
         let mut tmp = crate::state::MoveBuf::new();
         let any_undiff =
             diff_cards[0] == 0 || diff_cards[1] == 0 || diff_cards[2] == 0 || diff_cards[3] == 0;
@@ -12090,10 +12169,12 @@ fn can_make_union_inner(
             }
         }
 
-        solver.order_moves(&s0, ctx, ply, None, &mut def_moves);
+        if def_moves.len() > 1 {
+            solver.order_moves(&s0, ctx, ply, None, &mut def_moves);
+        }
 
         let mut all_ok = Some(true);
-        for d in def_moves {
+        for &d in &*def_moves {
             let ds = d.suit_idx();
             let dbit = 1u16 << d.rank();
             let mut needs_compress = false;
@@ -12102,6 +12183,7 @@ fn can_make_union_inner(
                 if let Some(ns) = st.apply_move(ctx, d) {
                     if ((st.pinned_e[ds] | st.pinned_w[ds]) & dbit) != 0
                         || ns.valid_shapes != st.valid_shapes
+                        || (ns.floating[ds] == 0 && (st.floating[ds] & !dbit) != 0)
                     {
                         needs_compress = true;
                     }
