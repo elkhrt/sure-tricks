@@ -528,6 +528,24 @@ fn encode_dd_rel_owners(hands: &[[SuitMask; 4]; 4]) -> ([u32; 4], [SuitMask; 4])
         let h3 = hands[3][s];
         let mut m = h0 | h1 | h2 | h3;
         live[s] = m;
+        if m == 0 || m == h0 {
+            s += 1;
+            continue;
+        }
+        let single_rep: u32 = if m == h1 {
+            0x5555_5555
+        } else if m == h2 {
+            0xAAAA_AAAA
+        } else if m == h3 {
+            0xFFFF_FFFF
+        } else {
+            0
+        };
+        if single_rep != 0 {
+            rel_owners[s] = single_rep & ((1u32 << (m.count_ones() * 2)) - 1);
+            s += 1;
+            continue;
+        }
         let odd = h1 | h3;
         let hi2 = h2 | h3;
 
@@ -774,6 +792,49 @@ fn quick_tricks(state: &DdState, rem: u8, need_tricks: u8) -> (u8, [u8; 4]) {
         opp1[2] | opp2[2],
         opp1[3] | opp2[3],
     ];
+
+    // Fast O(1) upper bound before scanning safe rounds, cashers, entries, and cross-ruffs.
+    match state.trump {
+        None => {
+            let mut any_master = false;
+            let mut ceil = 0u8;
+            for s in 0..4 {
+                let l_s = leader[s];
+                let p_s = partner[s];
+                if (l_s | p_s) > opp[s] {
+                    any_master |= l_s != 0;
+                    ceil += (l_s.count_ones() as u8).max(p_s.count_ones() as u8);
+                }
+            }
+            if !any_master || ceil < need_tricks {
+                return (0, [13; 4]);
+            }
+        }
+        Some(t) => {
+            let ti = t.index();
+            let l_t = leader[ti];
+            let p_t = partner[ti];
+            let mut ceil = if p_t != 0 {
+                (l_t.count_ones() + p_t.count_ones()) as u8
+            } else if l_t > opp[ti] {
+                l_t.count_ones() as u8
+            } else {
+                0
+            };
+            for s in 0..4 {
+                if s != ti {
+                    let l_s = leader[s];
+                    let p_s = partner[s];
+                    if (l_s | p_s) > opp[s] {
+                        ceil += (l_s.count_ones() as u8).max(p_s.count_ones() as u8);
+                    }
+                }
+            }
+            if ceil < need_tricks {
+                return (0, [13; 4]);
+            }
+        }
+    }
 
     // Safe rounds per suit before either opponent holding a trump could ruff.
     let mut safe = [13u8; 4];

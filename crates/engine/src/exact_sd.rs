@@ -10748,11 +10748,17 @@ pub(crate) fn public_hull_quick_tricks_makes(
         let li = st.lead.ns_index();
         let lh = st.ns_cards[li];
         let ph = st.ns_cards[1 - li];
-        let any_master = (lh[0] != 0 && (opp[0] == 0 || (lh[0] | ph[0]) > opp[0]))
-            || (lh[1] != 0 && (opp[1] == 0 || (lh[1] | ph[1]) > opp[1]))
-            || (lh[2] != 0 && (opp[2] == 0 || (lh[2] | ph[2]) > opp[2]))
-            || (lh[3] != 0 && (opp[3] == 0 || (lh[3] | ph[3]) > opp[3]));
-        if !any_master {
+        let mut any_master = false;
+        let mut ceil = 0u8;
+        for s in 0..4 {
+            let l_s = lh[s];
+            let p_s = ph[s];
+            if (l_s | p_s) > opp[s] {
+                any_master |= l_s != 0;
+                ceil += (l_s.count_ones() as u8).max(p_s.count_ones() as u8);
+            }
+        }
+        if !any_master || ceil < need_rem {
             return false;
         }
     } else {
@@ -11066,7 +11072,7 @@ pub(crate) fn extend_strict_hints_with_hull(
     per_fill_cap: u64,
     max_stale_repairs: usize,
 ) -> (bool, u64) {
-    #[derive(Clone, Eq, PartialEq, Hash)]
+    #[derive(Clone, Copy, Eq, PartialEq, Hash)]
     struct ExtKey {
         lead: Player,
         ns_cards: [[SuitMask; 4]; 2],

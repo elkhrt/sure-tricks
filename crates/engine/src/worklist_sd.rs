@@ -74,8 +74,8 @@ mod parallel_phase_a {
 
     /// Fixed chunk and wave sizes independent of thread count so every parallel Phase A scan is
     /// 100% bit-for-bit deterministic across runs and core counts (DESIGN_PRINCIPLES.md #5).
-    const DET_CHUNK: usize = 4;
-    pub(super) const WAVE_SIZE: usize = 24;
+    const DET_CHUNK: usize = 2;
+    pub(super) const WAVE_SIZE: usize = 16;
 
     static PHASE_A_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
@@ -224,6 +224,45 @@ mod parallel_phase_a {
                 .collect()
         });
         let mut flat = Vec::with_capacity(remaining.len());
+        for c in chunks {
+            flat.extend(c);
+        }
+        flat
+    }
+
+    /// Deterministic parallel read-only strict-hint screening over single-shape probes:
+    /// `Solver` is immutable (`Sync`), producing results bit-identical to serial screening
+    /// and across all thread counts.
+    pub(super) fn run_strict_hints_batch(
+        items: &[(u32, u128, State, State)],
+        ctx: &RootContext,
+        target: u8,
+        solver: &Solver,
+        node_budget: u64,
+    ) -> Vec<bool> {
+        let chunks: Vec<Vec<bool>> = pool().install(|| {
+            items
+                .par_chunks(8)
+                .map(|chunk| {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &(_, _, _, ref probe) in chunk {
+                        out.push(
+                            crate::exact_sd::can_make_union_strict_hints_with_hull(
+                                std::slice::from_ref(probe),
+                                probe.valid_shapes,
+                                ctx,
+                                target,
+                                solver,
+                                node_budget,
+                            )
+                            .0,
+                        );
+                    }
+                    out
+                })
+                .collect()
+        });
+        let mut flat = Vec::with_capacity(items.len());
         for c in chunks {
             flat.extend(c);
         }
@@ -4524,20 +4563,42 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
             let mut has_hints = !self.solver.hint_tt_is_empty();
             let mut hints_dirty = true;
+            let mut strict_dirty = true;
+            let mut strict_base = 0usize;
+            let mut strict_cache: Vec<bool> = Vec::new();
             let mut active_hints: Vec<(usize, u64)> = Vec::new();
             let mut wave: Vec<(u32, u128, State, State)> =
                 Vec::with_capacity(parallel_phase_a::WAVE_SIZE);
             let mut cursor = 0usize;
             while cursor < to_check.len() {
+                if strict_dirty && phase_a_b > 0 && has_hints {
+                    strict_dirty = false;
+                    strict_base = cursor;
+                    strict_cache = if to_check.len() - cursor >= 16 {
+                        parallel_phase_a::run_strict_hints_batch(
+                            &to_check[cursor..],
+                            self.ctx,
+                            self.target,
+                            &self.solver,
+                            4_096,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                }
                 wave.clear();
                 while cursor < to_check.len() && wave.len() < parallel_phase_a::WAVE_SIZE {
-                    let item @ (n_fl, uncov, sh_st, probe) = to_check[cursor];
+                    let pos = cursor;
+                    let item @ (n_fl, uncov, sh_st, probe) = to_check[pos];
                     cursor += 1;
                     let sidx = sh_st.valid_shapes.iter_ones().next().unwrap_or(0);
                     let sh = self.ctx.shapes[sidx];
-                    if phase_a_b > 0
-                        && has_hints
-                        && crate::exact_sd::can_make_union_strict_hints_with_hull(
+                    let strict_ok = if phase_a_b == 0 || !has_hints {
+                        false
+                    } else if !strict_cache.is_empty() {
+                        strict_cache[pos - strict_base]
+                    } else {
+                        crate::exact_sd::can_make_union_strict_hints_with_hull(
                             std::slice::from_ref(&probe),
                             probe.valid_shapes,
                             self.ctx,
@@ -4546,7 +4607,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             4_096,
                         )
                         .0
-                    {
+                    };
+                    if strict_ok {
                         any_pa_win = true;
                         for s in 0..4 {
                             sl_wins[s][sh[s] as usize] =
@@ -4614,6 +4676,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                 self.solver.replay_hint_writes(&writes);
                                 has_hints = true;
                                 hints_dirty = true;
+                                strict_dirty = true;
                             }
                             any_pa_win = true;
                             for s in 0..4 {
@@ -7843,6 +7906,24 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     kept_root = core_kept;
                     dropped_w = dropped_w.saturating_add(sec_w);
                     dropped_root.extend(sec_dropped);
+                    salvaged = true;
+                }
+            }
+            // Heavy-prefix sibling salvage: `extra_added` is sorted heaviest-first, so if a single
+            // tail corner shape prevented `certify_roots`, keep the heaviest half before dropping all.
+            if !salvaged && extra_added.len() >= 2 {
+                let half = extra_added.len() / 2;
+                let base_len = kept_root.len() - extra_added.len();
+                let pref_w: u128 = extra_added[..half]
+                    .iter()
+                    .map(|s| count_layouts(s, self.ctx))
+                    .sum();
+                if r_w.saturating_add(pref_w) > dropped_w
+                    && certify_roots(&kept_root[..base_len + half], &mut self.solver, warm_b)
+                {
+                    self.solver.finish_hint_tx(sib_tx, true);
+                    kept_root.truncate(base_len + half);
+                    extra_added.truncate(half);
                     salvaged = true;
                 }
             }

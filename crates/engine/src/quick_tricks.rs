@@ -1545,16 +1545,26 @@ pub(crate) fn quick_tricks_ew_makes(
     if ceil < need_ew {
         return None;
     }
-    let (qt, mr) = quick_tricks_ew_with_cutoff(state, ctx, need_ew);
+    let (qt, mr) = quick_tricks_ew_inner(state, ctx, need_ew, true);
     (qt >= need_ew).then_some(mr)
 }
 
 /// Like `quick_tricks_ew_with_ranks`, stopping as soon as at least `cutoff` EW quick tricks are
 /// proven (100% sound for zero-window refutation when `cutoff = rem - need_rem + 1`).
+#[inline]
 pub(crate) fn quick_tricks_ew_with_cutoff(
     state: &State,
     ctx: &RootContext,
     cutoff: u8,
+) -> (u8, [u8; 4]) {
+    quick_tricks_ew_inner(state, ctx, cutoff, false)
+}
+
+fn quick_tricks_ew_inner(
+    state: &State,
+    ctx: &RootContext,
+    cutoff: u8,
+    makes_only: bool,
 ) -> (u8, [u8; 4]) {
     if state.trick_len != 0
         || !state.lead.is_defender()
@@ -1574,20 +1584,30 @@ pub(crate) fn quick_tricks_ew_with_cutoff(
         // (respecting `cond_e/cond_w`). Never evaluate raw `state` directly, which would ignore
         // `alt_e/alt_w` partner pins on `b1` and miss `b2` altogether.
         let (b1, b2) = state.split_cond_branches(ctx);
-        let (q1, m1) = quick_tricks_ew_with_cutoff(&b1, ctx, eff_cut);
+        let (q1, m1) = quick_tricks_ew_inner(&b1, ctx, eff_cut, makes_only);
         if q1 >= eff_cut {
             return (q1, m1);
         }
-        let (q2, m2) = quick_tricks_ew_with_cutoff(&b2, ctx, eff_cut);
+        let (q2, m2) = quick_tricks_ew_inner(&b2, ctx, eff_cut, makes_only);
         return if q2 > q1 { (q2, m2) } else { (q1, m1) };
     }
 
     let ns_safe = compute_ew_safe_rounds(state, ctx);
     let (casher_qt, casher_mr) = ew_casher_quick_tricks(state, ctx, &ns_safe, rem, eff_cut);
-    if ctx.trump.is_none() || casher_qt >= eff_cut {
+    let Some(trump) = ctx.trump else {
+        return (casher_qt.min(rem), casher_mr);
+    };
+    if casher_qt >= eff_cut {
         return (casher_qt.min(rem), casher_mr);
     }
-    let ruff_qt = ew_ruff_cross_ruff_quick_tricks(state, ctx, &ns_safe);
+    let ti = trump.index();
+    let opp_t_cnt =
+        (state.pinned_e[ti] | state.pinned_w[ti] | state.floating[ti]).count_ones() as u8;
+    // Every single-ruff or cross-ruff trick consumes an opponent trump, so `ruff_qt <= opp_t_cnt`.
+    if opp_t_cnt == 0 || (makes_only && opp_t_cnt < eff_cut) || opp_t_cnt < casher_qt {
+        return (casher_qt.min(rem), casher_mr);
+    }
+    let ruff_qt = ew_ruff_cross_ruff_quick_tricks(state, ctx, &ns_safe, eff_cut);
 
     // Pure ruff / cross-ruff bounds depend only on suit lengths (never card ranks),
     // so prefer them on ties for a strictly more general `[13; 4]` witness.
@@ -2040,16 +2060,11 @@ fn ew_length_trump_and_cross(
     prev_best: u8,
     cutoff: u8,
 ) -> Option<(u8, [u8; 4])> {
-    let mut pref = [[[0u16; 14]; 4]; 2];
-    let mut pref_lr = [[[13u8; 14]; 4]; 2];
-    let mut tlen = [[0u8; 4]; 2];
-    let mut all_pref = [[0u16; 14]; 4];
-    let mut all_lr = [[13u8; 14]; 4];
-    let mut alen = [0u8; 4];
+    // Fast O(1) per-suit ceiling before zeroing the 504-byte prefix tables or scanning top runs.
     let mut max_ns = [0u8; 4];
+    let mut above_arr = [0u16; 4];
     let mut ceil_full = 0u8;
     let mut ceil_safe = 0u8;
-
     for s in 0..4 {
         let opp_s = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
         let ns_s = state.ns_cards[0][s] | state.ns_cards[1][s];
@@ -2064,7 +2079,42 @@ fn ew_length_trump_and_cross(
         } else {
             opp_s & !((1u16 << (top_rank(ns_s) + 1)) - 1)
         };
-        let mut am = above;
+        above_arr[s] = above;
+        let ak = above.count_ones() as u8;
+        let suit_cap = if ak >= mn.max(1) {
+            opp_s.count_ones() as u8
+        } else {
+            ak
+        };
+        ceil_full = ceil_full.saturating_add(suit_cap);
+        ceil_safe = ceil_safe.saturating_add(suit_cap.min(ns_safe[s]));
+    }
+    let fast_ceil = if ns_no_trumps {
+        ceil_full
+    } else {
+        let ti = ctx.trump.unwrap().index();
+        if (above_arr[ti].count_ones() as u8) >= max_ns[ti] {
+            ceil_full
+        } else {
+            ceil_safe
+        }
+    };
+    if fast_ceil.min(rem) <= prev_best || fast_ceil < cutoff {
+        return None;
+    }
+
+    let mut pref = [[[0u16; 14]; 4]; 2];
+    let mut pref_lr = [[[13u8; 14]; 4]; 2];
+    let mut tlen = [[0u8; 4]; 2];
+    let mut all_pref = [[0u16; 14]; 4];
+    let mut all_lr = [[13u8; 14]; 4];
+    let mut alen = [0u8; 4];
+
+    for s in 0..4 {
+        let mut am = above_arr[s];
+        if am == 0 {
+            continue;
+        }
         let mut ak = 0usize;
         let mut aacc = 0u16;
         let mut blocked = [false; 2];
@@ -2090,27 +2140,14 @@ fn ew_length_trump_and_cross(
             }
         }
         alen[s] = ak as u8;
-        let opp_cnt = opp_s.count_ones() as u8;
-        let suit_cap = if ak as u8 >= mn.max(1) || mn == 0 {
-            opp_cnt
-        } else {
-            ak as u8
-        };
-        ceil_full = ceil_full.saturating_add(suit_cap);
-        ceil_safe = ceil_safe.saturating_add(suit_cap.min(ns_safe[s]));
     }
-    let ceil = if ns_no_trumps {
-        ceil_full
-    } else {
+    if !ns_no_trumps {
         let ti = ctx.trump.unwrap().index();
-        if tlen[0][ti].max(tlen[1][ti]) >= max_ns[ti] {
-            ceil_full
-        } else {
-            ceil_safe
+        if tlen[0][ti].max(tlen[1][ti]) < max_ns[ti]
+            && (ceil_safe.min(rem) <= prev_best || ceil_safe < cutoff)
+        {
+            return None;
         }
-    };
-    if ceil.min(rem) <= prev_best || ceil < cutoff {
-        return None;
     }
 
     let fix_e = [
@@ -2601,11 +2638,6 @@ pub(crate) fn ew_stop_cashout_with_ranks(
         return None;
     }
     let need_ew = rem - need_rem + 1;
-    if state.has_cond() {
-        let (b1, b2) = state.split_cond_branches(ctx);
-        return ew_stop_cashout_with_ranks(&b1, ctx, need_rem)
-            .or_else(|| ew_stop_cashout_with_ranks(&b2, ctx, need_rem));
-    }
     let ti_opt = ctx.trump.map(Suit::index);
     let ns_trumps_total: u8 = ti_opt.map_or(0, |ti| {
         (state.ns_cards[0][ti].count_ones() + state.ns_cards[1][ti].count_ones()) as u8
@@ -2616,19 +2648,25 @@ pub(crate) fn ew_stop_cashout_with_ranks(
         [13; 4]
     };
 
-    // Fast O(1) reject: at least one suit must have an unruffable opponent master strictly above N/S.
-    let mut any_master = false;
+    // Fast O(1) bank ceiling (invariant across conditional branches): skip `split_cond_branches`
+    // and the 336-byte prefix tables whenever unruffed opponent master suits cannot reach `need_ew`.
+    let mut bank_upper = 0u8;
     for s in 0..4 {
-        if ns_safe[s] >= 1 || Some(s) == ti_opt {
+        let lim = if Some(s) == ti_opt { 13 } else { ns_safe[s] };
+        if lim > 0 {
             let opp_s = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
             if opp_s > (state.ns_cards[0][s] | state.ns_cards[1][s]) {
-                any_master = true;
-                break;
+                bank_upper = bank_upper.saturating_add((opp_s.count_ones() as u8).min(lim));
             }
         }
     }
-    if !any_master {
+    if bank_upper < need_ew {
         return None;
+    }
+    if state.has_cond() {
+        let (b1, b2) = state.split_cond_branches(ctx);
+        return ew_stop_cashout_with_ranks(&b1, ctx, need_rem)
+            .or_else(|| ew_stop_cashout_with_ranks(&b2, ctx, need_rem));
     }
 
     // Precompute per-suit top opponent master runs for East (0) and West (1) and stopper info.
@@ -3037,6 +3075,34 @@ fn can_defender_cash(
             + if leader_is_e { 0 } else { ff_cnt };
     }
 
+    // Single-shape O(1) fast path: 4 byte range checks instead of nine 320-bit mask intersections.
+    if let Some(si) = state.valid_shapes.single_index() {
+        let sh = ctx.shapes[si];
+        for s in 0..4 {
+            let fe = fixed_e[s];
+            if sh[s] < fe || ctx.opp_counts[s] - sh[s] < fixed_w[s] {
+                return false;
+            }
+        }
+        let Some(ti) = ctx.trump.map(|t| t.index()) else {
+            return true;
+        };
+        let side_sum: u8 = (0..4).filter(|&s| s != ti).map(|s| k_suit[s]).sum();
+        if side_sum == 0 {
+            return true;
+        }
+        let bonus = u8::from(k_suit[ti] == 0);
+        let Some(max_p_t) = rem.saturating_add(bonus).checked_sub(side_sum) else {
+            return false;
+        };
+        let p_t = if leader_is_e {
+            ctx.opp_counts[ti] - sh[ti] - state.played_w[ti]
+        } else {
+            sh[ti] - state.played_e[ti]
+        };
+        return p_t <= max_p_t;
+    }
+
     // Fast O(1) ShapeSet intersection across all four suit capacity bounds.
     let mut compat = state.valid_shapes;
     for s in 0..4 {
@@ -3081,6 +3147,7 @@ fn ew_ruff_cross_ruff_quick_tricks(
     state: &State,
     ctx: &RootContext,
     ns_safe: &[u8; 4],
+    cutoff: u8,
 ) -> u8 {
     let Some(trump) = ctx.trump else {
         return 0;
@@ -3123,6 +3190,9 @@ fn ew_ruff_cross_ruff_quick_tricks(
             // Single ruff guarantees at least 1 trick.
             if best < 1 {
                 best = 1;
+                if best >= cutoff {
+                    return best;
+                }
             }
             if l_t == 0 {
                 continue;
@@ -3140,6 +3210,9 @@ fn ew_ruff_cross_ruff_quick_tricks(
                 let cross = if a > b { 2 * b + 1 } else { 2 * a };
                 if cross > best {
                     best = cross;
+                    if best >= cutoff {
+                        return best;
+                    }
                 }
             }
         }
