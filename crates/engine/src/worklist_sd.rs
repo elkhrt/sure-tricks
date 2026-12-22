@@ -3036,7 +3036,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // 2. If both extreme witnesses won, probe the OA(8,4,2,3) strength-3 covering array (~0.8ms)
         //    so opposite-direction 2/3-suit disjunctions split causally instead of burning millions
         //    of symbolic nodes on unpinned aborts.
-        if (!self.lines.is_empty() || item.win_tier >= 2 || self.step_count >= 12)
+        if (!self.lines.is_empty() || item.win_tier >= 2 || self.step_count >= 2)
             && !any_win
             && any_lose
             && n_fl_st > 12
@@ -3058,7 +3058,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             // (where both all-W and all-E lose DD) split causally instead of emptying into `dead_heap`.
             if !any_win
                 && self.lines.is_empty()
-                && self.step_count >= 12
+                && self.step_count >= 2
                 && st.valid_shapes.single_index().is_some()
                 && w.saturating_mul(128) >= self.total_layouts
             {

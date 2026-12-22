@@ -28,9 +28,9 @@ pub struct ZobristKeys {
     /// - `2` = Pinned East
     /// - `3` = Pinned West
     /// - `4` = Floating (unassigned opponent cards)
-    pub owner_len: [[[u64; 14]; 4]; 5],
-    /// East's played card count per suit: `[suit][count]` (`count` in `0..=13`).
-    pub played_e: [[u64; 14]; 4],
+    pub owner_len: [[[u64; 16]; 4]; 5],
+    /// East's played card count per suit: `[suit][count]` (`count` in `0..=13`, padded to 16 for mask indexing).
+    pub played_e: [[u64; 16]; 4],
     /// Per-word salts for mixing the 5 `u64` words of `ShapeSet`.
     pub shape_salt: [u64; 5],
     /// Per-word odd multipliers for mixing the 5 `u64` words of `ShapeSet`.
@@ -52,7 +52,7 @@ impl ZobristKeys {
             i += 1;
         }
 
-        let mut owner_len = [[[0u64; 14]; 4]; 5];
+        let mut owner_len = [[[0u64; 16]; 4]; 5];
         let mut owner = 0;
         while owner < 5 {
             let mut suit = 0;
@@ -69,7 +69,7 @@ impl ZobristKeys {
             owner += 1;
         }
 
-        let mut played_e = [[0u64; 14]; 4];
+        let mut played_e = [[0u64; 16]; 4];
         let mut suit = 0;
         while suit < 4 {
             let mut cnt = 0;
@@ -175,12 +175,12 @@ pub fn compute_bucket_hash(
 
     let mut suit = 0usize;
     while suit < 4 {
-        h ^= ZOBRIST.owner_len[0][suit][(ns_len[0][suit] as usize).min(13)];
-        h ^= ZOBRIST.owner_len[1][suit][(ns_len[1][suit] as usize).min(13)];
-        h ^= ZOBRIST.owner_len[2][suit][(pinned_e_len[suit] as usize).min(13)];
-        h ^= ZOBRIST.owner_len[3][suit][(pinned_w_len[suit] as usize).min(13)];
-        h ^= ZOBRIST.owner_len[4][suit][(floating_len[suit] as usize).min(13)];
-        h ^= ZOBRIST.played_e[suit][(played_e[suit] as usize).min(13)];
+        h ^= ZOBRIST.owner_len[0][suit][(ns_len[0][suit] as usize) & 15];
+        h ^= ZOBRIST.owner_len[1][suit][(ns_len[1][suit] as usize) & 15];
+        h ^= ZOBRIST.owner_len[2][suit][(pinned_e_len[suit] as usize) & 15];
+        h ^= ZOBRIST.owner_len[3][suit][(pinned_w_len[suit] as usize) & 15];
+        h ^= ZOBRIST.owner_len[4][suit][(floating_len[suit] as usize) & 15];
+        h ^= ZOBRIST.played_e[suit][(played_e[suit] as usize) & 15];
         suit += 1;
     }
 
@@ -559,8 +559,8 @@ impl TranspositionTable {
         let epoch = self.epoch;
         let mut best_move: Option<Card> = None;
 
-        for i in 0..WAYS {
-            let slot = &self.entries[base + i];
+        let bucket = &self.entries[base..base + WAYS];
+        for slot in bucket {
             if slot.epoch != epoch || slot.bucket_key != bucket_key {
                 continue;
             }
@@ -621,9 +621,11 @@ impl TranspositionTable {
         let mut victim_slot = base + start;
         let mut victim_rem = u8::MAX;
 
+        let bucket = &mut self.entries[base..base + WAYS];
         for offset in 0..WAYS {
-            let idx = base + ((start + offset) & (WAYS - 1));
-            let slot = &mut self.entries[idx];
+            let rel = (start + offset) & (WAYS - 1);
+            let idx = base + rel;
+            let slot = &mut bucket[rel];
             if slot.epoch != epoch || slot.bucket_key == 0 {
                 if empty_slot.is_none() {
                     empty_slot = Some(idx);

@@ -10914,6 +10914,62 @@ pub(crate) fn public_hull_quick_tricks_makes(
     }
 }
 
+/// Shared word-packed trick-start memo key for `can_make_union_strict_hints_with_hull`,
+/// `extend_strict_hints_with_hull`, and `strict_hints_with_hull_and_locks` (11 `u64` writes
+/// instead of 25+ byte/u16 writes under `#[derive(Hash)]`).
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct HintCheckKey {
+    lead: Player,
+    ns_cards: [[SuitMask; 4]; 2],
+    played_e: [u8; 4],
+    pinned_e: [SuitMask; 4],
+    pinned_w: [SuitMask; 4],
+    floating: [SuitMask; 4],
+    valid_shapes: ShapeSet,
+    need_rem: u8,
+}
+
+impl HintCheckKey {
+    #[inline(always)]
+    fn from_state(st: &State, need_rem: u8) -> Self {
+        Self {
+            lead: st.lead,
+            ns_cards: st.ns_cards,
+            played_e: st.played_e,
+            pinned_e: st.pinned_e,
+            pinned_w: st.pinned_w,
+            floating: st.floating,
+            valid_shapes: st.valid_shapes,
+            need_rem,
+        }
+    }
+}
+
+impl std::hash::Hash for HintCheckKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        #[inline(always)]
+        fn pack4(a: [u16; 4]) -> u64 {
+            (a[0] as u64)
+                | ((a[1] as u64) << 16)
+                | ((a[2] as u64) << 32)
+                | ((a[3] as u64) << 48)
+        }
+        let meta = (u32::from_le_bytes(self.played_e) as u64)
+            | ((self.lead as u64) << 32)
+            | ((self.need_rem as u64) << 40);
+        state.write_u64(meta);
+        state.write_u64(pack4(self.ns_cards[0]));
+        state.write_u64(pack4(self.ns_cards[1]));
+        state.write_u64(pack4(self.pinned_e));
+        state.write_u64(pack4(self.pinned_w));
+        state.write_u64(pack4(self.floating));
+        for &w in &self.valid_shapes.0 {
+            state.write_u64(w);
+        }
+    }
+}
+
 /// Decomposable O(|states|) strict fixed-strategy verifier using an explicit public `hull_shapes`
 /// (e.g. `root.valid_shapes`). Because `solver.hint_tt` is immutable and `hull_shapes` is fixed,
 /// `strict_verify(B ∪ C, hull_shapes) ⇔ strict_verify(B, hull_shapes) ∧ strict_verify(C, hull_shapes)`,
@@ -10926,18 +10982,6 @@ pub(crate) fn can_make_union_strict_hints_with_hull(
     solver: &Solver,
     node_budget: u64,
 ) -> (bool, u64) {
-    #[derive(Clone, Eq, PartialEq, Hash)]
-    struct StrictKey {
-        lead: Player,
-        ns_cards: [[SuitMask; 4]; 2],
-        played_e: [u8; 4],
-        pinned_e: [SuitMask; 4],
-        pinned_w: [SuitMask; 4],
-        floating: [SuitMask; 4],
-        valid_shapes: ShapeSet,
-        need_rem: u8,
-    }
-
     fn inner(
         st: &State,
         ctx: &RootContext,
@@ -10946,7 +10990,7 @@ pub(crate) fn can_make_union_strict_hints_with_hull(
         solver: &Solver,
         node_budget: u64,
         nodes: &mut u64,
-        memo: &mut FastHashMap<StrictKey, bool>,
+        memo: &mut FastHashMap<HintCheckKey, bool>,
     ) -> bool {
         if st.tricks_ns >= target {
             return true;
@@ -10966,16 +11010,7 @@ pub(crate) fn can_make_union_strict_hints_with_hull(
         let need_rem = target - st.tricks_ns;
         let mut mkey = None;
         if st.trick_len == 0 && rem >= 2 && !st.has_cond() {
-            let k = StrictKey {
-                lead: st.lead,
-                ns_cards: st.ns_cards,
-                played_e: st.played_e,
-                pinned_e: st.pinned_e,
-                pinned_w: st.pinned_w,
-                floating: st.floating,
-                valid_shapes: st.valid_shapes,
-                need_rem,
-            };
+            let k = HintCheckKey::from_state(st, need_rem);
             if let Some(&v) = memo.get(&k) {
                 return v;
             }
@@ -11088,7 +11123,7 @@ pub(crate) fn can_make_union_strict_hints_with_hull(
     }
 
     let mut nodes = 0u64;
-    let mut memo: FastHashMap<StrictKey, bool> = FastHashMap::default();
+    let mut memo: FastHashMap<HintCheckKey, bool> = FastHashMap::default();
     for st in states {
         if st.has_cond() {
             let (b0, b1) = st.split_cond_branches(ctx);
@@ -11169,18 +11204,6 @@ pub(crate) fn strict_hints_with_hull_and_locks(
     solver: &Solver,
     node_budget: u64,
 ) -> (bool, u64, Vec<u64>) {
-    #[derive(Clone, Copy, Eq, PartialEq, Hash)]
-    struct LockStrictKey {
-        lead: Player,
-        ns_cards: [[SuitMask; 4]; 2],
-        played_e: [u8; 4],
-        pinned_e: [SuitMask; 4],
-        pinned_w: [SuitMask; 4],
-        floating: [SuitMask; 4],
-        valid_shapes: ShapeSet,
-        need_rem: u8,
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn inner(
         st: &State,
@@ -11191,7 +11214,7 @@ pub(crate) fn strict_hints_with_hull_and_locks(
         solver: &Solver,
         node_budget: u64,
         nodes: &mut u64,
-        memo: &mut FastHashMap<LockStrictKey, bool>,
+        memo: &mut FastHashMap<HintCheckKey, bool>,
     ) -> bool {
         if st.tricks_ns >= target {
             return true;
@@ -11211,16 +11234,7 @@ pub(crate) fn strict_hints_with_hull_and_locks(
         let need_rem = target - st.tricks_ns;
         let mut mkey = None;
         if st.trick_len == 0 && rem >= 2 && !st.has_cond() {
-            let k = LockStrictKey {
-                lead: st.lead,
-                ns_cards: st.ns_cards,
-                played_e: st.played_e,
-                pinned_e: st.pinned_e,
-                pinned_w: st.pinned_w,
-                floating: st.floating,
-                valid_shapes: st.valid_shapes,
-                need_rem,
-            };
+            let k = HintCheckKey::from_state(st, need_rem);
             if let Some(&v) = memo.get(&k) {
                 return v;
             }
@@ -11375,7 +11389,7 @@ pub(crate) fn strict_hints_with_hull_and_locks(
 
     let mut nodes = 0u64;
     let mut locked = LockedHintSet::new();
-    let mut memo: FastHashMap<LockStrictKey, bool> = FastHashMap::default();
+    let mut memo: FastHashMap<HintCheckKey, bool> = FastHashMap::default();
     let ok = if state.has_cond() {
         let (b0, b1) = state.split_cond_branches(ctx);
         (b0.valid_shapes.is_empty()
@@ -11445,18 +11459,6 @@ pub(crate) fn extend_strict_hints_with_hull(
     per_fill_cap: u64,
     max_stale_repairs: usize,
 ) -> (bool, u64) {
-    #[derive(Clone, Copy, Eq, PartialEq, Hash)]
-    struct ExtKey {
-        lead: Player,
-        ns_cards: [[SuitMask; 4]; 2],
-        played_e: [u8; 4],
-        pinned_e: [SuitMask; 4],
-        pinned_w: [SuitMask; 4],
-        floating: [SuitMask; 4],
-        valid_shapes: ShapeSet,
-        need_rem: u8,
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn inner(
         st: &State,
@@ -11469,8 +11471,8 @@ pub(crate) fn extend_strict_hints_with_hull(
         per_fill_cap: u64,
         repairs_left: &mut usize,
         nodes: &mut u64,
-        memo: &mut FastHashMap<ExtKey, bool>,
-        memo_undo: &mut Vec<ExtKey>,
+        memo: &mut FastHashMap<HintCheckKey, bool>,
+        memo_undo: &mut Vec<HintCheckKey>,
     ) -> bool {
         if st.tricks_ns >= target {
             return true;
@@ -11490,16 +11492,7 @@ pub(crate) fn extend_strict_hints_with_hull(
         let need_rem = target - st.tricks_ns;
         let mut mkey = None;
         if st.trick_len == 0 && rem >= 2 && !st.has_cond() {
-            let k = ExtKey {
-                lead: st.lead,
-                ns_cards: st.ns_cards,
-                played_e: st.played_e,
-                pinned_e: st.pinned_e,
-                pinned_w: st.pinned_w,
-                floating: st.floating,
-                valid_shapes: st.valid_shapes,
-                need_rem,
-            };
+            let k = HintCheckKey::from_state(st, need_rem);
             if let Some(&v) = memo.get(&k) {
                 return v;
             }
@@ -11811,9 +11804,9 @@ pub(crate) fn extend_strict_hints_with_hull(
     let lock_cp = locked.checkpoint();
     let mut nodes = 0u64;
     let mut repairs_left = max_stale_repairs;
-    let mut memo: FastHashMap<ExtKey, bool> =
+    let mut memo: FastHashMap<HintCheckKey, bool> =
         FastHashMap::with_capacity_and_hasher(256, Default::default());
-    let mut memo_undo: Vec<ExtKey> = Vec::new();
+    let mut memo_undo: Vec<HintCheckKey> = Vec::new();
     let mut all_ok = true;
     for st in states {
         if st.has_cond() {
