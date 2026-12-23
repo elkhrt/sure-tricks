@@ -603,7 +603,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     }
                 }
             }
-            let mut has_hints = !self.solver.hint_tt_is_empty();
+            let has_hints = !self.solver.hint_tt_is_empty();
             let mut hints_dirty = true;
             let mut strict_dirty = true;
             let mut strict_base = 0usize;
@@ -710,13 +710,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                 mixed_1pin_for_2pin.push((uncov, sh_st, probe));
                             }
                         }
-                        parallel_phase_a::PhaseAOutcome::Win(writes) => {
-                            if !writes.is_empty() {
-                                self.solver.replay_hint_writes(&writes);
-                                has_hints = true;
-                                hints_dirty = true;
-                                strict_dirty = true;
-                            }
+                        parallel_phase_a::PhaseAOutcome::Win => {
                             any_pa_win = true;
                             for s in 0..4 {
                                 sl_wins[s][sh[s] as usize] =
@@ -1308,12 +1302,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                             rem_item.2.valid_shapes.iter_ones().next().unwrap_or(0);
                                         let rsh = self.ctx.shapes[rsi];
                                         match res_i {
-                                            Ok(writes) => {
-                                                if !writes.is_empty() {
-                                                    self.solver.replay_hint_writes(&writes);
-                                                    h_dirty = true;
-                                                    h_strict_dirty = true;
-                                                }
+                                            Ok(()) => {
                                                 for s in 0..4 {
                                                     hl_wins[s][rsh[s] as usize] =
                                                         hl_wins[s][rsh[s] as usize]

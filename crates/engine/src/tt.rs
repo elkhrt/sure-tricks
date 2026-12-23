@@ -596,6 +596,31 @@ impl TranspositionTable {
         }
     }
 
+    /// Read-only fast check: returns `true` iff an active entry in this bucket already proves
+    /// `upper < need_rem` for a matching relative-owner pattern.
+    #[inline]
+    pub fn probe_proven_loss(
+        &self,
+        bucket_key: u64,
+        cur_rel_owners: &[u64; 4],
+        need_rem: u8,
+    ) -> bool {
+        if bucket_key == 0 {
+            return false;
+        }
+        let base = (bucket_key as usize) & self.mask;
+        let epoch = self.epoch;
+        for slot in &self.entries[base..base + WAYS] {
+            if slot.epoch != epoch || slot.bucket_key != bucket_key || slot.upper() >= need_rem {
+                continue;
+            }
+            if rel_owners_match(cur_rel_owners, &slot.rel_owners, &slot.rel_k) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Store or merge a partition entry in the 8-way bucket for `bucket_key`,
     /// with generality-aware subsumption.
     #[allow(clippy::too_many_arguments)]

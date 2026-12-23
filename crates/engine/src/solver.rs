@@ -775,7 +775,7 @@ impl Solver {
     /// already proves `state` alone cannot make `target_total_ns` tricks.
     #[inline]
     pub(crate) fn probe_tt_proven_loss_with_ro(
-        &mut self,
+        &self,
         state: &State,
         pre_ro: Option<&[u64; 4]>,
         target_total_ns: u8,
@@ -862,10 +862,7 @@ impl Solver {
             .0;
             &owned_ro
         };
-        matches!(
-            self.tt.probe(key, rel_owners, need_rem).cutoff,
-            Some((false, _, _))
-        )
+        self.tt.probe_proven_loss(key, rel_owners, need_rem)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -888,15 +885,6 @@ impl Solver {
 
     pub(crate) fn drain_hint_writes(&mut self) -> Vec<HintWrite> {
         std::mem::take(&mut self.hints.write_log)
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn replay_hint_writes(&mut self, writes: &[HintWrite]) {
-        for &(key, card) in writes {
-            if let Some(c) = card {
-                self.write_hint_slot_if_empty(key, c);
-            }
-        }
     }
 
     pub fn set_max_nodes(&mut self, max_nodes: Option<u64>) {
@@ -1582,7 +1570,10 @@ impl Solver {
 
                 let probe = self.tt.probe(key, &rel_owners, need_rem);
                 if let Some((can, best, hit_rel_k)) = probe.cutoff {
-                    if can && state.lead.is_declarer_side() {
+                    if can
+                        && state.lead.is_declarer_side()
+                        && (!self.follow_hints_only || self.commit_empty_follow_hints)
+                    {
                         if let Some(c) = best {
                             // Partition-TT hits may come from rank-isomorphic positions; only
                             // record `c` as a public strategy hint if `c` is actually in leader's hand.
@@ -1961,9 +1952,11 @@ impl Solver {
                     }
                     if ok {
                         self.record_killer(ply, player.index(), c);
-                        let k = *decl_key
-                            .get_or_insert_with(|| public_strategy_key(state, ctx.trump));
-                        self.pending_hints.push((k, c));
+                        if !self.follow_hints_only || self.commit_empty_follow_hints {
+                            let k = *decl_key
+                                .get_or_insert_with(|| public_strategy_key(state, ctx.trump));
+                            self.pending_hints.push((k, c));
+                        }
                         if let Some((key, rel_owners, live)) = tt_info {
                             let rel_k = min_rank_to_rel_k(&child_min_rank, &live);
                             self.tt

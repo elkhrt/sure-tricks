@@ -13,7 +13,7 @@ pub(super) mod parallel_phase_a {
     use crate::dd::DdSolver;
     use crate::dominance::can_ever_make_fast_with_tt_nodes;
     use crate::exact_sd::{extract_up_to_two_witnesses, SharedState};
-    use crate::solver::{HintWrite, SolveConfig, Solver};
+    use crate::solver::{SolveConfig, Solver};
     use crate::state::{RootContext, State};
     use crate::tt::TranspositionTable;
     use crate::types::{Card, SuitMask};
@@ -87,7 +87,7 @@ pub(super) mod parallel_phase_a {
 
     pub(in super::super) enum PhaseAOutcome {
         DdLoss(([SuitMask; 4], [SuitMask; 4]), u64),
-        Win(Vec<HintWrite>),
+        Win,
         NonWin(u64),
     }
 
@@ -143,17 +143,11 @@ pub(super) mod parallel_phase_a {
                                 w.loaded_hint_epoch = hint_epoch;
                                 solver_ready = true;
                             }
-                            w.solver.clear_hint_write_log();
-                            let tx = w.solver.begin_hint_tx();
                             w.solver.reset_search_limits(Some(phase_a_b));
                             if w.solver.can_make_following_hints(&probe, ctx, target) {
-                                let writes = w.solver.drain_hint_writes();
-                                w.solver.finish_hint_tx(tx, false);
-                                out.push(PhaseAOutcome::Win(writes));
+                                out.push(PhaseAOutcome::Win);
                             } else {
-                                let used = w.solver.nodes();
-                                w.solver.finish_hint_tx(tx, false);
-                                out.push(PhaseAOutcome::NonWin(used));
+                                out.push(PhaseAOutcome::NonWin(w.solver.nodes()));
                             }
                         }
                         out
@@ -175,8 +169,8 @@ pub(super) mod parallel_phase_a {
         phase_a_b: u64,
         active_hints: &[(u64, Card)],
         hint_epoch: u64,
-    ) -> Vec<Result<Vec<HintWrite>, u64>> {
-        let chunks: Vec<Vec<Result<Vec<HintWrite>, u64>>> = pool().install(|| {
+    ) -> Vec<Result<(), u64>> {
+        let chunks: Vec<Vec<Result<(), u64>>> = pool().install(|| {
             remaining
                 .par_chunks(DET_CHUNK)
                 .map(|chunk| {
@@ -188,17 +182,11 @@ pub(super) mod parallel_phase_a {
                         w.loaded_hint_epoch = hint_epoch;
                         let mut out = Vec::with_capacity(chunk.len());
                         for &(_, _, _, probe) in chunk {
-                            w.solver.clear_hint_write_log();
-                            let tx = w.solver.begin_hint_tx();
                             w.solver.reset_search_limits(Some(phase_a_b));
                             if w.solver.can_make_following_hints(&probe, ctx, target) {
-                                let writes = w.solver.drain_hint_writes();
-                                w.solver.finish_hint_tx(tx, false);
-                                out.push(Ok(writes));
+                                out.push(Ok(()));
                             } else {
-                                let used = w.solver.nodes();
-                                w.solver.finish_hint_tx(tx, false);
-                                out.push(Err(used));
+                                out.push(Err(w.solver.nodes()));
                             }
                         }
                         out
