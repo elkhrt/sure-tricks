@@ -1264,13 +1264,22 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             // itself wins across dozens of shapes), synthesize the multi-shape core jointly.
             let esc_2pin =
                 seed_npins == 2 && self.best_layouts().saturating_mul(16) < self.total_layouts;
+            let core_shapes: u32 = self.lines[idx]
+                .combo
+                .states
+                .iter()
+                .filter(|s| {
+                    explicit_pins_relative_to_root(s, &self.root, self.ctx) == (pe, pw)
+                })
+                .map(|s| s.valid_shapes.count_ones())
+                .sum();
             if conflict_parent.is_none()
                 && (seed_npins == 1 || esc_2pin)
                 && seed_w > 1
                 && seed_w.saturating_mul(256) >= self.total_layouts
                 && !self.lines[idx].has_vc_unmergeable
-                && self.lines[idx].combo.states.len() == 1
-                && self.lines[idx].combo.states[0].valid_shapes.count_ones() <= 2
+                && core_shapes <= 2
+                && self.lines[idx].lb() <= seed_w.saturating_mul(2)
             {
                 let esc_b = sweep_b.max(500_000);
                 let saved_overlay = std::mem::take(&mut self.lines[idx].hint_overlay);

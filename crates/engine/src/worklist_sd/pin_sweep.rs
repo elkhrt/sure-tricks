@@ -137,13 +137,21 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 consider(0, 1, w, pw, pe);
             }
         }
-        // Unpinned family `([0; 4], [0; 4])` is always an anytime re-sweep candidate.
+        // Unpinned family `([0; 4], [0; 4])` is always an anytime re-sweep candidate: tier 0 when
+        // unswept or already active in `combo`, tier 1 once swept empty (same 2× pacing as other
+        // empty families so pure 1/2-pin contracts don't starve real pins behind empty 0-pin scans).
         let unpinned_prev_b = self.lines[bi]
             .swept_pins
             .get(&([0; 4], [0; 4]))
             .copied()
             .unwrap_or(0);
-        consider(0, unpinned_prev_b, 0, [0; 4], [0; 4]);
+        let unpin_tier =
+            if unpinned_prev_b == 0 || active_set.contains(&([0; 4], [0; 4])) {
+                0
+            } else {
+                1
+            };
+        consider(unpin_tier, unpinned_prev_b, 0, [0; 4], [0; 4]);
         // Deterministic re-sweep of previously discovered compact (`1..=2` pin) families that
         // aborted at lower budgets (sorted deterministically so HashMap order never affects choice).
         let mut swept_compact: Vec<(([u16; 4], [u16; 4]), u64)> = self.lines[bi]
@@ -2266,8 +2274,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let pre_merge_lb = self.lines[idx].lb().saturating_sub(merged_w);
         let is_fresh_2pin_spawn = swept_n_pins == 2
             && self.lines[idx].steps_taken == 0
-            && self.lines[idx].combo.states.len() == 1
-            && self.lines[idx].lb() > 1;
+            && self.lines[idx].lb() > 1
+            && self.lines[idx].combo.states.iter().all(|s| {
+                let (spe, spw) = explicit_pins_relative_to_root(s, &self.root, self.ctx);
+                (0..4).all(|k| (spe[k] & pe[k]) == pe[k] && (spw[k] & pw[k]) == pw[k])
+            });
         if swept_n_pins == 2
             && (is_fresh_2pin_spawn
                 || (merged_w > 0 && merged_w.saturating_mul(32) >= pre_merge_lb.max(1)))

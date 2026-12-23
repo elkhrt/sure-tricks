@@ -1483,7 +1483,7 @@ impl Solver {
         // Fast concrete-leaf handoff: when `state.floating == [0; 4]`, there is a unique
         // concrete layout `(state.pinned_e, state.pinned_w)`, so Sure Tricks == Double-Dummy.
         // Delegate directly to `DdSolver` (zero-alloc, Haglund Partition TT, 50x faster).
-        if self.config.use_quick_tricks && state.floating == [0; 4] {
+        if self.config.use_quick_tricks && state.floating == [0; 4] && !state.has_cond() {
             let dd = DdState::from_concrete(state, ctx, state.pinned_e, state.pinned_w);
             let rem_budget = self
                 .config
@@ -1813,28 +1813,35 @@ impl Solver {
         if moves.is_empty() {
             return (player.is_defender(), None, [0; 4], false);
         }
-        let mid_sib_info = if self.config.use_quick_tricks
-            && !self.follow_hints_only
-            && state.trick_len > 0
-            && moves.len() >= 2
-        {
+        let allow_sib_prune =
+            self.config.use_quick_tricks && !self.follow_hints_only && moves.len() >= 2;
+        let mut eager_best_clamp: Option<(usize, u8)> = None;
+        let mid_sib_info = if allow_sib_prune && state.trick_len > 0 {
             let led_suit = state.trick_cards[0].suit();
             let (winner, best_card) = current_trick_best(state, ctx.trump);
             let partner_winning = winner == player.partner();
+            let tl = state.trick_len;
+            let best_s = best_card.suit_idx();
+            let best_s_multi = tl == 3
+                && ((state.trick_cards[0].suit_idx() == best_s) as u8
+                    + (state.trick_cards[1].suit_idx() == best_s) as u8
+                    + (state.trick_cards[2].suit_idx() == best_s) as u8)
+                    >= 2;
             // Eager 100% rank-free (`min_rank = [13; 4]`) zero-slack pruning when partner is void
             // in suit `s` (`p_hand[s] == 0`) and `s != best_card.suit()` (or 4th-hand winning):
             // drops strictly dominated higher cards before killer ordering without ever tightening
-            // any PartitionTT `min_rank` bound.
+            // any idle-suit PartitionTT `min_rank` bound. When dropping an immediate 4th-hand
+            // off-suit loss (`!beats && !partner_winning && ms != best_s`), preserve the exact
+            // `update_trick_min_rank` clamp if `trick_cards[0..3]` already has >= 2 cards in `best_s`.
             if player.is_declarer_side() && need_rem.saturating_add(1) >= rem {
                 let p_hand = state.ns_cards[1 - player.ns_index()];
-                let tl = state.trick_len;
                 let zs_now = need_rem == rem;
                 if zs_now || (tl == 3 && !partner_winning) {
-                    let best_s = best_card.suit_idx();
                     let mut seen = [[false; 4]; 2];
                     let mut keep = [true; 32];
                     let n = moves.len();
                     let mut kept = 0usize;
+                    let mut clamp_best = false;
                     for i in (0..n).rev() {
                         let mc = moves[i];
                         let ms = mc.suit_idx();
@@ -1842,6 +1849,7 @@ impl Solver {
                         let cat_opt = if zs_now {
                             if tl == 3 {
                                 if !beats && !partner_winning && ms != best_s {
+                                    clamp_best |= best_s_multi;
                                     keep[i] = false;
                                     continue;
                                 }
@@ -1865,7 +1873,14 @@ impl Solver {
                         kept += 1;
                     }
                     if kept == 0 {
-                        return (false, None, [13; 4], false);
+                        let mut mr = [13u8; 4];
+                        if clamp_best {
+                            mr[best_s] = best_card.rank();
+                        }
+                        return (false, None, mr, false);
+                    }
+                    if clamp_best {
+                        eager_best_clamp = Some((best_s, best_card.rank()));
                     }
                     if kept < n {
                         let mut w = 0usize;
@@ -1879,7 +1894,7 @@ impl Solver {
                     }
                 }
             }
-            (moves.len() >= 2).then_some((led_suit, best_card, partner_winning))
+            (moves.len() >= 2).then_some((led_suit, best_card, partner_winning, best_s_multi))
         } else {
             None
         };
@@ -1894,6 +1909,9 @@ impl Solver {
         if player.is_declarer_side() {
             // OR node: first winning move cuts off.
             let mut acc_min_rank = [13u8; 4];
+            if let Some((bs, br)) = eager_best_clamp {
+                acc_min_rank[bs] = br;
+            }
             let mut any_restricted = false;
             let p_hand = state.ns_cards[1 - player.ns_index()];
             let zero_slack_now = need_rem == rem;
@@ -1951,69 +1969,85 @@ impl Solver {
                         }
                     }
                     let mut sib_cat: Option<(usize, bool)> = None;
-                    if let Some((led_suit, best_card, partner_winning)) = mid_sib_info {
+                    if let Some((led_suit, best_card, partner_winning, best_s_multi)) =
+                        mid_sib_info
+                    {
                         let cs = c.suit_idx();
                         let cr = c.rank();
                         let beats = card_beats(c, best_card, led_suit, ctx.trump);
                         if zero_slack_now && state.trick_len == 3 && !beats && !partner_winning {
                             // Immediate 0-node loss (`tricks_ns + rem' < target`) with exact
                             // `update_trick_min_rank` bound.
-                            if cs == best_card.suit_idx() {
-                                acc_min_rank[cs] = acc_min_rank[cs].min(best_card.rank());
+                            let best_s = best_card.suit_idx();
+                            if cs == best_s || best_s_multi {
+                                acc_min_rank[best_s] = acc_min_rank[best_s].min(best_card.rank());
                             }
                             if use_id {
                                 survived[mi] = false;
                             }
                             continue;
                         }
-                        if !beats || state.trick_len == 3 {
-                            let cat = beats as usize;
-                            let (_, run_top) = run_bounds[c.0 as usize];
-                            if run_top < ref_mr[cat][cs] {
-                                if use_id {
-                                    survived[mi] = false;
-                                }
-                                continue;
+                        let cat = beats as usize;
+                        let (_, run_top) = run_bounds[c.0 as usize];
+                        if run_top < ref_mr[cat][cs] {
+                            if use_id {
+                                survived[mi] = false;
                             }
-                            let zs_ok = zero_slack_now
+                            continue;
+                        }
+                        let zs_ok = (!beats || state.trick_len == 3)
+                            && (zero_slack_now
                                 || (one_slack_now
                                     && state.trick_len == 3
                                     && !beats
-                                    && !partner_winning);
-                            if zs_ok {
-                                let prev = zs_lo[cat][cs];
-                                if prev < cr {
-                                    let between =
-                                        ((1u16 << cr) - 1) & !(((1u16 << prev) << 1) - 1);
-                                    if (p_hand[cs] & between) == 0 {
-                                        if p_hand[cs] != 0 {
-                                            let clamp_r =
-                                                if (p_hand[cs] & ((1u16 << prev) - 1)) != 0 {
-                                                    run_bounds
-                                                        [Card::new(Suit::from_usize(cs), prev).0
-                                                            as usize]
-                                                        .0
-                                                } else {
-                                                    cr
-                                                };
-                                            acc_min_rank[cs] = acc_min_rank[cs].min(clamp_r);
-                                        }
-                                        if cat == 0
-                                            && state.trick_len < 3
-                                            && cs == best_card.suit_idx()
-                                        {
-                                            acc_min_rank[cs] =
-                                                acc_min_rank[cs].min(best_card.rank());
-                                        }
-                                        if use_id {
-                                            survived[mi] = false;
-                                        }
-                                        continue;
+                                    && !partner_winning));
+                        if zs_ok {
+                            let prev = zs_lo[cat][cs];
+                            if prev < cr {
+                                let between =
+                                    ((1u16 << cr) - 1) & !(((1u16 << prev) << 1) - 1);
+                                if (p_hand[cs] & between) == 0 {
+                                    if p_hand[cs] != 0 {
+                                        let clamp_r =
+                                            if (p_hand[cs] & ((1u16 << prev) - 1)) != 0 {
+                                                run_bounds
+                                                    [Card::new(Suit::from_usize(cs), prev).0
+                                                        as usize]
+                                                    .0
+                                            } else {
+                                                cr
+                                            };
+                                        acc_min_rank[cs] = acc_min_rank[cs].min(clamp_r);
                                     }
+                                    if cat == 0
+                                        && state.trick_len < 3
+                                        && cs == best_card.suit_idx()
+                                    {
+                                        acc_min_rank[cs] =
+                                            acc_min_rank[cs].min(best_card.rank());
+                                    }
+                                    if use_id {
+                                        survived[mi] = false;
+                                    }
+                                    continue;
                                 }
                             }
-                            sib_cat = Some((cat, zs_ok));
                         }
+                        sib_cat = Some((cat, zs_ok));
+                    } else if allow_sib_prune && state.trick_len == 0 {
+                        // Universal trick-start declarer witness-rank sibling pruning: once
+                        // leading `c_1` in suit `s` fails with unrestricted witness
+                        // `mr_1[s] > run_top(c_1)`, every sibling lead `c_2` in `s` with
+                        // `run_top(c_2) < mr_1[s]` induces a rank-equivalent loss below `mr_1[s]`.
+                        let cs = c.suit_idx();
+                        let (_, run_top) = run_bounds[c.0 as usize];
+                        if run_top < ref_mr[0][cs] {
+                            if use_id {
+                                survived[mi] = false;
+                            }
+                            continue;
+                        }
+                        sib_cat = Some((0, false));
                     }
                     let next = state.apply_declarer_card_unchecked(ctx, c);
                     // Exact concrete-witness pruning at shallow declarer OR-nodes:
@@ -2072,6 +2106,8 @@ impl Solver {
                                     let cs = c.suit_idx();
                                     if run_top > run_last && dd_mr[cs] <= run_top {
                                         dd_mr[cs] = dd_mr[cs].min(run_last);
+                                    } else if allow_sib_prune && run_top < dd_mr[cs] {
+                                        ref_mr[0][cs] = ref_mr[0][cs].max(dd_mr[cs]);
                                     }
                                     for s in 0..4 {
                                         acc_min_rank[s] = acc_min_rank[s].min(dd_mr[s]);
@@ -2192,7 +2228,8 @@ impl Solver {
             } else {
                 [0; 4]
             };
-            let deep_def_sib = rem.saturating_add(2) <= self.root_rem;
+            let pub_guard: u8 = if state.trick_len == 0 { 3 } else { 2 };
+            let deep_def_sib = rem.saturating_add(pub_guard) <= self.root_rem;
             let ns_union = if deep_def_sib {
                 [0; 4]
             } else {
@@ -2207,33 +2244,34 @@ impl Solver {
             let mut win_rep = [[[13u8; 4]; 2]; 2];
             for &c in &*moves {
                 let mut def_cat: Option<(usize, usize)> = None;
-                if let Some((led_suit, best_card, _)) = mid_sib_info {
+                if allow_sib_prune {
                     let cs = c.suit_idx();
                     let cbit = c.bit();
                     if (cond_bits[cs] & cbit) == 0 {
-                        let beats = card_beats(c, best_card, led_suit, ctx.trump);
-                        if !beats || state.trick_len == 3 {
-                            let is_fl = ((state.floating[cs] & cbit) != 0) as usize;
-                            let cat = beats as usize;
-                            let (_, run_top) = run_bounds[c.0 as usize];
-                            if run_top < win_mr[is_fl][cat][cs] {
-                                let same_pub = deep_def_sib || {
-                                    let wr = win_rep[is_fl][cat][cs];
-                                    let (lo, hi) = if wr < c.rank() {
-                                        (wr, c.rank())
-                                    } else {
-                                        (c.rank(), wr)
-                                    };
-                                    let between =
-                                        ((1u16 << hi) - 1) & !(((1u16 << lo) << 1) - 1);
-                                    (ns_union[cs] & between) == 0
+                        let cat = if let Some((led_suit, best_card, _, _)) = mid_sib_info {
+                            card_beats(c, best_card, led_suit, ctx.trump) as usize
+                        } else {
+                            0
+                        };
+                        let is_fl = ((state.floating[cs] & cbit) != 0) as usize;
+                        let (_, run_top) = run_bounds[c.0 as usize];
+                        if run_top < win_mr[is_fl][cat][cs] {
+                            let same_pub = deep_def_sib || {
+                                let wr = win_rep[is_fl][cat][cs];
+                                let (lo, hi) = if wr < c.rank() {
+                                    (wr, c.rank())
+                                } else {
+                                    (c.rank(), wr)
                                 };
-                                if same_pub {
-                                    continue;
-                                }
+                                let between =
+                                    ((1u16 << hi) - 1) & !(((1u16 << lo) << 1) - 1);
+                                (ns_union[cs] & between) == 0
+                            };
+                            if same_pub {
+                                continue;
                             }
-                            def_cat = Some((is_fl, cat));
                         }
+                        def_cat = Some((is_fl, cat));
                     }
                 }
                 let Some(next) = state.apply_move(ctx, c) else {
@@ -4227,5 +4265,47 @@ mod tests {
             assert_eq!(ok_hi, ok_lo, "rank-shift outcome mismatch at t={t}");
             assert_eq!(nodes_hi, nodes_lo, "rank-shift node mismatch at t={t}");
         }
+
+        // 3. Exact 4th-hand zero-slack off-suit discard `min_rank` clamp when `trick_cards[0..3]`
+        //    already contains >= 2 cards in `best_card`'s suit (both `kept == 0` and mixed
+        //    ruff/discard `kept > 0`, plus 2-branch conditional union).
+        let (ctx581, root581) = RootContext::build(&DealProblem {
+            north: [2176, 0, 2112, 0],
+            south: [0, 5632, 256, 0],
+            opp_cards: [1088, 2304, 5760, 0],
+            trump: Some(Suit::Spades),
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0, 0, 4096, 0],
+            allowed_east_shapes: Some(vec![[1, 0, 3, 0], [1, 1, 2, 0]]),
+        })
+        .unwrap();
+        let mut after581 = root581
+            .apply_move(&ctx581, Card::new(Suit::Diamonds, 8))
+            .unwrap();
+        let mut s581_b = after581;
+        let mut sh_a = crate::types::ShapeSet::default();
+        sh_a.set(1);
+        after581.valid_shapes = sh_a;
+        let mut sh_b = crate::types::ShapeSet::default();
+        sh_b.set(0);
+        s581_b.valid_shapes = sh_b;
+        for t in 1..=4u8 {
+            fast.clear();
+            raw.clear();
+            assert_eq!(
+                fast.can_make(&after581, &ctx581, t).0,
+                raw.can_make(&after581, &ctx581, t).0,
+                "4th-hand zero-slack min_rank clamp mismatch at t={t}",
+            );
+        }
+        s581_b.pinned_e = [64, 0, 1664, 0];
+        s581_b.pinned_w = [1024, 2304, 4096, 0];
+        s581_b.floating = [0; 4];
+        let cu581 = State::with_two_branch_union(&after581, &s581_b, &ctx581).unwrap();
+        fast.clear();
+        raw.clear();
+        assert_eq!(fast.can_make(&cu581, &ctx581, 3).0, raw.can_make(&cu581, &ctx581, 3).0);
+        assert!(fast.can_make(&cu581, &ctx581, 3).0);
     }
 }

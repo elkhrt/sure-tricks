@@ -1591,12 +1591,32 @@ impl DdSolver {
             self.order_moves(state, ply, tt_best, &mut moves[..n_moves], &mut run_tops[..n_moves]);
         }
 
+        let trick_best = if state.trick_len > 0 && n_moves >= 2 {
+            let (_, best_card) = current_trick_best(state);
+            Some((state.trick_cards[0].suit(), best_card))
+        } else {
+            None
+        };
+
         if player.is_declarer_side() {
             // OR node: first winning move cuts off.
+            // Exact universal witness-rank sibling pruning (`tl = 0..=3`, Haglund rank-winner
+            // equivalence): once `c_1` in `(beats_cat, suit)` fails with `child_min_rank[s] >
+            // run_top(c_1)`, every sibling `c_2` in `(beats_cat, suit)` with `run_top(c_2) <
+            // child_min_rank[s]` produces a rank-equivalent loss strictly below `child_min_rank[s]`.
             let mut acc_min_rank = [13u8; 4];
+            let mut sib_mr = [[0u8; 4]; 2];
             for i in 0..n_moves {
                 let c = moves[i];
                 let cs = c.suit_idx();
+                let rtop = run_tops[i];
+                let cat = match trick_best {
+                    Some((ls, bc)) => card_beats(c, bc, ls, state.trump) as usize,
+                    None => 0,
+                };
+                if rtop < sib_mr[cat][cs] {
+                    continue;
+                }
                 let next = state.apply_move_unchecked(p_idx, cs, c.bit(), c);
                 let (ok, _, mut child_min_rank) = self.can_make_inner(&next, target_total_ns);
                 if self.aborted {
@@ -1614,11 +1634,13 @@ impl DdSolver {
                     }
                     return (true, Some(c), child_min_rank);
                 }
-                // All-moves failure relies on skipping higher touching cards `(c.rank()..=run_tops[i]]`.
-                // If any skipped card in this run mattered (`child_min_rank[s] <= run_tops[i]`),
+                // All-moves failure relies on skipping higher touching cards `(c.rank()..=rtop]`.
+                // If any skipped card in this run mattered (`child_min_rank[s] <= rtop`),
                 // we must pin down to `c.rank()` so those cards stay touching in any TT-matched position.
-                if run_tops[i] > c.rank() && child_min_rank[cs] <= run_tops[i] {
+                if rtop > c.rank() && child_min_rank[cs] <= rtop {
                     child_min_rank[cs] = child_min_rank[cs].min(c.rank());
+                } else if rtop < child_min_rank[cs] {
+                    sib_mr[cat][cs] = sib_mr[cat][cs].max(child_min_rank[cs]);
                 }
                 for s in 0..4 {
                     acc_min_rank[s] = acc_min_rank[s].min(child_min_rank[s]);
@@ -1631,11 +1653,20 @@ impl DdSolver {
             }
             (false, None, acc_min_rank)
         } else {
-            // AND node: first refuting move cuts off.
+            // AND node: first refuting move cuts off (symmetric universal witness-rank pruning).
             let mut acc_min_rank = [13u8; 4];
+            let mut sib_mr = [[0u8; 4]; 2];
             for i in 0..n_moves {
                 let c = moves[i];
                 let cs = c.suit_idx();
+                let rtop = run_tops[i];
+                let cat = match trick_best {
+                    Some((ls, bc)) => card_beats(c, bc, ls, state.trump) as usize,
+                    None => 0,
+                };
+                if rtop < sib_mr[cat][cs] {
+                    continue;
+                }
                 let next = state.apply_move_unchecked(p_idx, cs, c.bit(), c);
                 let (ok, _, mut child_min_rank) = self.can_make_inner(&next, target_total_ns);
                 if self.aborted {
@@ -1653,10 +1684,11 @@ impl DdSolver {
                     }
                     return (false, Some(c), child_min_rank);
                 }
-                // All-moves success relies on skipping higher touching cards `(c.rank()..=run_tops[i]]`.
-                let cs = c.suit_idx();
-                if run_tops[i] > c.rank() && child_min_rank[cs] <= run_tops[i] {
+                // All-moves success relies on skipping higher touching cards `(c.rank()..=rtop]`.
+                if rtop > c.rank() && child_min_rank[cs] <= rtop {
                     child_min_rank[cs] = child_min_rank[cs].min(c.rank());
+                } else if rtop < child_min_rank[cs] {
+                    sib_mr[cat][cs] = sib_mr[cat][cs].max(child_min_rank[cs]);
                 }
                 for s in 0..4 {
                     acc_min_rank[s] = acc_min_rank[s].min(child_min_rank[s]);
