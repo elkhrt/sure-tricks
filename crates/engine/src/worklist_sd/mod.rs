@@ -270,6 +270,7 @@ pub(super) struct SchedulerState {
     expansion_ticks: u64,
     challenger_resweep_ticks: u64,
     fusion_ticks: u64,
+    rung_ticks: u64,
     next_unspawned_scan_step: u64,
     last_dom_sig: (usize, u128, u128),
 }
@@ -1070,7 +1071,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     return true;
                 }
                 if self.marginal_payoff.is_some() && !self.all_rungs_exhausted() {
-                    self.run_rung_sweep_pass();
+                    self.run_rung_sweep_pass(false);
                     return true;
                 }
                 return false;
@@ -1156,7 +1157,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             let role = self.sched.next_expansion_role();
             self.run_pin_expansion_pass(role);
             if self.marginal_payoff.is_some() {
-                self.run_rung_sweep_pass();
+                self.run_rung_sweep_pass(true);
             }
             self.maybe_run_dominance_pass();
         }

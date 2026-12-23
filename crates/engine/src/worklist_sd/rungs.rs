@@ -809,9 +809,13 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
     }
 
     /// Executes one bounded, anytime-escalating secondary rung sweep pass when
-    /// `cfg.marginal_imps` is `Some`. Rotates fairly across distinct-lead contenders and picks
+    /// `with_payoff` is active. Rotates fairly across distinct-lead contenders and picks
     /// the secondary rung `k != target` with highest marginal expected upside per node budget.
-    pub(super) fn run_rung_sweep_pass(&mut self) {
+    ///
+    /// When `primary_active` is `true` (called from post-step maintenance while primary `target`
+    /// queues still have work), frontier-gates the cadence and node cap so secondary rungs never
+    /// steal significant T1 wall-clock while primary `target` still dominates the payoff gap.
+    pub(super) fn run_rung_sweep_pass(&mut self, primary_active: bool) {
         let Some(m) = self.marginal_payoff else {
             return;
         };
@@ -822,11 +826,51 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         if active_rungs.is_empty() {
             return;
         }
-
-        // Fairly pick one representative line per distinct `root_lead` (highest `lb_eimp`),
-        // then select the line with fewest `rung_sweeps` that still has non-exhausted work.
         let max_tricks = self.max_possible_tricks();
         let root_tricks_ns = self.root.tricks_ns;
+        let mut throttled_cap: Option<u64> = None;
+        if primary_active {
+            self.sched.rung_ticks = self.sched.rung_ticks.saturating_add(1);
+            if let Some(bi) = self.best_line_idx() {
+                let bl = &self.lines[bi];
+                if bl.has_work() {
+                    let primary_gap = m[self.target as usize]
+                        * (bl.ub().saturating_sub(bl.lb()) as f64);
+                    let max_sec_gap = active_rungs
+                        .iter()
+                        .copied()
+                        .map(|k| {
+                            let cert = bl.certified_layouts_for_rung(
+                                k,
+                                self.target,
+                                root_tricks_ns,
+                                max_tricks,
+                                self.total_layouts,
+                            );
+                            let cap = if k < self.target {
+                                self.total_layouts
+                            } else {
+                                bl.combo.layouts
+                            };
+                            m[k as usize] * (cap.saturating_sub(cert) as f64)
+                        })
+                        .fold(0.0f64, f64::max);
+                    if primary_gap > max_sec_gap * 2.0 {
+                        // Primary target dominates payoff gap: run only every 4th expansion tick
+                        // (every 8 steps) with a crisp 120K node slice (~20ms).
+                        if !self.sched.rung_ticks.is_multiple_of(4) {
+                            return;
+                        }
+                        throttled_cap = Some(120_000);
+                    } else {
+                        throttled_cap = Some(320_000);
+                    }
+                }
+            }
+        }
+
+        // Fairly pick one representative line per distinct `root_lead` (highest `lb_payoff`),
+        // then select the line with fewest `rung_sweeps` that still has non-exhausted work.
         let allow_zero_lb = self.has_active_undertrick_rungs();
         let line_has_rung_work = |l: &CandidateLine| -> bool {
             active_rungs.iter().any(|&k| {
@@ -1060,7 +1104,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         self.solver
             .apply_hint_overlay(&self.lines[idx].hint_overlay);
 
-        let pass_node_cap = budget.saturating_mul(6).max(240_000);
+        let pass_node_cap = match throttled_cap {
+            Some(cap) => budget.saturating_mul(3).min(cap),
+            None => budget.saturating_mul(6).max(240_000),
+        };
+        let eff_budget = match throttled_cap {
+            Some(cap) => budget.min(cap),
+            None => budget,
+        };
         let mut pass_nodes = 0u64;
         let mut any_unresolved = false;
         let mut newly_certified: Vec<State> = Vec::new();
@@ -1100,7 +1151,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 self.ctx,
                 k,
                 n_fl,
-                budget,
+                eff_budget,
                 false,
             );
             pass_nodes = pass_nodes.saturating_add(dd_nodes / 4);
@@ -1137,8 +1188,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 self.ctx,
                 k,
                 &mut self.solver,
-                budget.max(32_768),
-                budget,
+                eff_budget.max(32_768),
+                eff_budget,
                 0,
             );
             pass_nodes = pass_nodes.saturating_add(strict_nodes);
@@ -1148,7 +1199,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     .drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
                 newly_certified.push(cand_st);
             } else {
-                let aborted = strict_nodes >= budget.max(32_768);
+                let aborted = strict_nodes >= eff_budget.max(32_768);
                 self.solver.finish_hint_tx(tx, false);
                 if aborted {
                     any_unresolved = true;
@@ -1167,7 +1218,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             &cand_st,
                             &probe,
                             k,
-                            budget,
+                            eff_budget,
                         );
                         pass_nodes = pass_nodes.saturating_add(up_nodes);
                         if up_ok {
@@ -1247,15 +1298,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         }
 
         if any_unresolved {
-            let next_b = budget.saturating_mul(2).min(u64::MAX / 2);
-            if let Some(entry) = self.lines[idx]
-                .rung_budgets
-                .iter_mut()
-                .find(|(rk, _)| *rk == k)
-            {
-                entry.1 = next_b;
-            } else {
-                self.lines[idx].rung_budgets.push((k, next_b));
+            if throttled_cap.is_none_or(|cap| budget < cap) {
+                let next_b = budget.saturating_mul(2).min(u64::MAX / 2);
+                if let Some(entry) = self.lines[idx]
+                    .rung_budgets
+                    .iter_mut()
+                    .find(|(rk, _)| *rk == k)
+                {
+                    entry.1 = next_b;
+                } else {
+                    self.lines[idx].rung_budgets.push((k, next_b));
+                }
             }
         } else if !self.lines[idx].rung_exhausted.contains(&k) {
             self.lines[idx].rung_exhausted.push(k);
