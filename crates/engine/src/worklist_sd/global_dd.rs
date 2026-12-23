@@ -1166,7 +1166,13 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         }
         let mut root_plays: Vec<Card> = Vec::new();
         self.root.legal_moves_equiv(self.ctx, &mut root_plays);
-        let mut chosen: Option<(Card, bool, u64)> = None;
+        let mut suit_active = [false; 4];
+        for l in &self.lines {
+            if let Some(rl) = l.root_lead {
+                suit_active[rl.suit_idx()] = true;
+            }
+        }
+        let mut chosen: Option<(Card, (bool, bool, u64))> = None;
         for c in root_plays {
             let c = self.root.canonicalize_touching_card(c);
             if self.is_root_lead_active_or_retired(c) {
@@ -1174,11 +1180,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
             let deprio = self.preferred_lower_mid_trick_root_play(c).is_some();
             let prev = self.unspawned_lead_budgets.get(&c).copied().unwrap_or(0);
-            if chosen.is_none_or(|(_, best_d, best_p)| (deprio, prev) < (best_d, best_p)) {
-                chosen = Some((c, deprio, prev));
+            // Explore unrepresented suits before secondary cards of an already-active suit on the
+            // initial pass (`prev == 0`), while preserving round-robin budget escalation thereafter.
+            let key = (deprio, prev == 0 && suit_active[c.suit_idx()], prev);
+            if chosen.is_none_or(|(_, best_k)| key < best_k) {
+                chosen = Some((c, key));
             }
         }
-        let Some((lead, _, prev_b)) = chosen else {
+        let Some((lead, (_, _, prev_b))) = chosen else {
             return false;
         };
         let base_b = self.cfg.initial_leaf_budget.max(300_000);
@@ -1188,6 +1197,54 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             prev_b.saturating_mul(2).min(u64::MAX / 2)
         };
         self.unspawned_lead_budgets.insert(lead, budget);
+
+        // Probe `lead` on up to 3 heaviest single-shape slices of already-proven incumbent states
+        // (~0.1ms DD witness filter + fast symbolic check) immediately for any unrepresented suit
+        // and on escalated passes (`prev_b > 0`) for secondary cards in an already-active suit:
+        // when the initial global-DD seed shape was specific to Line 0's entry order (e.g. `4♠` T2
+        // `♣A` vs `♥K`), a sibling shape or primary family already merged into `L*` spawns `lead`
+        // directly without repeating a cold multi-ply causal drill-down from `root`.
+        if !suit_active[lead.suit_idx()] || prev_b > 0 {
+        if let Some(bi) = self.best_line_idx() {
+            let mut peer_seeds: Vec<(u128, State)> = Vec::new();
+            for st in &self.lines[bi].combo.states {
+                let (spe, spw) = explicit_pins_relative_to_root(st, &self.root, self.ctx);
+                let mut st_ones: Vec<(u128, State)> = st
+                    .valid_shapes
+                    .iter_ones()
+                    .filter_map(|si| {
+                        let mut one = ShapeSet::EMPTY;
+                        one.set(si);
+                        let s1 =
+                            build_state_with_explicit_pins(&self.root, self.ctx, one, &spe, &spw)?;
+                        let w = count_layouts(&s1, self.ctx);
+                        (w > 0).then_some((w, s1))
+                    })
+                    .collect();
+                st_ones.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                peer_seeds.extend(st_ones.into_iter().take(2));
+            }
+            peer_seeds.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let max_peer = 3usize.saturating_add(sat_usize(budget / 600_000));
+            for (_, pst) in peer_seeds.into_iter().take(max_peer) {
+                let Some(pa) = pst.apply_move(self.ctx, lead) else {
+                    continue;
+                };
+                let (pwins, ploss) = self.sample_lead_witnesses(&pa);
+                if pwins.is_empty() || ploss.is_some() {
+                    continue;
+                }
+                self.solver.clear_hint_tt();
+                self.solver.reset_search_limits(Some(budget));
+                let (ok, _) = self.solver.can_make(&pa, self.ctx, self.target);
+                if !self.solver.aborted() && ok {
+                    let gen = self.unpin_seed(pst, Some(lead), budget.min(300_000));
+                    self.spawn_line(gen, vec![lead]);
+                    return true;
+                }
+            }
+        }
+        }
 
         // Pick up to 4 heaviest non-dead root shapes and locate one with a DD-winning layout for `lead`.
         let mut top_shapes: Vec<(u128, usize)> = Vec::new();

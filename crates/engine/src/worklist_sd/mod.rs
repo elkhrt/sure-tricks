@@ -1206,7 +1206,31 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
     fn run_post_step_maintenance(&mut self) {
         // 1. Unspawned legal root-play scan: prompt when a primary root play has never been probed
         //    yet or when incumbent coverage is < 1/16, then steady anytime cadence across all plays.
-        if self.pending_alt_leads.is_empty() {
+        let can_scan_unspawned = self.pending_alt_leads.is_empty() || {
+            // Do not let stalled retry entries in `pending_alt_leads` starve a completely
+            // unrepresented legal suit from `try_seed_unspawned_root_play` (while leaving
+            // single-suit follow-suit roots undisturbed until retries drain).
+            let alt_lead_b = self.cfg.initial_leaf_budget.max(250_000);
+            !self
+                .pending_alt_leads
+                .iter()
+                .any(|&(_, _, _, b)| b <= alt_lead_b)
+                && {
+                    let mut plays = Vec::new();
+                    self.root.legal_moves_equiv(self.ctx, &mut plays);
+                    plays.into_iter().any(|c| {
+                        let c = self.root.canonicalize_touching_card(c);
+                        let s = c.suit_idx();
+                        !self.is_root_lead_active_or_retired(c)
+                            && !self
+                                .lines
+                                .iter()
+                                .any(|l| l.root_lead.is_some_and(|rl| rl.suit_idx() == s))
+                            && !self.retired_root_leads.iter().any(|rl| rl.suit_idx() == s)
+                    })
+                }
+        };
+        if can_scan_unspawned {
             let unprobed_primary = self.has_unprobed_primary_root_play();
             let low_cov = self.best_layouts().saturating_mul(16) < self.total_layouts;
             let (period, first_due) = if unprobed_primary {

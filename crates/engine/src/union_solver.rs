@@ -658,16 +658,69 @@ fn can_make_union_tx(
                     return Some(false);
                 }
                 if !mrv_ab && mrv_ok {
-                    // When the constrained branch solved almost instantly (`<= budget/16`, e.g. a
-                    // 1-pin finesse locking the entry/finesse order), invest up to `budget/3`
-                    // certifying the looser sibling branch's offside continuation under those hints.
+                    // For two-sided multi-shape unions (`[A, B]` with `alt_* != 0`), compose with
+                    // the pure 1-branch sibling `initial[1 - pre_idx]` first (filling only empty
+                    // hint slots untouched by `pre_idx` at full 1-branch PartitionTT/quick-tricks
+                    // speed): refutes incompatible siblings fast and hands a branching-factor-1
+                    // two-branch strategy to `&cond_st`, rolling back cleanly on TT-cut collisions.
+                    let sib_idx = 1 - pre_idx;
                     let ext_raw = if mrv_used <= node_budget / 16 {
                         node_budget / 2
                     } else {
                         node_budget / 3
                     };
+                    let sib_cap = if is_two_sided
+                        && initial[sib_idx].valid_shapes.count_ones() >= 2
+                    {
+                        (node_budget / 6).min(rem_b)
+                    } else {
+                        0
+                    };
+                    let mut sib_dead = false;
+                    let mut sib_tx: Option<(usize, usize)> = None;
+                    if sib_cap >= 8_000 {
+                        let stx = solver.begin_hint_tx();
+                        let prev_ce = solver.set_commit_empty_follow_hints(true);
+                        solver.reset_search_limits(Some(sib_cap));
+                        let sib_ok =
+                            solver.can_make_following_hints(&initial[sib_idx], ctx, target);
+                        solver.set_commit_empty_follow_hints(prev_ce);
+                        rem_b = rem_b.saturating_sub(solver.nodes());
+                        if sib_ok {
+                            sib_tx = Some(stx);
+                        } else {
+                            solver.finish_hint_tx(stx, false);
+                            if !solver.aborted() {
+                                if !solver.last_hint_restricted() {
+                                    solver.finish_hint_tx(pre_tx, false);
+                                    return Some(false);
+                                }
+                                sib_dead = true;
+                            }
+                        }
+                    }
+                    if let Some(stx) = sib_tx {
+                        let fast_cap = (ext_raw / 2).min(rem_b);
+                        if fast_cap >= 8_000 {
+                            solver.reset_search_limits(Some(fast_cap));
+                            if solver.can_make_following_hints(&cond_st, ctx, target) {
+                                solver.finish_hint_tx(stx, true);
+                                solver.finish_hint_tx(pre_tx, true);
+                                return Some(true);
+                            }
+                            rem_b = rem_b.saturating_sub(solver.nodes());
+                            if !solver.aborted() && !solver.last_hint_restricted() {
+                                solver.finish_hint_tx(stx, false);
+                                solver.finish_hint_tx(pre_tx, false);
+                                return Some(false);
+                            }
+                        }
+                        // Roll back only sibling empty-slot fills if one collided with a TT-cut
+                        // unhinted node of `pre_idx`, and retry `&cond_st` with pure `pre_tx`.
+                        solver.finish_hint_tx(stx, false);
+                    }
                     let ext_cap = ext_raw.min(rem_b);
-                    if ext_cap >= 8_000 {
+                    if !sib_dead && ext_cap >= 8_000 {
                         solver.reset_search_limits(Some(ext_cap));
                         if solver.can_make_following_hints(&cond_st, ctx, target) {
                             solver.finish_hint_tx(pre_tx, true);
