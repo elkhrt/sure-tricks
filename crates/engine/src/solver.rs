@@ -602,7 +602,9 @@ impl Solver {
         let ply = ((state.tricks_played as usize) * 4 + (state.trick_len as usize)).min(51);
         self.order_moves(state, ctx, ply, prefer_card, &mut moves);
         let prev_fh = self.follow_hints_only;
+        let prev_commit = self.commit_empty_follow_hints;
         self.follow_hints_only = true;
+        self.commit_empty_follow_hints = true;
         self.root_rem = state.remaining_tricks();
         self.reset_search_limits(Some(node_budget));
         let mut chosen: Option<Card> = None;
@@ -636,6 +638,7 @@ impl Solver {
         }
         self.pending_hints.clear();
         self.follow_hints_only = prev_fh;
+        self.commit_empty_follow_hints = prev_commit;
         (chosen, self.nodes)
     }
 

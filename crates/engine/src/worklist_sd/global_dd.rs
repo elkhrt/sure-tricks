@@ -320,7 +320,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             };
             let shared = SharedState::from_state(&eval_st, self.ctx);
             let (base_pe, base_pw) = explicit_pins_relative_to_root(state, &self.root, self.ctx);
-            for &(w_ew, w_ww) in win_ws {
+            let mut first_win_loss: Option<(State, State)> = None;
+            'win_loss: for &(w_ew, w_ww) in win_ws {
                 // Prefer cards that differ from `loss_w` if available; otherwise test all floating
                 // cards (highest rank first) on `w_ew`.
                 let mut cand_cards: Vec<(u8, usize, u16, bool)> = Vec::new();
@@ -372,19 +373,36 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                 &pw_r,
                             ),
                         ) {
-                            return Some(if in_e {
-                                (east_st, west_st, true)
+                            let (win_st, lose_st) = if in_e {
+                                (east_st, west_st)
                             } else {
-                                (west_st, east_st, true)
-                            });
+                                (west_st, east_st)
+                            };
+                            if loss_w.is_none() || first_lead.is_some() || !self.lines.is_empty() {
+                                return Some((win_st, lose_st, true));
+                            }
+                            let cov = self.extract_covering_witnesses(&win_st);
+                            let all_cov_win = !cov.is_empty()
+                                && cov.iter().all(|&(ce, cw)| {
+                                    self.dd_concrete.reset_search_limits(Some(80_000));
+                                    let (cok, _) = self
+                                        .dd_concrete
+                                        .can_make(&shared.to_dd_state(ce, cw), self.target);
+                                    !self.dd_concrete.aborted() && cok
+                                });
+                            if all_cov_win {
+                                return Some((win_st, lose_st, true));
+                            }
+                            first_win_loss = Some((win_st, lose_st));
+                            break 'win_loss;
                         }
                     }
                 }
             }
             // Dual causal split (`LOSS -> WIN`): when `win_ws` satisfies a disjunction `A ∨ B`
-            // (so no single-card flip on `win_ws` turns it into a loss), test single-card flips on
-            // `loss_w` among cards differing from `win_ws[0]` (highest rank first) so we split on
-            // a causally sufficient honor `A` rather than an irrelevant syntactic difference!
+            // (or only a non-pure multi-pin `WIN -> LOSS` flip fired), test single-card flips on
+            // `loss_w` among cards differing from `win_ws[0]` (highest rank first) so any pure
+            // 1-pin sufficient honor (`0` covering-witness DD losses) is chosen ahead of a sliver.
             if let Some((l_ew, l_ww)) = loss_w {
                 let (w0_ew, _) = win_ws[0];
                 let mut diff_cards: Vec<(u8, usize, u16, bool)> = Vec::new();
@@ -399,8 +417,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     }
                 }
                 diff_cards.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-                // Prefer any pure 1-pin sufficient flip (`0` covering-witness DD losses) over a
-                // higher-rank partial flip; otherwise preserve the first (highest-rank) flip.
                 let mut first_dual: Option<(State, State)> = None;
                 for &(_, s, bit, loss_in_e) in &diff_cards {
                     let Some((e2, w2)) =
@@ -456,9 +472,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         }
                     }
                 }
-                if let Some((ws, ls)) = first_dual {
+                if let Some((ws, ls)) = first_win_loss.or(first_dual) {
                     return Some((ws, ls, true));
                 }
+            } else if let Some((ws, ls)) = first_win_loss {
+                return Some((ws, ls, true));
             }
             // Counterfactual DD-PV divergence split (when `loss_w.is_none()` and no 1-card flip on
             // `win_ws` lost DD — e.g. a 100% DD-live two-way guess `E:Q ∨ W:Q` or multi-lead
