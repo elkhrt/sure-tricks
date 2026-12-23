@@ -354,11 +354,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         best_lb: u128,
     ) -> bool {
         let best_id = best_idx.map(|i| self.lines[i].id);
+        let min_steps = if self.pending_alt_leads.is_empty() { 1 } else { 2 };
         self.deferred_spawns.iter().any(|&(_, src_id, seed_st, _)| {
             let Some(src) = self.lines.iter().find(|l| l.id == src_id) else {
                 return false;
             };
-            if !(src.steps_taken >= 2 || !src.has_work()) {
+            if !(src.steps_taken >= min_steps || !src.has_work()) {
                 return false;
             }
             let contending = src.ub() > best_lb
@@ -407,7 +408,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         }
                         let (pe, pw) = explicit_pins_relative_to_root(seed_st, &self.root, self.ctx);
                         let np: u32 = pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum();
-                        if np > mp || !src.is_some_and(|l| l.steps_taken >= 2 || !l.has_work()) {
+                        let min_steps = if np <= 1 && self.pending_alt_leads.is_empty() {
+                            1
+                        } else {
+                            2
+                        };
+                        if np > mp
+                            || !src.is_some_and(|l| l.steps_taken >= min_steps || !l.has_work())
+                        {
                             return None;
                         }
                     }
