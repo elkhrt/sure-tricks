@@ -252,9 +252,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     } else {
                         let mut pref_sh = sh_st.valid_shapes;
                         let mut pref_w = sh_w;
-                        for (sw, si) in ordered_hits {
+                        let mut n_pref = 0usize;
+                        for &(sw, si) in &ordered_hits {
                             pref_sh.set(si);
                             pref_w = pref_w.saturating_add(sw);
+                            n_pref += 1;
                             if pref_w > old_lb {
                                 break;
                             }
@@ -264,7 +266,21 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                 .or_else(|| certify(pref_sh, true, self))
                             {
                                 commit_st = cst;
-                                used_prefix_only = pref_sh != cert_sh;
+                                let mut cur = n_pref;
+                                while cur < ordered_hits.len() {
+                                    let next =
+                                        cur.saturating_mul(2).max(cur + 4).min(ordered_hits.len());
+                                    for &(_, si) in &ordered_hits[cur..next] {
+                                        pref_sh.set(si);
+                                    }
+                                    if let Some(ext) = certify(pref_sh, false, self) {
+                                        commit_st = ext;
+                                        cur = next;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                used_prefix_only = cur < ordered_hits.len();
                             }
                         }
                     }
@@ -1291,8 +1307,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
         };
 
+        let lock_b = (synth_b / 2)
+            .max(cert_nodes.saturating_mul(4))
+            .min(synth_b);
         let mut core_locked = LockedHintSet::new();
-        let mut core_locked_ok = if !rem.is_empty() && !cert_sh.is_empty() {
+        let mut core_locked_ok = if !rem.is_empty()
+            && !cert_sh.is_empty()
+            && cert_nodes.saturating_mul(8) <= synth_b
+        {
             if let Some(cert_a) = build_after(cert_sh) {
                 let (lok, lused) = extend_strict_hints_with_hull(
                     std::slice::from_ref(&cert_a),
@@ -1301,7 +1323,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     self.ctx,
                     self.target,
                     &mut self.solver,
-                    synth_b,
+                    lock_b,
                     ext_fill_b,
                     2,
                 );

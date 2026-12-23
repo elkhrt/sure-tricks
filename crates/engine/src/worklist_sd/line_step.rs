@@ -1094,6 +1094,26 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             let mut sib_cursor = 0usize;
             let mut target_extra = 3usize;
             let mut clean_extra = 0usize;
+            let mut prev_used = 0u64;
+            let mut added: Vec<usize> = Vec::new();
+            let (root_snap, ctx, target) = (self.root, self.ctx, self.target);
+            let try_cert = |shapes: ShapeSet, cap: u64, solver: &mut Solver| -> (Option<State>, u64) {
+                let Some(cst) =
+                    build_state_with_explicit_pins(&root_snap, ctx, shapes, &pe, &pw)
+                else {
+                    return (None, 0);
+                };
+                let Some(ca) = apply_root_lead(&cst, ctx, first_lead) else {
+                    return (None, 0);
+                };
+                let tx = solver.begin_hint_tx();
+                solver.reset_search_limits(Some(cap));
+                let (ok, _) = solver.can_make(&ca, ctx, target);
+                let used = solver.nodes();
+                let won = ok && !solver.aborted();
+                solver.finish_hint_tx(tx, won);
+                (won.then_some(cst), used)
+            };
             loop {
                 let prev_extra = clean_extra;
                 let probe_limit = if prev_extra == 0 {
@@ -1102,6 +1122,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     target_extra.saturating_mul(3)
                 };
                 let mut batch_sh = core_sh;
+                added.clear();
                 let mut probes = 0usize;
                 while clean_extra < target_extra
                     && sib_cursor < heavy_sibs.len()
@@ -1126,32 +1147,47 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     }
                     if !dd_ab {
                         batch_sh.set(si);
+                        added.push(si);
                         clean_extra += 1;
                     }
                 }
-                if clean_extra == prev_extra {
+                if added.is_empty() {
                     break;
                 }
-                let Some(core_st) =
-                    build_state_with_explicit_pins(&self.root, self.ctx, batch_sh, &pe, &pw)
-                else {
-                    break;
-                };
-                let Some(core_after) = apply_root_lead(&core_st, self.ctx, first_lead) else {
-                    break;
-                };
-                let c4_tx = self.solver.begin_hint_tx();
                 let step_c4_b = if prev_extra == 0 { first_c4_b } else { core4_b };
-                self.solver.reset_search_limits(Some(step_c4_b));
-                let (c4_ok, _) = self.solver.can_make(&core_after, self.ctx, self.target);
-                let c4_used = self.solver.nodes();
-                let c4_won = c4_ok && !self.solver.aborted();
-                self.solver.finish_hint_tx(c4_tx, c4_won);
-                if !c4_won {
+                let (won_st, mut c4_used) = try_cert(batch_sh, step_c4_b, &mut self.solver);
+                if let Some(core_st) = won_st {
+                    core_sh = batch_sh;
+                    init_seed = core_st;
+                } else if prev_extra >= 7
+                    && added.len() >= 2
+                    && prev_used.saturating_mul(8) <= core4_b
+                {
+                    // Isolate an outlier break (e.g. a single unmakeable `5-0` split inside a
+                    // 16-shape batch of compatible `4-1` breaks) by testing each half once.
+                    let mid = added.len() / 2;
+                    let mut any_half = false;
+                    c4_used = 0;
+                    for half in [&added[..mid], &added[mid..]] {
+                        let mut h_sh = core_sh;
+                        for &si in half {
+                            h_sh.set(si);
+                        }
+                        let (hst, hu) = try_cert(h_sh, core4_b / 2, &mut self.solver);
+                        if let Some(core_st) = hst {
+                            core_sh = h_sh;
+                            init_seed = core_st;
+                            c4_used = c4_used.max(hu);
+                            any_half = true;
+                        }
+                    }
+                    if !any_half {
+                        break;
+                    }
+                } else {
                     break;
                 }
-                core_sh = batch_sh;
-                init_seed = core_st;
+                prev_used = c4_used;
                 if sib_cursor >= heavy_sibs.len() || c4_used.saturating_mul(4) > core4_b {
                     break;
                 }

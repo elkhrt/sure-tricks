@@ -2867,14 +2867,15 @@ impl Solver {
                 let hd = state.ns_cards[li][s];
                 if (opp_s == 0 || c.bit() > opp_s) && !pt_ruffs {
                     // Defer cashing a non-trump master directly out of a same-hand tenace (e.g.
-                    // `A` from `AQ` while `K` is still held by opponents) behind clean cashers
-                    // and trump extraction, keeping all master winners above non-master leads.
+                    // `A` from `AQ` while `K` is still held by opponents) behind clean cashers,
+                    // trump extraction, and entries to partner's masters/ruffs (which preserve the
+                    // tenace and allow leading toward it), while staying above losing/finesse leads.
                     let breaks_own_tenace =
                         !is_trump && opp_s != 0 && ((hd | pt) ^ c.bit()) < opp_s && {
                             let opp_rest = opp_s ^ (1u16 << (15 - opp_s.leading_zeros() as u8));
                             (hd ^ c.bit()) > opp_rest
                         };
-                    let base = if breaks_own_tenace { 1_440 } else { 1_580 };
+                    let base = if breaks_own_tenace { 1_150 } else { 1_580 };
                     base + rr * 10
                 } else if pt != 0 && (opp_s == 0 || pt > opp_s) && pt > c.bit() {
                     // Low card crossing to partner's immediate master winner.
@@ -2883,23 +2884,46 @@ impl Solver {
                     // Low card to partner's ruff.
                     1_300 - rr * 10
                 } else if pt > c.bit() {
-                    // Low card toward partner's higher card: direct/double finesse when at most
-                    // one remaining live card lies strictly between `pt_hi` and `opp_hi`.
+                    // Low card toward partner's higher card: solid knock-out promotion when `pt_hi`
+                    // is strictly adjacent to `opp_hi` and NS also owns the next lower live card
+                    // (e.g. `xx -> KQ` or `Qx -> Kx` under `A`), or direct/double finesse when at
+                    // most one remaining live card lies strictly between `pt_hi` and `opp_hi`.
                     let pt_hi = 15 - pt.leading_zeros() as u8;
+                    let pt_hi_bit = 1u16 << pt_hi;
                     let opp_hi = 15 - opp_s.leading_zeros() as u8;
-                    let between = ((1u16 << opp_hi) - 1) & !(((1u16 << pt_hi) << 1) - 1);
-                    if (live_s & between).count_ones() <= 1 {
+                    let between = ((1u16 << opp_hi) - 1) & !((pt_hi_bit << 1) - 1);
+                    let gap = (live_s & between).count_ones();
+                    let below_live = live_s & (pt_hi_bit - 1);
+                    if gap == 0
+                        && !is_trump
+                        && below_live != 0
+                        && ((hd | pt) & (1u16 << (15 - below_live.leading_zeros() as u8))) != 0
+                    {
+                        let base = if trump_idx.is_none() { 1_350 } else { 1_050 };
+                        base - rr * 10
+                    } else if gap <= 1 {
                         800 + rel_rank(live_s, pt_hi) * 10 - rr
                     } else {
                         rr * 10
                     }
                 } else {
                     // High card from hand: immediate knock-out promotion when strictly adjacent
-                    // to `opp_hi` among remaining live cards in suit `s`.
+                    // to `opp_hi` among remaining live cards in suit `s`. A solid 2+-card NS
+                    // sequence (`ns` also holds the next lower live card, e.g. `KQ` under `A`)
+                    // immediately promotes a guaranteed winner as soon as `opp_hi` is driven out.
                     let opp_hi = 15 - opp_s.leading_zeros() as u8;
                     let between = ((1u16 << opp_hi) - 1) & !((c.bit() << 1) - 1);
                     if (live_s & between) == 0 {
-                        900 + rr * 10
+                        let below_live = live_s & (c.bit() - 1);
+                        let solid_seq = !is_trump
+                            && below_live != 0
+                            && ((hd | pt) & (1u16 << (15 - below_live.leading_zeros() as u8))) != 0;
+                        let base = if solid_seq {
+                            if trump_idx.is_none() { 1_260 } else { 1_050 }
+                        } else {
+                            900
+                        };
+                        base + rr * 10
                     } else {
                         rr * 10
                     }
