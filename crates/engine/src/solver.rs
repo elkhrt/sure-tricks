@@ -1492,15 +1492,21 @@ impl Solver {
         let mut tt_best: Option<Card> = None;
 
         if state.trick_len == 0 {
-            // Instant O(1) loss cutoff when NS needs ALL remaining tricks (`need_rem == rem`) and
-            // opponents hold the master card in every suit leader can lead (with no partner ruff).
-            if self.config.use_quick_tricks
-                && rem >= 2
-                && need_rem == rem
-                && state.lead.is_declarer_side()
-            {
-                if let Some(mr) = declarer_must_lose_first_trick(state, ctx) {
+            // Instant O(1) exact loss cutoffs before TT/move-gen:
+            // 1. Trump contracts: a defender is guaranteed >= `need_ew` trump tricks by sheer
+            //    trump-length excess over `|N[t]| + |S[t]|` (rank-free `mr = [13; 4]`) or by top
+            //    master trumps strictly above all remaining NS trumps.
+            // 2. Declarer lead with `need_rem == rem`: opponents hold the master in every leadable
+            //    suit (with no partner ruff), so trick 1 is unavoidably lost.
+            if self.config.use_quick_tricks && rem >= 2 {
+                let need_ew = rem - need_rem + 1;
+                if let Some(mr) = opp_trump_tricks_refute(state, ctx, need_ew) {
                     return (false, None, mr, false);
+                }
+                if need_rem == rem && state.lead.is_declarer_side() {
+                    if let Some(mr) = declarer_must_lose_first_trick(state, ctx) {
+                        return (false, None, mr, false);
+                    }
                 }
             }
 
@@ -1795,6 +1801,26 @@ impl Solver {
         if moves.is_empty() {
             return (player.is_defender(), None, [0; 4], false);
         }
+        let mut dom_min_rank = [13u8; 4];
+        if self.config.use_quick_tricks
+            && player.is_declarer_side()
+            && state.trick_len > 0
+            && moves.len() >= 2
+            && need_rem.saturating_add(1) >= rem
+            && !self.follow_hints_only
+        {
+            prune_zero_slack_declarer_moves(
+                state,
+                ctx,
+                need_rem == rem,
+                &run_bounds,
+                &mut moves,
+                &mut dom_min_rank,
+            );
+            if moves.is_empty() {
+                return (false, None, dom_min_rank, false);
+            }
+        }
         if tt_best.is_none() {
             tt_best = decl_hint;
         }
@@ -1804,17 +1830,17 @@ impl Solver {
 
         if player.is_declarer_side() {
             // OR node: first winning move cuts off.
-            let mut acc_min_rank = [13u8; 4];
+            let mut acc_min_rank = dom_min_rank;
             let mut any_restricted = false;
             let shallow_cond_dd = state.has_cond()
                 && self.config.use_quick_tricks
                 && rem >= 5
                 && rem.saturating_add(2) >= self.root_rem
                 && moves.len() >= 2;
-            // Escalating fair node slices across sibling moves at shallow trick-start declarer
-            // OR-nodes (`rem + 2 >= root_rem`, `rem >= 5`) so one slow move never starves a fast
-            // winning sibling move (including after mid-trick roots where `can_make` enters on a
-            // defender ply). Preserves exact `min_rank`, `any_restricted`, and hint rollback.
+            // Escalating fair node slices across sibling moves at shallow declarer OR-nodes
+            // (both trick-start and shallow mid-trick win/duck or ruff/sluff choices) so one slow
+            // branch never starves a fast winning sibling move. Preserves exact `min_rank`,
+            // `any_restricted`, and hint rollback.
             let high_slack = need_rem.saturating_add(2) <= rem;
             let id_depth: u8 = if high_slack && rem >= 8 { 3 } else { 2 };
             let saved_limit = self.config.max_nodes;
@@ -1868,6 +1894,7 @@ impl Solver {
                     let cond_dd_now = first_pass && shallow_cond_dd && next.has_cond();
                     let dual_dd_now = !first_pass
                         && use_id
+                        && (state.trick_len == 0 || self.nodes == 1)
                         && !self.follow_hints_only
                         && !state.has_cond()
                         && rem >= 6
@@ -2465,34 +2492,63 @@ impl Solver {
 
         let is_decl = player.is_declarer_side();
         let trump_idx = ctx.trump.map(|t| t.index());
-        let (lead_opp, def_long_suit) = if trick_info.is_none() {
-            let allow = !is_decl
-                && (trump_idx.is_some()
-                    || self
-                        .root_target
-                        .saturating_sub(state.tricks_ns)
-                        .saturating_add(2)
-                        <= state.remaining_tricks_ctx(ctx));
-            (
-                [
-                    state.pinned_e[0] | state.pinned_w[0] | state.floating[0],
-                    state.pinned_e[1] | state.pinned_w[1] | state.floating[1],
-                    state.pinned_e[2] | state.pinned_w[2] | state.floating[2],
-                    state.pinned_e[3] | state.pinned_w[3] | state.floating[3],
-                ],
-                allow,
-            )
+        let opp = [
+            state.pinned_e[0] | state.pinned_w[0] | state.floating[0],
+            state.pinned_e[1] | state.pinned_w[1] | state.floating[1],
+            state.pinned_e[2] | state.pinned_w[2] | state.floating[2],
+            state.pinned_e[3] | state.pinned_w[3] | state.floating[3],
+        ];
+        // Relative rank of `c` among remaining live cards in its suit (`0..13`), making all
+        // move-ordering tie-breakers strictly invariant under order-preserving rank relabeling.
+        let live = [
+            state.ns_cards[0][0] | state.ns_cards[1][0] | opp[0],
+            state.ns_cards[0][1] | state.ns_cards[1][1] | opp[1],
+            state.ns_cards[0][2] | state.ns_cards[1][2] | opp[2],
+            state.ns_cards[0][3] | state.ns_cards[1][3] | opp[3],
+        ];
+        #[inline(always)]
+        fn rel_rank(live_s: u16, r: u8) -> i32 {
+            12 - (live_s & !(((1u16 << r) << 1) - 1)).count_ones() as i32
+        }
+        // When declarer ruffs in 2nd/3rd hand, only prefer ruffing high if a yet-to-play defender
+        // can also show out in `led_suit` (potential overruff); otherwise preserve high trumps.
+        let decl_overruff_risk = if let Some((led_suit, _, _)) = trick_info {
+            is_decl && state.trick_len < 3 && {
+                let ls = led_suit.index();
+                let next_p = player.next();
+                if next_p.is_defender() {
+                    let np_pin = if next_p == Player::East {
+                        state.pinned_e[ls]
+                    } else {
+                        state.pinned_w[ls]
+                    };
+                    np_pin == 0 && state.defender_can_show_out(ctx, next_p, ls)
+                } else {
+                    // `trick_len == 1` never has `next_p` declarer; kept total for safety.
+                    false
+                }
+            }
         } else {
-            ([0; 4], false)
+            false
         };
+        let def_long_suit = trick_info.is_none()
+            && !is_decl
+            && (trump_idx.is_some()
+                || self
+                    .root_target
+                    .saturating_sub(state.tricks_ns)
+                    .saturating_add(2)
+                    <= state.remaining_tricks_ctx(ctx));
         let mut scores = [0i32; 32];
         for (i, &c) in moves.iter().enumerate() {
+            let s = c.suit_idx();
+            let rr = rel_rank(live[s], c.rank());
             let score = if Some(c) == tt_best {
                 100_000
             } else if let Some((led_suit, best_card, partner_winning)) = trick_info {
                 let beats = card_beats(c, best_card, led_suit, ctx.trump);
                 // On declarer follow-suit/discard, never let a stale ply killer promote an
-                // unnecessary honor dump (non-beating card or 4th-hand over-win) above a strictly
+                // unnecessary high-card dump (non-beating card or 4th-hand over-win) above a
                 // cheaper card in the same category; killers still guide 2nd/3rd-hand winners and
                 // ruffs, and all defender moves.
                 let allow_killer = !is_decl
@@ -2504,26 +2560,26 @@ impl Solver {
                 } else if c.suit() == led_suit {
                     if state.trick_len == 3 {
                         if partner_winning {
-                            1_000 - c.rank() as i32
+                            1_000 - rr
                         } else if beats {
-                            2_000 - c.rank() as i32
+                            2_000 - rr
                         } else {
-                            500 - c.rank() as i32
+                            500 - rr
                         }
                     } else if beats {
                         if state.trick_len == 2 && !partner_winning {
-                            2_000 + c.rank() as i32
+                            2_000 + rr
                         } else {
-                            2_000 - c.rank() as i32
+                            2_000 - rr
                         }
                     } else {
-                        500 - c.rank() as i32
+                        500 - rr
                     }
                 } else if beats {
-                    if state.trick_len == 3 {
-                        3_000 - c.rank() as i32
+                    if state.trick_len == 3 || (is_decl && !decl_overruff_risk) {
+                        3_000 - rr
                     } else {
-                        3_000 + c.rank() as i32
+                        3_000 + rr
                     }
                 } else {
                     let trump_penalty = if Some(c.suit()) == ctx.trump {
@@ -2531,7 +2587,7 @@ impl Solver {
                     } else {
                         0
                     };
-                    400 + trump_penalty - c.rank() as i32
+                    400 + trump_penalty - rr
                 }
             } else if Some(c) == k0 {
                 50_000
@@ -2540,39 +2596,44 @@ impl Solver {
             } else if is_decl {
                 // Declarer leading (`trick_len == 0`): prioritize immediate master cashers, low
                 // leads to partner's master card or ruff, and suit-establishment / tenace leads
-                // ahead of unguided mid-spot losers.
-                let s = c.suit_idx();
+                // ahead of unguided mid-spot losers (using live-card adjacency, invariant under
+                // already-played cards and rank relabeling).
                 let li = player.ns_index();
                 let pt = state.ns_cards[1 - li][s];
-                let opp_s = lead_opp[s];
+                let opp_s = opp[s];
+                let live_s = live[s];
                 let is_trump = trump_idx == Some(s);
                 let pt_ruffs = !is_trump
                     && pt == 0
                     && trump_idx.is_some_and(|ti| state.ns_cards[1 - li][ti] != 0);
                 if (opp_s == 0 || c.bit() > opp_s) && !pt_ruffs {
-                    1_500 + c.rank() as i32 * 10
+                    1_500 + rr * 10
                 } else if pt != 0 && (opp_s == 0 || pt > opp_s) && pt > c.bit() {
                     // Low card crossing to partner's immediate master winner.
-                    1_400 - c.rank() as i32 * 10
+                    1_400 - rr * 10
                 } else if pt_ruffs {
                     // Low card to partner's ruff.
-                    1_300 - c.rank() as i32 * 10
+                    1_300 - rr * 10
                 } else if pt > c.bit() {
-                    // Low card toward partner's higher card (finesse / honor establishment).
-                    let pt_hi = 15 - pt.leading_zeros() as i32;
-                    let opp_hi = 15 - opp_s.leading_zeros() as i32;
-                    if pt_hi + 2 >= opp_hi {
-                        800 + pt_hi * 10 - c.rank() as i32
+                    // Low card toward partner's higher card: direct/double finesse when at most
+                    // one remaining live card lies strictly between `pt_hi` and `opp_hi`.
+                    let pt_hi = 15 - pt.leading_zeros() as u8;
+                    let opp_hi = 15 - opp_s.leading_zeros() as u8;
+                    let between = ((1u16 << opp_hi) - 1) & !(((1u16 << pt_hi) << 1) - 1);
+                    if (live_s & between).count_ones() <= 1 {
+                        800 + rel_rank(live_s, pt_hi) * 10 - rr
                     } else {
-                        c.rank() as i32 * 10
+                        rr * 10
                     }
                 } else {
-                    // High card from hand (knock-out if immediately below opp's top).
-                    let opp_hi = 15 - opp_s.leading_zeros() as i32;
-                    if c.rank() as i32 + 1 == opp_hi {
-                        900 + c.rank() as i32 * 10
+                    // High card from hand: immediate knock-out promotion when strictly adjacent
+                    // to `opp_hi` among remaining live cards in suit `s`.
+                    let opp_hi = 15 - opp_s.leading_zeros() as u8;
+                    let between = ((1u16 << opp_hi) - 1) & !((c.bit() << 1) - 1);
+                    if (live_s & between) == 0 {
+                        900 + rr * 10
                     } else {
-                        c.rank() as i32 * 10
+                        rr * 10
                     }
                 }
             } else {
@@ -2580,20 +2641,19 @@ impl Solver {
                 // suits where EW outranks NS, and (in suit contracts or multi-loser NT where
                 // defense establishes length tricks) attacking non-trump suits where EW outnumber
                 // NS rather than leading passively into trumps or short suits.
-                let s = c.suit_idx();
                 let ns_s = state.ns_cards[0][s] | state.ns_cards[1][s];
-                let opp_s = lead_opp[s];
+                let opp_s = opp[s];
                 if c.bit() > ns_s {
-                    1_500 + c.rank() as i32 * 10
+                    1_500 + rr * 10
                 } else if opp_s > ns_s {
-                    1_200 - c.rank() as i32 * 10
+                    1_200 - rr * 10
                 } else if def_long_suit
                     && trump_idx != Some(s)
                     && opp_s.count_ones() > ns_s.count_ones()
                 {
-                    300 + (opp_s.count_ones() as i32) * 30 + c.rank() as i32 * 5
+                    300 + (opp_s.count_ones() as i32) * 30 + rr * 5
                 } else {
-                    c.rank() as i32 * 10
+                    rr * 10
                 }
             };
             scores[i] = score;
@@ -2820,6 +2880,205 @@ pub(crate) fn declarer_must_lose_first_trick(state: &State, ctx: &RootContext) -
         mr[s] = top_opp;
     }
     if any_card { Some(mr) } else { None }
+}
+
+/// Exact O(1) unavoidable-trump-tricks cutoff at `trick_len == 0` (either side on lead).
+///
+/// For any valid layout `(E, W)` and defender `D ∈ {E, W}` in trump suit `ti`:
+///   `ew_tricks >= max(|D[ti]| - (|N[ti]| + |S[ti]|), |D[ti] ∩ Top|)`
+/// where `Top` is the set of opponent trumps strictly above every remaining NS trump (verified by
+/// the non-decreasing per-trick potential `|D[ti] ∩ Top| + max(0, |D[ti] \ Top| - |NS[ti]|) + ew`).
+/// Returns a minimal `PartitionTT`-sound `min_rank` (`[13; 4]` for pure length excess, or the
+/// lowest card of the minimal `Top` prefix needed to place `need_ew` master trumps in one hand).
+#[inline]
+fn opp_trump_tricks_refute(
+    state: &State,
+    ctx: &RootContext,
+    need_ew: u8,
+) -> Option<[u8; 4]> {
+    let ti = ctx.trump?.index();
+    let opp_t = state.pinned_e[ti] | state.pinned_w[ti] | state.floating[ti];
+    let opp_rem = opp_t.count_ones() as u8;
+    if opp_rem < need_ew {
+        return None;
+    }
+    let ns_t = state.ns_cards[0][ti] | state.ns_cards[1][ti];
+    let ns_cnt = ns_t.count_ones() as u8;
+    // 1. Rank-free trump-length excess: `e_rem >= ns_cnt + need_ew` or `w_rem >= ns_cnt + need_ew`.
+    let len_req = ns_cnt.saturating_add(need_ew);
+    if opp_rem >= len_req {
+        let all_sh = if state.has_cond() {
+            state.valid_shapes.or(state.cond_shapes)
+        } else {
+            state.valid_shapes
+        };
+        let pe_played = state.played_e[ti];
+        let e_min = pe_played.saturating_add(len_req) as usize;
+        if e_min <= 13 && !all_sh.and(ctx.mask_ge[ti][e_min]).is_empty() {
+            return Some([13; 4]);
+        }
+        let e_max = pe_played.saturating_add(opp_rem - len_req).min(13) as usize;
+        if !all_sh.and(ctx.mask_le[ti][e_max]).is_empty() {
+            return Some([13; 4]);
+        }
+    }
+    // 2. Unstoppable top opponent master trumps above all NS trumps.
+    if opp_t <= ns_t {
+        return None;
+    }
+    if need_ew == 1 {
+        let mut mr = [13u8; 4];
+        mr[ti] = top_rank(opp_t);
+        return Some(mr);
+    }
+    let top_mask = if ns_t == 0 {
+        opp_t
+    } else {
+        opp_t & !(((1u16 << top_rank(ns_t)) << 1) - 1)
+    };
+    if (top_mask.count_ones() as u8) < need_ew {
+        return None;
+    }
+    let use_fl = !state.has_cond() && !state.valid_shapes.is_empty();
+    let pe_t = state.pinned_e[ti];
+    let pw_t = state.pinned_w[ti];
+    let pe_cnt = pe_t.count_ones() as u8;
+    let pw_cnt = pw_t.count_ones() as u8;
+    let pe_played = state.played_e[ti];
+    let (mut te, mut tw, mut tf) = (0u8, 0u8, 0u8);
+    let mut m = top_mask;
+    while m != 0 {
+        let r = 15 - m.leading_zeros() as u8;
+        let bit = 1u16 << r;
+        m ^= bit;
+        if (pe_t & bit) != 0 {
+            te += 1;
+        } else if (pw_t & bit) != 0 {
+            tw += 1;
+        } else if use_fl {
+            tf += 1;
+        }
+        let ok = te >= need_ew
+            || tw >= need_ew
+            || (use_fl && {
+                let e_ok = te + tf >= need_ew && {
+                    let req = pe_played
+                        .saturating_add(pe_cnt)
+                        .saturating_add(need_ew - te) as usize;
+                    req <= 13 && !state.valid_shapes.and(ctx.mask_ge[ti][req]).is_empty()
+                };
+                e_ok || (tw + tf >= need_ew && {
+                    let w_req = pw_cnt.saturating_add(need_ew - tw);
+                    opp_rem >= w_req && {
+                        let emax = pe_played.saturating_add(opp_rem - w_req).min(13) as usize;
+                        !state.valid_shapes.and(ctx.mask_le[ti][emax]).is_empty()
+                    }
+                })
+            });
+        if ok {
+            let mut mr = [13u8; 4];
+            mr[ti] = r;
+            return Some(mr);
+        }
+    }
+    None
+}
+
+/// Exact mid-trick declarer card-dominance pruning when the continuation after playing `c` has
+/// zero remaining slack (`need_rem' == rem'`, so any winning NS strategy must win every remaining
+/// trick). In a zero-slack continuation, within the same suit `s` and identical current-trick
+/// outcome (both beating `best_card` at `trick_len == 3`, or both non-beating), a lower card
+/// `c_lo` strictly dominates a higher card `c_hi` whenever partner holds no card strictly between
+/// `c_lo` and `c_hi` (coupling `c_hi` where `c_hi`'s winning strategy plays `c_lo` preserves every
+/// trick winner and partner overtake/underplay). Updates `dom_min_rank` for exact `PartitionTT`
+/// soundness whenever a dominated move is pruned.
+#[inline]
+fn prune_zero_slack_declarer_moves(
+    state: &State,
+    ctx: &RootContext,
+    zero_slack_now: bool,
+    run_bounds: &[(u8, u8); 52],
+    moves: &mut MoveBuf,
+    dom_min_rank: &mut [u8; 4],
+) {
+    let tl = state.trick_len;
+    if !zero_slack_now && tl != 3 {
+        return;
+    }
+    let player = state.current_player();
+    let p_hand = state.ns_cards[1 - player.ns_index()];
+    let led_suit = state.trick_cards[0].suit();
+    let (winner, best_card) = current_trick_best(state, ctx.trump);
+    let partner_winning = winner == player.partner();
+    let best_s = best_card.suit_idx();
+    let best_r = best_card.rank();
+
+    // Highest kept representative rank per `(category, suit)`:
+    // category 0 = non-beating (zero-slack continuation), category 1 = 4th-hand beating (zero-slack).
+    // `legal_moves_equiv` emits declarer cards from highest to lowest within each suit, so process
+    // ascending by scanning in reverse or tracking the lowest kept card in two tiny passes.
+    let mut kept_lo = [[13u8; 4]; 2];
+    let mut keep = [true; 32];
+    let n = moves.len();
+    // Pass 1 (reverse = ascending rank within each suit): prune dominated higher cards.
+    for i in (0..n).rev() {
+        let c = moves[i];
+        let s = c.suit_idx();
+        let r = c.rank();
+        let beats = card_beats(c, best_card, led_suit, ctx.trump);
+        let cat = if zero_slack_now {
+            if tl == 3 {
+                if !beats && !partner_winning {
+                    // Losing trick at zero slack immediately fails `target_total_ns`.
+                    keep[i] = false;
+                    if s == best_s {
+                        dom_min_rank[best_s] = dom_min_rank[best_s].min(best_r);
+                    }
+                    continue;
+                }
+                beats as usize
+            } else if !beats {
+                0
+            } else {
+                continue;
+            }
+        } else {
+            // `tl == 3` and `need_rem + 1 == rem`: only losing plays enter zero-slack continuation.
+            if !beats && !partner_winning {
+                0
+            } else {
+                continue;
+            }
+        };
+        let prev = kept_lo[cat][s];
+        if prev < r {
+            let between = ((1u16 << r) - 1) & !(((1u16 << prev) << 1) - 1);
+            if (p_hand[s] & between) == 0 {
+                keep[i] = false;
+                if p_hand[s] != 0 {
+                    let clamp_r = if (p_hand[s] & ((1u16 << prev) - 1)) != 0 {
+                        run_bounds[Card::new(Suit::from_usize(s), prev).0 as usize].0
+                    } else {
+                        r
+                    };
+                    dom_min_rank[s] = dom_min_rank[s].min(clamp_r);
+                }
+                if cat == 0 && tl < 3 && s == best_s {
+                    dom_min_rank[best_s] = dom_min_rank[best_s].min(best_r);
+                }
+                continue;
+            }
+        }
+        kept_lo[cat][s] = r;
+    }
+    let mut w = 0usize;
+    for i in 0..n {
+        if keep[i] {
+            moves[w] = moves[i];
+            w += 1;
+        }
+    }
+    moves.truncate(w);
 }
 
 fn update_trick_min_rank(trick_lead: Player, next: &State, min_rank: &mut [u8; 4]) {
@@ -3568,5 +3827,144 @@ mod tests {
         assert!(solver.hint_tt_is_empty());
         assert_eq!(solver.probe_strategy_hint_key(keys[0]), None);
         assert_eq!(solver.probe_strategy_hint_key(k7), None);
+    }
+
+    #[test]
+    fn trump_refute_zero_slack_dominance_and_rank_invariance() {
+        // 1. Exact agreement between full pruning (`opp_trump_tricks_refute` +
+        //    `prune_zero_slack_declarer_moves` + PartitionTT reuse across targets) and completely
+        //    unpruned minimax across 120 pseudo-random 5-card trump/NT deals (including mid-trick
+        //    entries, pinned cards, and 2-branch conditional unions).
+        let mut seed: u64 = 0xC390_5017_E2A1_BEEF;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut fast = Solver::new(SolveConfig {
+            tt_mb: 2,
+            max_nodes: None,
+            use_quick_tricks: true,
+            use_dd_upper_bound: true,
+        });
+        let mut raw = Solver::new(SolveConfig {
+            tt_mb: 1,
+            max_nodes: None,
+            use_quick_tricks: false,
+            use_dd_upper_bound: false,
+        });
+        for idx in 0..120usize {
+            let mut deck = [0u8; 20];
+            for (i, slot) in deck.iter_mut().enumerate() {
+                // Sparse ranks across 4 suits to exercise partner-gap dominance & master trumps.
+                let s = (i % 4) as u8;
+                let r = ((i / 4) * 2 + ((next_u64() as usize) & 1)).min(12) as u8;
+                *slot = s * 13 + r;
+            }
+            // Deduplicate onto 20 distinct cards.
+            let mut used = 0u64;
+            for slot in &mut deck {
+                while (used & (1u64 << *slot)) != 0 {
+                    *slot = (next_u64() % 52) as u8;
+                }
+                used |= 1u64 << *slot;
+            }
+            for i in (1..20).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                deck.swap(i, j);
+            }
+            let mut hands = [[0u16; 4]; 4];
+            for (i, &cid) in deck.iter().enumerate() {
+                hands[i / 5][(cid / 13) as usize] |= 1u16 << (cid % 13);
+            }
+            let opp = [
+                hands[1][0] | hands[3][0],
+                hands[1][1] | hands[3][1],
+                hands[1][2] | hands[3][2],
+                hands[1][3] | hands[3][3],
+            ];
+            let mut pe = [0u16; 4];
+            let mut pw = [0u16; 4];
+            if idx % 3 == 1 {
+                for s in 0..4 {
+                    if hands[1][s] != 0 && (next_u64() & 1) == 0 {
+                        pe[s] |= 1u16 << (15 - hands[1][s].leading_zeros() as u8);
+                    }
+                    if hands[3][s] != 0 && (next_u64() & 3) == 0 {
+                        pw[s] |= 1u16 << (hands[3][s].trailing_zeros() as u8);
+                    }
+                }
+            }
+            let trump = if idx % 4 == 3 {
+                None
+            } else {
+                Some(Suit::from_usize(idx % 3))
+            };
+            let lead = Player::from_usize(idx % 4);
+            let prob = DealProblem {
+                north: hands[0],
+                south: hands[2],
+                opp_cards: opp,
+                trump,
+                lead,
+                pinned_east: pe,
+                pinned_west: pw,
+                allowed_east_shapes: None,
+            };
+            let (ctx, mut st) = RootContext::build(&prob).unwrap();
+            if idx % 2 == 1 {
+                let mut mvs = Vec::new();
+                st.legal_moves_equiv(&ctx, &mut mvs);
+                if !mvs.is_empty() {
+                    st = st
+                        .apply_move(&ctx, mvs[(next_u64() as usize) % mvs.len()])
+                        .unwrap();
+                }
+            }
+            fast.clear();
+            for t in 1..=5u8 {
+                raw.clear();
+                let (ok_f, _) = fast.can_make(&st, &ctx, t);
+                let (ok_r, _) = raw.can_make(&st, &ctx, t);
+                assert_eq!(ok_f, ok_r, "mismatch on deal {idx} target {t}");
+            }
+        }
+
+        // 2. Exact order-preserving card-rank relabeling invariance of `Solver::can_make`
+        //    (including identical node counts across high-card vs low-card isomorphic deals).
+        let shift = |h: [u16; 4]| [h[0] >> 5, h[1] >> 5, h[2] >> 5, h[3] >> 5];
+        let p_hi = DealProblem {
+            north: parse_hand("AK.QJ.A9.").unwrap(),
+            south: parse_hand("T9.A9.Q8.").unwrap(),
+            opp_cards: parse_hand("QJ87.KT87.KJT7.").unwrap(),
+            trump: Some(Suit::Spades),
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let p_lo = DealProblem {
+            north: shift(p_hi.north),
+            south: shift(p_hi.south),
+            opp_cards: shift(p_hi.opp_cards),
+            trump: p_hi.trump,
+            lead: p_hi.lead,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx_hi, st_hi) = RootContext::build(&p_hi).unwrap();
+        let (ctx_lo, st_lo) = RootContext::build(&p_lo).unwrap();
+        for t in 1..=6u8 {
+            fast.clear();
+            let (ok_hi, _) = fast.can_make(&st_hi, &ctx_hi, t);
+            let nodes_hi = fast.nodes();
+            fast.clear();
+            let (ok_lo, _) = fast.can_make(&st_lo, &ctx_lo, t);
+            let nodes_lo = fast.nodes();
+            assert_eq!(ok_hi, ok_lo, "rank-shift outcome mismatch at t={t}");
+            assert_eq!(nodes_hi, nodes_lo, "rank-shift node mismatch at t={t}");
+        }
     }
 }

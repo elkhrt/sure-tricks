@@ -24,6 +24,12 @@ impl MoveBuf {
     }
 
     #[inline(always)]
+    pub(crate) fn truncate(&mut self, new_len: usize) {
+        debug_assert!(new_len <= self.len as usize);
+        self.len = new_len as u8;
+    }
+
+    #[inline(always)]
     pub(crate) fn push(&mut self, c: Card) {
         debug_assert!((self.len as usize) < 32);
         self.data[self.len as usize] = c;
@@ -1677,7 +1683,12 @@ impl State {
     }
 
     #[inline]
-    fn defender_can_show_out(&self, ctx: &RootContext, player: Player, led_suit: usize) -> bool {
+    pub(crate) fn defender_can_show_out(
+        &self,
+        ctx: &RootContext,
+        player: Player,
+        led_suit: usize,
+    ) -> bool {
         if !self.has_cond() {
             if let Some(si) = self.valid_shapes.single_index() {
                 return if player == Player::East {
