@@ -1099,9 +1099,23 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             let incumbent_ready = best_idx.is_some_and(|bi| self.lines[bi].has_work());
             let challenger_idx = self.pick_contending_challenger(best_idx, best_lb);
             let tier2_idx = self.pick_tier2_line(best_idx, best_lb);
+            let alt_lead_b = self.cfg.initial_leaf_budget.max(250_000);
             let alt_w = if !skip[WorkClass::AltLead as usize] && !self.pending_alt_leads.is_empty()
             {
-                if self.lines.len() < 4 { 8 } else { 4 }
+                // Fresh unprobed root plays get immediate exploration; leads that already aborted
+                // on the initial seed escalate in the background so a single slow unmakeable seed
+                // probe never starves the incumbent and active challengers.
+                let has_fresh_alt = self
+                    .pending_alt_leads
+                    .iter()
+                    .any(|&(_, _, _, b)| b <= alt_lead_b);
+                if !has_fresh_alt {
+                    1
+                } else if self.lines.len() < 4 {
+                    8
+                } else {
+                    4
+                }
             } else {
                 0
             };

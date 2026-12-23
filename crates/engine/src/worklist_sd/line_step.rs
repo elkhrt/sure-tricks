@@ -345,10 +345,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             let Some(st_after) = seed_st.apply_move(self.ctx, c) else {
                 continue;
             };
+            let probe_b = item_b.max(alt_lead_b);
+            let dd_b = if item_b > alt_lead_b {
+                (probe_b / 3).max(80_000)
+            } else {
+                60_000
+            };
             let shared = SharedState::from_state(&st_after, self.ctx);
             let mut dd_lost = false;
-            for (ew, ww) in extract_up_to_two_witnesses(&st_after, self.ctx) {
-                self.dd_concrete.reset_search_limits(Some(60_000));
+            let base_ws = extract_up_to_two_witnesses(&st_after, self.ctx);
+            for &(ew, ww) in &base_ws {
+                self.dd_concrete.reset_search_limits(Some(dd_b));
                 let (ok, _) = self
                     .dd_concrete
                     .can_make(&shared.to_dd_state(ew, ww), self.target);
@@ -357,10 +364,24 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     break;
                 }
             }
+            if !dd_lost && item_b > alt_lead_b {
+                for (ew, ww) in self.extract_covering_witnesses(&st_after) {
+                    if base_ws.contains(&(ew, ww)) {
+                        continue;
+                    }
+                    self.dd_concrete.reset_search_limits(Some(dd_b));
+                    let (ok, _) = self
+                        .dd_concrete
+                        .can_make(&shared.to_dd_state(ew, ww), self.target);
+                    if !self.dd_concrete.aborted() && !ok {
+                        dd_lost = true;
+                        break;
+                    }
+                }
+            }
             if dd_lost {
                 continue;
             }
-            let probe_b = item_b.max(alt_lead_b);
             let pre_n = self.lines.len();
             self.solver.clear_hint_tt();
             self.solver.reset_search_limits(Some(probe_b));

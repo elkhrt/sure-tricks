@@ -1264,6 +1264,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let mut fail_nodes = 0u64;
         let mut tot_nodes = 0u64;
         let mut resynth_nodes = 0u64;
+        // Halt back-to-back failing multi-shape `try_synth` timeouts after `consec_rs_cap`
+        // consecutive failures (resetting to 0 on every win, escalating smoothly with `warm_b`),
+        // so winning multi-break adaptations chain freely while walls of unmergeable breaks fall
+        // straight through to fast hint-guided harvesting across the remaining shapes.
+        let consec_rs_cap = 2u32.saturating_add(sat_u32(warm_b / 1_200_000));
+        let mut consec_rs_fails = 0u32;
         // Track winning and resynth-failing suit lengths across `cert_sh` so isolated cold breaks
         // (0 wins and >= `rs_cold_cap` failed solo/joint syntheses, escalating smoothly with
         // `warm_b`) skip repeated multi-shape `try_synth` timeouts while still running fast hint
@@ -1436,6 +1442,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
                 if retryable
                     && resynth_nodes < resynth_cap
+                    && consec_rs_fails < consec_rs_cap
                     && fail_nodes < fail_cap
                     && tot_nodes < tot_cap
                     && w.saturating_mul(160) >= old_lb.max(cert_w)
@@ -1468,6 +1475,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     if s_ok {
                         cert_sh = cand_sh;
                         cert_w = cert_w.saturating_add(w);
+                        consec_rs_fails = 0;
                         mark_rs_win(si, &mut rs_wins);
                         #[cfg(not(target_arch = "wasm32"))]
                         {
@@ -1495,6 +1503,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             };
                         }
                     } else {
+                        consec_rs_fails = consec_rs_fails.saturating_add(1);
                         mark_rs_fail(si, &rs_wins, &mut rs_fails);
                         fail_nodes = fail_nodes.saturating_add(rnodes);
                     }
@@ -1572,6 +1581,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     if !ok
                         && retryable
                         && resynth_nodes < resynth_cap
+                        && consec_rs_fails < consec_rs_cap
                         && fail_nodes < fail_cap
                         && tot_nodes < tot_cap
                         && w.saturating_mul(160) >= old_lb.max(cert_w)
@@ -1605,7 +1615,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             let rnodes = self.solver.nodes();
                             resynth_nodes = resynth_nodes.saturating_add(rnodes);
                             tot_nodes = tot_nodes.saturating_add(rnodes);
-                            if !ok {
+                            if ok {
+                                consec_rs_fails = 0;
+                            } else {
+                                consec_rs_fails = consec_rs_fails.saturating_add(1);
                                 mark_rs_fail(si, &rs_wins, &mut rs_fails);
                                 fail_nodes = fail_nodes.saturating_add(rnodes);
                             }
@@ -1616,6 +1629,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     if ok {
                         cert_sh = cand_sh;
                         cert_w = cert_w.saturating_add(w);
+                        consec_rs_fails = 0;
                         mark_rs_win(si, &mut rs_wins);
                     }
                 }
