@@ -42,26 +42,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     l.pending_dead.clear();
                     l.pending_layouts = 0;
                 }
-                if self.has_active_overtrick_rungs() {
-                    // Under multi-target E[IMP] with active overtrick rungs (`k > target`), other
-                    // legal root plays may also make 100% at `target` while winning more overtricks!
-                    if self.root.current_player().is_declarer_side() {
-                        let alt_b = self.cfg.initial_leaf_budget.max(250_000);
-                        let mut seen_canon = Vec::new();
-                        let mut moves = Vec::new();
-                        self.root.legal_moves_all(self.ctx, &mut moves);
-                        for c in moves {
-                            let cc = self.root.canonicalize_touching_card(c);
-                            if !seen_canon.contains(&cc) && !self.is_root_lead_active_or_retired(cc)
-                            {
-                                seen_canon.push(cc);
-                                self.pending_alt_leads
-                                    .push_back((self.total_layouts, self.root, cc, alt_b));
-                            }
-                        }
-                    }
-                    return true;
-                }
                 self.done = true;
                 return true;
             }
@@ -79,12 +59,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             if !ab && !ce {
                 self.dd_dead_layouts = self.total_layouts;
                 self.dd_unknown_layouts = 0;
-                if self.has_active_undertrick_rungs() {
-                    // Under multi-target E[IMP] with active undertrick rungs (`k < target`),
-                    // even a 0%-makeable contract still optimizes minimum down (`T-1, T-2, ...`)!
-                    self.spawn_empty_lines_for_undertricks();
-                    return true;
-                }
                 self.done = true;
                 return true;
             }

@@ -147,59 +147,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         let mut merged_overlay = self.lines[ai].hint_overlay.clone();
                         self.solver.drain_hint_writes_into(&mut merged_overlay);
                         let prev_lb = self.lines[ai].lb();
-                        let prev_payoff = self
-                            .marginal_payoff
-                            .is_some()
-                            .then(|| self.line_lb_payoff(&self.lines[ai]));
-                        let saved_combo = self
-                            .marginal_payoff
-                            .is_some()
-                            .then(|| self.lines[ai].combo.clone());
-                        let saved_rungs = self
-                            .marginal_payoff
-                            .is_some()
-                            .then(|| self.lines[ai].rung_states.clone());
-                        let saved_under = self
-                            .marginal_payoff
-                            .is_some()
-                            .then(|| self.lines[ai].undertrick_hint_overlay.clone());
                         let saved_overlay =
                             std::mem::replace(&mut self.lines[ai].hint_overlay, merged_overlay);
                         self.sweep_pin_with_hints(ai, b_pe, b_pw, fuse_b, true, false, true);
                         if self.lines[ai].lb() == prev_lb {
                             // Restore old overlay if fusion didn't grow `ai`.
                             self.lines[ai].hint_overlay = saved_overlay;
-                        } else if let Some(old_p) = prev_payoff {
-                            // `merged_overlay` may have overwritten existing `hint_overlay` keys,
-                            // so strictly re-verify all secondary rungs and enforce monotonicity.
-                            self.reconcile_line_rungs(ai, true);
-                            if self.line_lb_payoff(&self.lines[ai]) + 1e-12 < old_p {
-                                self.lines[ai].hint_overlay = saved_overlay;
-                                if let Some(sc) = saved_combo {
-                                    let old_new =
-                                        std::mem::replace(&mut self.lines[ai].combo, sc);
-                                    let ret_b = self.cfg.initial_leaf_budget.max(300_000);
-                                    for ost in &old_new.states {
-                                        for rst in subtract_combo_from_state(
-                                            &self.root,
-                                            self.ctx,
-                                            ost,
-                                            &self.lines[ai].combo,
-                                        ) {
-                                            let rw = count_layouts(&rst, self.ctx);
-                                            if rw > 0 {
-                                                self.lines[ai].push_item(1, rw, ret_b, rst);
-                                            }
-                                        }
-                                    }
-                                }
-                                if let Some(sr) = saved_rungs {
-                                    self.lines[ai].rung_states = sr;
-                                }
-                                if let Some(su) = saved_under {
-                                    self.lines[ai].undertrick_hint_overlay = su;
-                                }
-                            }
                         }
                         break;
                     }
@@ -1137,15 +1090,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             dead_steps: 0,
             seq: 0,
             hint_overlay: FastHashMap::default(),
-            undertrick_hint_overlay: FastHashMap::default(),
-            combo_hints_closed: false,
             vc_pruned_moves: FastHashSet::default(),
             has_vc_unmergeable: false,
             core_synth_fail_budget: 0,
-            rung_states: Vec::new(),
-            rung_budgets: Vec::new(),
-            rung_exhausted: Vec::new(),
-            rung_sweeps: 0,
         };
         // Initialize exact per-shape disjoint partition of `U = root \ (C ∪ D)` (excluding known
         // `dead_shapes`) so residual steps operate on clean single-shape regions immediately!
@@ -2048,29 +1995,13 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             let trial_after = compress_states_by_pins(&root_after, self.ctx, &trial_after);
 
             let hint_tx = self.solver.begin_hint_tx();
-            let mut fast_hint_ok = can_make_union_following_hints(
+            let fast_hint_ok = can_make_union_following_hints(
                 &trial_after,
                 self.ctx,
                 self.target,
                 &mut self.solver,
                 item.budget,
             );
-            if fast_hint_ok
-                && self.marginal_payoff.is_some()
-                && !self.lines[idx].undertrick_hint_overlay.is_empty()
-            {
-                let mut test_combo = self.lines[idx].combo.clone();
-                insert_merged_state_into_combo(
-                    &self.root,
-                    self.ctx,
-                    self.total_layouts,
-                    &mut test_combo,
-                    r_st,
-                );
-                if self.preview_upgrade_rungs_monotonic(idx, &test_combo).is_none() {
-                    fast_hint_ok = false;
-                }
-            }
             self.solver.finish_hint_tx(hint_tx, fast_hint_ok);
             if fast_hint_ok {
                 let gen_st = generalize_merged_state(
@@ -2092,7 +2023,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     gen_st,
                 );
                 self.solver.drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
-                self.reconcile_line_rungs(idx, false);
                 self.lines[idx].subtract_from_pending(&self.root, self.ctx, &gen_st);
                 let (pe, pw) = explicit_pins_relative_to_root(&gen_st, &self.root, self.ctx);
                 let sib_b =
@@ -2282,8 +2212,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 false
             };
 
-            let mut used_full_union = false;
-            let mut union_res = if base_incompat {
+            let union_res = if base_incompat {
                 Some(false)
             } else if can_make_union_following_hints(
                 &trial_after,
@@ -2294,7 +2223,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             ) {
                 Some(true)
             } else {
-                used_full_union = true;
                 can_make_union(
                     &trial_after,
                     self.ctx,
@@ -2303,22 +2231,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     item.budget,
                 )
             };
-            if union_res == Some(true)
-                && self.marginal_payoff.is_some()
-                && (used_full_union || !self.lines[idx].undertrick_hint_overlay.is_empty())
-            {
-                let mut test_combo = self.lines[idx].combo.clone();
-                insert_merged_state_into_combo(
-                    &self.root,
-                    self.ctx,
-                    self.total_layouts,
-                    &mut test_combo,
-                    r_st,
-                );
-                if self.preview_upgrade_rungs_monotonic(idx, &test_combo).is_none() {
-                    union_res = Some(false);
-                }
-            }
             self.solver.finish_hint_tx(pair_tx, union_res == Some(true));
 
             match union_res {
@@ -2342,7 +2254,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         gen_st,
                     );
                     self.solver.drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
-                    self.reconcile_line_rungs(idx, used_full_union);
                     self.lines[idx].subtract_from_pending(&self.root, self.ctx, &gen_st);
                     let (pe, pw) = explicit_pins_relative_to_root(&gen_st, &self.root, self.ctx);
                     let sib_b =
@@ -2666,13 +2577,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     // `Covered(B) ∪ Pending(B)` cannot be a subset of `Covered(A)`.
                     continue;
                 }
-                if self.marginal_payoff.is_some()
-                    && self.line_ub_payoff(&self.lines[b]) > self.line_lb_payoff(&self.lines[a])
-                {
-                    // Under multi-target payoff, `B` can only be pruned if its exact `UB_payoff`
-                    // cannot exceed `A`'s certified `LB_payoff`.
-                    continue;
-                }
                 // Exact branch-and-bound pruning for same-lead `(C, D, U)` conflict branches:
                 // if `B` is a conflict-excluded branch (`!B.forbidden.is_empty()`) sharing `A`'s
                 // opening lead and `UB(B) <= LB(A)`, `B` can never beat `A` on that opening lead
@@ -2686,11 +2590,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     dominated[b] = true;
                     self.strictly_pruned_count += 1;
                     break;
-                }
-                // Under multi-target payoff, distinct root leads may differ on secondary rungs
-                // even when `DD_live_T(B) ⊆ C_T(A)`, so only cross-lead prune in single-target mode.
-                if !same_lead && self.marginal_payoff.is_some() {
-                    continue;
                 }
                 let same_lead_tie_clone = same_lead
                     && self.lines[a].lb() == lb_b

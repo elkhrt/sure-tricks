@@ -2102,39 +2102,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
         }
         if !newly_merged.is_empty() {
-            let committed = if !self.lines[idx].undertrick_hint_overlay.is_empty()
-                && self.marginal_payoff.is_some()
-            {
-                let mut test_combo = self.lines[idx].combo.clone();
-                insert_merged_states_into_combo(
-                    &self.root,
-                    self.ctx,
-                    self.total_layouts,
-                    &mut test_combo,
-                    &newly_merged,
-                );
-                self.preview_upgrade_rungs_monotonic(idx, &test_combo)
-                    .is_some()
-            } else {
-                true
-            };
-            if committed {
-                insert_merged_states_into_combo(
-                    &self.root,
-                    self.ctx,
-                    self.total_layouts,
-                    &mut self.lines[idx].combo,
-                    &newly_merged,
-                );
-                self.solver
-                    .drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
-                self.reconcile_line_rungs(idx, false);
-            } else {
-                self.solver.clear_hint_write_log();
-                self.solver
-                    .apply_hint_overlay(&self.lines[idx].hint_overlay);
-                newly_merged.clear();
-            }
+            insert_merged_states_into_combo(
+                &self.root,
+                self.ctx,
+                self.total_layouts,
+                &mut self.lines[idx].combo,
+                &newly_merged,
+            );
+            self.solver
+                .drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
         }
         let mut merged_w = 0u128;
         let mut max_merged_shape_w = 0u128;

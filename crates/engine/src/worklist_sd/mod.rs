@@ -40,7 +40,6 @@ mod global_dd;
 mod line_step;
 mod parallel;
 mod pin_sweep;
-mod rungs;
 mod upgrade;
 #[cfg(test)]
 mod tests;
@@ -270,7 +269,6 @@ pub(super) struct SchedulerState {
     expansion_ticks: u64,
     challenger_resweep_ticks: u64,
     fusion_ticks: u64,
-    rung_ticks: u64,
     next_unspawned_scan_step: u64,
     last_dom_sig: (usize, u128, u128),
 }
@@ -339,15 +337,6 @@ struct CandidateLine {
     /// Per-line strategy hint overlay: preserves this line's own proven Trick 2–12 hints across
     /// interleaved steps of other lines without wiping shared endgame hints in `solver.hint_tt`.
     hint_overlay: FastHashMap<u64, Card>,
-    /// Strictly disjoint undertrick-only hint extension (`dom(undertrick_hint_overlay)` disjoint
-    /// from `dom(hint_overlay)`, populated only when `marginal_payoff.is_some()` and `k < target`):
-    /// certifies `< target` rungs under the single joint public strategy
-    /// `hint_overlay ⊔ undertrick_hint_overlay` without ever polluting primary `target` searches.
-    undertrick_hint_overlay: FastHashMap<u64, Card>,
-    /// True once every public key reachable on `combo` (including single-state quick-trick cashouts
-    /// outside `public_hull_quick_tricks_makes`) is explicitly present in `dom(hint_overlay)`,
-    /// ensuring disjoint `undertrick_hint_overlay` writes are unreachable on `combo`.
-    combo_hints_closed: bool,
     /// Monotonic cache of `(public_path_after_first_lead, move)` proven non-viable for this
     /// line's covered set `C` (used by anytime Lazy Viable-Move Pruning `V_C`).
     vc_pruned_moves: FastHashSet<(Vec<Card>, Card)>,
@@ -357,16 +346,6 @@ struct CandidateLine {
     /// Last `warm_b` at which `try_same_family_chunked_core_upgrade` failed to improve `LB`;
     /// retries escalate strictly (`warm_b >= prev * 2`, reset to `0` on improvement).
     core_synth_fail_budget: u64,
-    /// Per-rung secondary certified sets under this line's exact `hint_overlay` (used only when
-    /// `cfg.marginal_imps.is_some()`): `k < target` stores disjoint `delta_k ⊆ root \ combo`,
-    /// `k > target` stores disjoint `over_k ⊆ combo`, plus exact `count_layouts` sum.
-    rung_states: Vec<(u8, Vec<State>, u128)>,
-    /// Escalating anytime per-rung node budgets for secondary rung sweeps.
-    rung_budgets: Vec<(u8, u64)>,
-    /// Secondary rungs proven exhausted (every uncovered candidate either certified or DD-dead).
-    rung_exhausted: Vec<u8>,
-    /// Number of secondary rung sweep passes executed on this line.
-    rung_sweeps: u64,
 }
 
 impl CandidateLine {
@@ -543,9 +522,6 @@ pub struct WorklistSymbolicSuitPlay<'a> {
     ctx: &'a RootContext,
     target: u8,
     cfg: AnytimeSuitPlayConfig,
-    /// Precomputed `[payoff[0], (payoff[1]-payoff[0]).max(0), ..., (payoff[13]-payoff[12]).max(0)]`
-    /// derived from `cfg.payoff` (`None` in single-target mode).
-    marginal_payoff: Option<[f64; 14]>,
     total_layouts: u128,
     root_checked: bool,
     done: bool,
@@ -612,7 +588,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             ctx,
             target,
             cfg,
-            marginal_payoff: None,
             total_layouts,
             root_checked: false,
             done: total_layouts == 0,
@@ -640,22 +615,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             strictly_pruned_count: 0,
             sched: SchedulerState::default(),
         }
-    }
-
-    /// Configures a scalar payoff table `payoff[k]` for winning `k` total NS tricks (`0..=13`,
-    /// monotonically non-decreasing; identical to remaining tricks when `root.tricks_ns == 0`).
-    ///
-    /// Internally derives `delta[k] = (payoff[k] - payoff[k-1]).max(0.0)` and certifies all active
-    /// `{<T, T, >T}` trick rungs under each line's single universal strategy (`hint_overlay`) to
-    /// maximize exact zero-fusion `E[payoff]`. Call before `step()`.
-    pub fn with_payoff(mut self, payoff: [f64; 14]) -> Self {
-        let mut d = [0.0f64; 14];
-        d[0] = payoff[0];
-        for k in 1..=13 {
-            d[k] = (payoff[k] - payoff[k - 1]).max(0.0);
-        }
-        self.marginal_payoff = Some(d);
-        self
     }
 
     #[inline]
@@ -752,6 +711,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
     #[inline]
     pub fn best_layouts(&self) -> u128 {
         self.best_line_idx().map_or(0, |i| self.lines[i].lb())
+    }
+
+    /// Returns the certified public-strategy hint map `(public_strategy_key -> Card)` for `line_id`.
+    #[inline]
+    pub fn line_hint_overlay(&self, line_id: usize) -> Option<&FastHashMap<u64, Card>> {
+        self.lines
+            .iter()
+            .find(|l| l.id == line_id)
+            .map(|l| &l.hint_overlay)
     }
 
     #[inline]
@@ -875,24 +843,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
     }
 
     fn best_line_idx(&self) -> Option<usize> {
-        if self.marginal_payoff.is_some() {
-            self.lines
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| {
-                    self.line_lb_payoff(a)
-                        .total_cmp(&self.line_lb_payoff(b))
-                        .then_with(|| a.lb().cmp(&b.lb()))
-                        .then_with(|| b.id.cmp(&a.id))
-                })
-                .map(|(i, _)| i)
-        } else {
-            self.lines
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.lb().cmp(&b.lb()).then_with(|| b.id.cmp(&a.id)))
-                .map(|(i, _)| i)
-        }
+        self.lines
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.lb().cmp(&b.lb()).then_with(|| b.id.cmp(&a.id)))
+            .map(|(i, _)| i)
     }
 
     pub fn snapshot(&self) -> AnytimeSuitPlaySnapshot {
@@ -925,16 +880,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
 
         // Top distinct-opening-lead non-strictly-dominated lines for UI display.
         let mut sorted: Vec<&CandidateLine> = self.lines.iter().collect();
-        if self.marginal_payoff.is_some() {
-            sorted.sort_by(|a, b| {
-                self.line_lb_payoff(b)
-                    .total_cmp(&self.line_lb_payoff(a))
-                    .then_with(|| b.lb().cmp(&a.lb()))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-        } else {
-            sorted.sort_by(|a, b| b.lb().cmp(&a.lb()).then_with(|| a.id.cmp(&b.id)));
-        }
+        sorted.sort_by(|a, b| b.lb().cmp(&a.lb()).then_with(|| a.id.cmp(&b.id)));
         let mut best_combo = best_combo;
         if let Some(bi) = best_idx {
             if let (Some(rl), Some(first)) =
@@ -1087,10 +1033,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 if !self.deferred_spawns.is_empty() && self.pop_deferred_spawn(None) {
                     return true;
                 }
-                if self.marginal_payoff.is_some() && !self.all_rungs_exhausted() {
-                    self.run_rung_sweep_pass(false);
-                    return true;
-                }
                 return false;
             };
             match class {
@@ -1173,9 +1115,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             self.sched.steps_since_expansion = 0;
             let role = self.sched.next_expansion_role();
             self.run_pin_expansion_pass(role);
-            if self.marginal_payoff.is_some() {
-                self.run_rung_sweep_pass(true);
-            }
             self.maybe_run_dominance_pass();
         }
     }
@@ -1405,35 +1344,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 .any(|st| uncovered_weight_vs_combo(&self.root, self.ctx, st, bc) > 0);
             if has_novel { 2 } else { 1 }
         };
-        if self.marginal_payoff.is_some() {
-            let best_lb_p = best_idx.map_or(f64::NEG_INFINITY, |bi| {
-                self.line_lb_payoff(&self.lines[bi])
-            });
-            return self
-                .lines
-                .iter()
-                .enumerate()
-                .filter(|&(i, l)| {
-                    Some(i) != best_idx
-                        && l.has_work()
-                        && (l.ub() > best_lb || self.line_ub_payoff(l) > best_lb_p)
-                })
-                .max_by(|(_, a), (_, b)| {
-                    let da = (a.steps_taken as f64) * 3.0 + (lead_steps(a.root_lead) as f64) + 4.0;
-                    let db = (b.steps_taken as f64) * 3.0 + (lead_steps(b.root_lead) as f64) + 4.0;
-                    let sa = (self.line_lb_payoff(a) * 10.0 + self.line_ub_payoff(a))
-                        * (novelty_bonus(a) as f64)
-                        / da;
-                    let sb = (self.line_lb_payoff(b) * 10.0 + self.line_ub_payoff(b))
-                        * (novelty_bonus(b) as f64)
-                        / db;
-                    sa.total_cmp(&sb)
-                        .then_with(|| b.steps_taken.cmp(&a.steps_taken))
-                        .then_with(|| a.ub().cmp(&b.ub()))
-                        .then_with(|| b.id.cmp(&a.id))
-                })
-                .map(|(i, _)| i);
-        }
         self.lines
             .iter()
             .enumerate()
@@ -1484,12 +1394,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
     fn check_done(&mut self) {
         let global_empty = self.dd_heap.is_empty() && self.dead_heap.is_empty();
         let lines_empty = self.lines.iter().all(|l| !l.has_work());
-        let rungs_done = self.marginal_payoff.is_none() || self.all_rungs_exhausted();
         if global_empty
             && lines_empty
             && self.pending_alt_leads.is_empty()
             && self.deferred_spawns.is_empty()
-            && rungs_done
         {
             self.done = true;
         }
