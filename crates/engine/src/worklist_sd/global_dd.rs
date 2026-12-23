@@ -970,7 +970,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         } else {
             0
         };
-        let drill_wt: u8 = if self.lines.is_empty() && item.win_tier >= 2 && cur_npins >= 4 {
+        let drill_wt: u8 = if self.lines.is_empty() && item.win_tier >= 2 && cur_npins >= 3 {
             3
         } else {
             2
@@ -1070,18 +1070,19 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         }
                     }
                     if self.lines.is_empty() {
-                        // On a compact `1..=2`-pin region whose extreme, covering, and 1-card-flip
+                        // On a standalone 1-pin region whose extreme, covering, and 1-card-flip
                         // witnesses all won DD, run one full-budget certification pass before
-                        // splitting further so 500K-1.2M-node 1/2-pin seeds certify intact.
+                        // splitting further so 500K-1.2M-node 1-pin seeds certify intact; `>= 2`-pin
+                        // regions drill straight down and relax redundant pins via `unpin_seed` +
+                        // factor relaxation instead of stalling on false multi-pin disjunctions.
                         let esc_b = self
                             .cfg
                             .initial_dd_win_budget
-                            .max(self.cfg.initial_leaf_budget.saturating_mul(5));
+                            .max(self.cfg.initial_leaf_budget.saturating_mul(3));
                         if pre_b < esc_b {
                             let (spe, spw) =
                                 explicit_pins_relative_to_root(&st, &self.root, self.ctx);
-                            let sp_npins: u32 =
-                                spe.iter().chain(spw.iter()).map(|m| m.count_ones()).sum();
+                            let sp_npins = count_pins(&spe, &spw);
                             if sp_npins >= 1 && sp_npins <= 2 {
                                 self.push_global_item(item.win_tier, w, esc_b, st);
                                 return;

@@ -1145,7 +1145,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 self.try_fuse_same_lead_peer(allow_sub);
                 if let Some(bi) = self.best_line_idx() {
                     let l = &self.lines[bi];
-                    if l.steps_taken >= 6 || (l.steps_taken >= 3 && l.combo.states.len() >= 2) {
+                    if l.steps_taken >= 6
+                        || (l.steps_taken >= 3
+                            && (l.combo.states.len() >= 2 || !l.queued_2pins.is_empty()))
+                    {
                         let prev = l.lb();
                         self.try_resweep_line_active_pin(bi, false);
                         if self.lines[bi].lb().saturating_sub(prev).saturating_mul(32)

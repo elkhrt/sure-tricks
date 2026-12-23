@@ -331,10 +331,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     probe_b.saturating_mul(2).min(u64::MAX / 2),
                 ));
             } else if ok {
-                let b0 = self.solver.nodes();
                 self.spawn_line(seed_st, vec![c]);
-                probe_spent = probe_spent.saturating_add(self.solver.nodes().max(b0));
-                if self.lines.len() > pre_n && probe_spent >= alt_lead_b / 2 {
+                if self.lines.len() > pre_n {
                     return true;
                 }
             }

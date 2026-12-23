@@ -2,6 +2,43 @@
 
 use super::*;
 
+/// Blame-free suit-length failure recording (including isolated 1-of-4 deviation counting) once at
+/// least one shape has already won in the current Phase A or warm-harvest scan.
+#[inline]
+fn record_suit_len_fail(
+    sh: [u8; 4],
+    wins: &[[u16; 14]; 4],
+    fails: &mut [[u16; 14]; 4],
+    iso_fails: &mut [[u16; 14]; 4],
+    zero_win_cap: u16,
+    iso_fail_cap: u16,
+) {
+    let mut non_hot_cnt = 0u8;
+    let mut last_non_hot = 0usize;
+    for s in 0..4 {
+        if wins[s][sh[s] as usize] == 0 {
+            non_hot_cnt += 1;
+            last_non_hot = s;
+        }
+    }
+    if non_hot_cnt == 1 {
+        let li = sh[last_non_hot] as usize;
+        iso_fails[last_non_hot][li] = iso_fails[last_non_hot][li].saturating_add(1);
+    }
+    let mut cold_s = [false; 4];
+    for s in 0..4 {
+        let l = sh[s] as usize;
+        cold_s[s] =
+            wins[s][l] == 0 && (fails[s][l] >= zero_win_cap || iso_fails[s][l] >= iso_fail_cap);
+    }
+    for s in 0..4 {
+        if !(0..4).any(|s2| s2 != s && cold_s[s2]) {
+            let l = sh[s] as usize;
+            fails[s][l] = fails[s][l].saturating_add(1);
+        }
+    }
+}
+
 impl<'a> WorklistSymbolicSuitPlay<'a> {
     /// Bitmask of suits carrying a substantial (`>= lb / 64`) proven 1-pin state on `lines[li]`.
     pub(super) fn pinned_1pin_suit_mask(&self, li: usize) -> u8 {
@@ -547,7 +584,22 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         //   dampening: once a suit length `(s, len)` has failed `zero_win_cap` times with zero
         //   wins, redundant shapes carrying `(s, len)` (and no untested `(s2, len2)`) skip full
         //   search (still running the O(1) strict-hint pass) and defer to re-sweeps/warm.
-        let phase_a_fail_cap = budget.saturating_mul(4);
+        // Anytime Phase A failed-search budgets (all scale linearly to ∞ with `budget`; winning
+        // searches and O(1) strict-hint hits charge zero):
+        // - `phase_a_cold_cap` bounds mismatched hint scanning before any shape matches `hint_tt`
+        //   (handing off rapidly to joint warming or terminating dead hint-only probes).
+        // - `phase_a_fail_cap` opens wider once `any_pa_win` confirms `hint_tt` fits this family.
+        // - `zero_win_cap` / `iso_fail_cap` provide blame-free suit-length failure dampening.
+        let phase_a_fail_cap = if warm_if_miss {
+            budget.saturating_mul(3)
+        } else {
+            budget.saturating_mul(3) / 2
+        };
+        let phase_a_cold_cap = if warm_if_miss {
+            budget.saturating_mul(2)
+        } else {
+            (budget.saturating_mul(3)) / 4
+        };
         let zero_win_cap = 3u16.saturating_add((budget / 800_000).min(1_000) as u16);
         let iso_fail_cap = 1u16.saturating_add((budget / 1_200_000).min(1_000) as u16);
         let phase_a_b = if warm_if_miss && self.lines[idx].hint_overlay.is_empty() {
@@ -592,7 +644,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             //      DD pre-filter + hint-guided search in parallel, applying the exact same anytime
             //      `phase_a_fail_cap` and blame-free cold-suit-length dampening as sequential mode
             //      while propagating wave-1 hint discoveries into wave 2+ with zero clobbering.
-            let par_fail_cap = budget.saturating_mul(4);
             let mut pa_fail_nodes = 0u64;
             let mut any_pa_win = false;
             let mut sl_wins = [[0u16; 14]; 4];
@@ -669,7 +720,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         win_weight = win_weight.saturating_add(uncov);
                         continue;
                     }
-                    if phase_a_b > 0 && pa_fail_nodes >= par_fail_cap {
+                    let eff_pa_cap = if any_pa_win {
+                        phase_a_fail_cap
+                    } else {
+                        phase_a_cold_cap
+                    };
+                    if phase_a_b > 0 && pa_fail_nodes >= eff_pa_cap {
                         non_winners.push((n_fl, uncov, sh_st, probe));
                         continue;
                     }
@@ -819,7 +875,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     win_weight = win_weight.saturating_add(uncov);
                     continue;
                 }
-                if pa_fail_nodes >= phase_a_fail_cap {
+                let eff_pa_cap = if any_pa_win || phase_a_b == 0 {
+                    phase_a_fail_cap
+                } else {
+                    phase_a_cold_cap
+                };
+                if pa_fail_nodes >= eff_pa_cap {
                     non_winners.push((n_fl, uncov, sh_st, probe));
                     continue;
                 }
@@ -864,7 +925,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         pa_fail_nodes = pa_fail_nodes.saturating_add(dd_nodes / 2);
                     }
                 }
-                if phase_a_b == 0 || pa_fail_nodes >= phase_a_fail_cap {
+                if phase_a_b == 0 || pa_fail_nodes >= eff_pa_cap {
                     non_winners.push((n_fl, uncov, sh_st, probe));
                     continue;
                 }
@@ -894,34 +955,26 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     win_weight = win_weight.saturating_add(uncov);
                 } else {
                     pa_fail_nodes = pa_fail_nodes.saturating_add(used);
-                    // Isolated deviation: if 3 of 4 suits already have a winning shape at `sh[s2]`
-                    // and only 1 suit `s_iso` has `sl_wins == 0`, attribute an isolated miss to `s_iso`.
-                    let mut non_hot_cnt = 0u8;
-                    let mut last_non_hot = 0usize;
-                    for s in 0..4 {
-                        if sl_wins[s][sh[s] as usize] == 0 {
-                            non_hot_cnt += 1;
-                            last_non_hot = s;
-                        }
-                    }
-                    if any_pa_win && non_hot_cnt == 1 {
-                        let li = sh[last_non_hot] as usize;
-                        sl_iso_fails[last_non_hot][li] =
-                            sl_iso_fails[last_non_hot][li].saturating_add(1);
-                    }
-                    // Blame-free accounting: only attribute a failure to `(s, sh[s])` when no
-                    // other suit in `sh` is already cold.
-                    let mut cold_s = [false; 4];
-                    for s in 0..4 {
-                        let l = sh[s] as usize;
-                        cold_s[s] = sl_wins[s][l] == 0
-                            && (sl_fails[s][l] >= zero_win_cap
-                                || sl_iso_fails[s][l] >= iso_fail_cap);
-                    }
-                    for s in 0..4 {
-                        if !(0..4).any(|s2| s2 != s && cold_s[s2]) {
+                    if any_pa_win {
+                        record_suit_len_fail(
+                            sh,
+                            &sl_wins,
+                            &mut sl_fails,
+                            &mut sl_iso_fails,
+                            zero_win_cap,
+                            iso_fail_cap,
+                        );
+                    } else {
+                        let mut cold_s = [false; 4];
+                        for s in 0..4 {
                             let l = sh[s] as usize;
-                            sl_fails[s][l] = sl_fails[s][l].saturating_add(1);
+                            cold_s[s] = sl_wins[s][l] == 0 && sl_fails[s][l] >= zero_win_cap;
+                        }
+                        for s in 0..4 {
+                            if !(0..4).any(|s2| s2 != s && cold_s[s2]) {
+                                let l = sh[s] as usize;
+                                sl_fails[s][l] = sl_fails[s][l].saturating_add(1);
+                            }
                         }
                     }
                     non_winners.push((n_fl, uncov, sh_st, probe));
@@ -1195,11 +1248,19 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         Some(true) => {
                             found_new_warm = true;
                             warmed_this_pass = true;
-                            spent = spent.saturating_add((per_probe_b / 8).max(20_000));
+                            let warm_charge =
+                                warm_nodes.clamp((per_probe_b / 8).max(20_000), per_probe_b / 2);
                             winners.push(sh_st);
                             win_weight = win_weight.saturating_add(uncov_r);
                             // Immediately harvest ALL remaining shapes that now pass `hint_tt`!
+                            // `h_fail_nodes` uses the same anytime cold/hot cap and isolated
+                            // suit-length dampening as Phase A (O(1) strict-hint hits still run
+                            // unconditionally on every remaining shape) and feeds back into `spent`
+                            // so repeated single-shape micro-warms cannot blow `total_warm_b`.
                             let harvest_b = guided_a_b;
+                            let h_cold_cap = budget.saturating_mul(3) / 2;
+                            let h_hot_cap = budget.saturating_mul(3);
+                            let mut h_fail_total = 0u64;
                             let tail = &remaining[..];
                             #[cfg(not(target_arch = "wasm32"))]
                             let harvest_par =
@@ -1208,10 +1269,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             let harvest_par = false;
                             #[cfg(not(target_arch = "wasm32"))]
                             if harvest_par {
-                                let h_fail_cap = budget.saturating_mul(4);
                                 let mut h_fail_nodes = 0u64;
+                                let mut h_any_sib_win = false;
                                 let mut hl_wins = [[0u16; 14]; 4];
                                 let mut hl_fails = [[0u16; 14]; 4];
+                                let mut hl_iso_fails = [[0u16; 14]; 4];
                                 if let Some(wsi) = sh_st.valid_shapes.iter_ones().next() {
                                     let wsh = self.ctx.shapes[wsi];
                                     for s in 0..4 {
@@ -1267,6 +1329,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                             .0
                                         };
                                         if h_strict_ok {
+                                            h_any_sib_win = true;
                                             for s in 0..4 {
                                                 hl_wins[s][rsh[s] as usize] =
                                                     hl_wins[s][rsh[s] as usize].saturating_add(1);
@@ -1275,15 +1338,19 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                             win_weight = win_weight.saturating_add(rem_item.1);
                                             continue;
                                         }
-                                        let h_untested = (0..4).any(|s| {
-                                            let l = rsh[s] as usize;
-                                            hl_wins[s][l] == 0 && hl_fails[s][l] == 0
-                                        });
+                                        let h_untested = !h_any_sib_win
+                                            && (0..4).any(|s| {
+                                                let l = rsh[s] as usize;
+                                                hl_wins[s][l] == 0 && hl_fails[s][l] == 0
+                                            });
                                         let h_cold = (0..4).any(|s| {
                                             let l = rsh[s] as usize;
-                                            hl_wins[s][l] == 0 && hl_fails[s][l] >= zero_win_cap
+                                            hl_wins[s][l] == 0
+                                                && (hl_fails[s][l] >= zero_win_cap
+                                                    || hl_iso_fails[s][l] >= iso_fail_cap)
                                         });
-                                        if h_fail_nodes >= h_fail_cap || (h_cold && !h_untested) {
+                                        let h_cap = if h_any_sib_win { h_hot_cap } else { h_cold_cap };
+                                        if h_fail_nodes >= h_cap || (h_cold && !h_untested) {
                                             next_remaining.push(rem_item);
                                             continue;
                                         }
@@ -1311,6 +1378,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                         let rsh = self.ctx.shapes[rsi];
                                         match res_i {
                                             Ok(()) => {
+                                                h_any_sib_win = true;
                                                 for s in 0..4 {
                                                     hl_wins[s][rsh[s] as usize] =
                                                         hl_wins[s][rsh[s] as usize]
@@ -1321,30 +1389,27 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                             }
                                             Err(h_used) => {
                                                 h_fail_nodes = h_fail_nodes.saturating_add(h_used);
-                                                for s in 0..4 {
-                                                    let other_cold = (0..4).any(|s2| {
-                                                        s2 != s && {
-                                                            let l2 = rsh[s2] as usize;
-                                                            hl_wins[s2][l2] == 0
-                                                                && hl_fails[s2][l2] >= zero_win_cap
-                                                        }
-                                                    });
-                                                    if !other_cold {
-                                                        let l = rsh[s] as usize;
-                                                        hl_fails[s][l] =
-                                                            hl_fails[s][l].saturating_add(1);
-                                                    }
-                                                }
+                                                record_suit_len_fail(
+                                                    rsh,
+                                                    &hl_wins,
+                                                    &mut hl_fails,
+                                                    &mut hl_iso_fails,
+                                                    zero_win_cap,
+                                                    iso_fail_cap,
+                                                );
                                                 next_remaining.push(rem_item);
                                             }
                                         }
                                     }
                                 }
+                                h_fail_total = h_fail_nodes;
                             }
                             if !harvest_par {
                                 let mut h_fail_nodes = 0u64;
+                                let mut h_any_sib_win = false;
                                 let mut hl_wins = [[0u16; 14]; 4];
                                 let mut hl_fails = [[0u16; 14]; 4];
+                                let mut hl_iso_fails = [[0u16; 14]; 4];
                                 if let Some(wsi) = sh_st.valid_shapes.iter_ones().next() {
                                     let wsh = self.ctx.shapes[wsi];
                                     for s in 0..4 {
@@ -1364,6 +1429,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                     )
                                     .0
                                     {
+                                        h_any_sib_win = true;
                                         for s in 0..4 {
                                             hl_wins[s][rsh[s] as usize] =
                                                 hl_wins[s][rsh[s] as usize].saturating_add(1);
@@ -1372,15 +1438,19 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                         win_weight = win_weight.saturating_add(rem_item.1);
                                         continue;
                                     }
-                                    let h_untested = (0..4).any(|s| {
-                                        let l = rsh[s] as usize;
-                                        hl_wins[s][l] == 0 && hl_fails[s][l] == 0
-                                    });
+                                    let h_untested = !h_any_sib_win
+                                        && (0..4).any(|s| {
+                                            let l = rsh[s] as usize;
+                                            hl_wins[s][l] == 0 && hl_fails[s][l] == 0
+                                        });
                                     let h_cold = (0..4).any(|s| {
                                         let l = rsh[s] as usize;
-                                        hl_wins[s][l] == 0 && hl_fails[s][l] >= zero_win_cap
+                                        hl_wins[s][l] == 0
+                                            && (hl_fails[s][l] >= zero_win_cap
+                                                || hl_iso_fails[s][l] >= iso_fail_cap)
                                     });
-                                    if h_fail_nodes >= phase_a_fail_cap || (h_cold && !h_untested) {
+                                    let h_cap = if h_any_sib_win { h_hot_cap } else { h_cold_cap };
+                                    if h_fail_nodes >= h_cap || (h_cold && !h_untested) {
                                         next_remaining.push(rem_item);
                                         continue;
                                     }
@@ -1394,6 +1464,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                     let h_used = self.solver.nodes();
                                     self.solver.finish_hint_tx(h_tx, h_ok);
                                     if h_ok {
+                                        h_any_sib_win = true;
                                         for s in 0..4 {
                                             hl_wins[s][rsh[s] as usize] =
                                                 hl_wins[s][rsh[s] as usize].saturating_add(1);
@@ -1402,23 +1473,22 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                         win_weight = win_weight.saturating_add(rem_item.1);
                                     } else {
                                         h_fail_nodes = h_fail_nodes.saturating_add(h_used);
-                                        for s in 0..4 {
-                                            let other_cold = (0..4).any(|s2| {
-                                                s2 != s && {
-                                                    let l2 = rsh[s2] as usize;
-                                                    hl_wins[s2][l2] == 0
-                                                        && hl_fails[s2][l2] >= zero_win_cap
-                                                }
-                                            });
-                                            if !other_cold {
-                                                let l = rsh[s] as usize;
-                                                hl_fails[s][l] = hl_fails[s][l].saturating_add(1);
-                                            }
-                                        }
+                                        record_suit_len_fail(
+                                            rsh,
+                                            &hl_wins,
+                                            &mut hl_fails,
+                                            &mut hl_iso_fails,
+                                            zero_win_cap,
+                                            iso_fail_cap,
+                                        );
                                         next_remaining.push(rem_item);
                                     }
                                 }
+                                h_fail_total = h_fail_nodes;
                             }
+                            spent = spent.saturating_add(
+                                warm_charge.saturating_add(h_fail_total / 4),
+                            );
                             break;
                         }
                         Some(false) => {
@@ -2262,6 +2332,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             let run_pivots =
                 is_fresh_2pin_spawn || merged_w.saturating_mul(4) >= pre_merge_lb.max(1);
             self.enqueue_2pin_completion_and_pivots(idx, first_lead, pe, pw, budget, run_pivots);
+        } else if swept_n_pins >= 3
+            && self.lines[idx].steps_taken == 0
+            && self.lines[idx].forbidden.is_empty()
+            && self.lines[idx].combo.states.iter().all(|s| {
+                let (spe, spw) = explicit_pins_relative_to_root(s, &self.root, self.ctx);
+                (0..4).all(|k| (spe[k] & pe[k]) == pe[k] && (spw[k] & pw[k]) == pw[k])
+            })
+        {
+            self.enqueue_1pin_factor_relaxations_and_pivots(idx, first_lead, pe, pw, budget);
         }
         // Whenever a 1-pin merges substantial new weight (`>= pre_lb / 64`), bump its recorded
         // `swept_pins` version slightly above any stale cross-suit conjunction `A ∧ B` that was
@@ -2342,16 +2421,19 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             if swept_n_pins == 1 && is_root_1pin_spawn && self.lines[idx].combo.states.len() <= 2 {
                 let pin_suit = (0..4).find(|&s| (pe[s] | pw[s]) != 0).unwrap_or(0);
                 for _ in 0..4 {
-                    // Prefer same-suit 2-pin completions (e.g. `♥J9(W)` + `♥J9(E)` under `♥J`)
-                    // before cross-suit 2-pins while the root suit's strategy hints are hot.
+                    // Sweep same-suit 2-pin completions (e.g. `♥J9(W)` + `♥J9(E)` under `♥J`)
+                    // immediately while the root suit's strategy hints are hot; cross-suit 2-pins
+                    // remain in `queued_2pins` for crisp promotion after primary 1-pins.
                     let top2 = self.lines[idx]
                         .queued_2pins
                         .iter()
-                        .filter(|(p, &w2)| !self.lines[idx].swept_pins.contains_key(*p) && w2 > 0)
-                        .max_by_key(|&(&(qpe, qpw), &w2)| {
-                            let same_suit = (qpe[pin_suit] | qpw[pin_suit]).count_ones() == 2;
-                            (same_suit, w2)
+                        .filter(|&(&(qpe, qpw), &w2)| {
+                            !self.lines[idx].swept_pins.contains_key(&(qpe, qpw))
+                                && w2 > 0
+                                && count_pins(&qpe, &qpw) == 2
+                                && (qpe[pin_suit] | qpw[pin_suit]).count_ones() == 2
                         })
+                        .max_by_key(|&(_, &w2)| w2)
                         .map(|(&p, _)| p);
                     let Some((pe2, pw2)) = top2 else {
                         break;
@@ -2649,13 +2731,56 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
             enqueue(self, ce, cw);
         }
-        if !run_pivots {
-            return;
+        if run_pivots {
+            self.enqueue_1pin_factor_relaxations_and_pivots(idx, first_lead, pe, pw, budget);
         }
+    }
+
+    /// For each contiguous-run-top explicit 1-pin factor `x` of a `>= 2`-pin state `(pe, pw)`,
+    /// tests `x` on its heaviest uncovered shape (~0.5ms concrete DD):
+    /// - If every extreme and strength-2 covering witness wins DD, enqueues standalone 1-pin `x`
+    ///   for top-priority promotion (e.g. `W:♣Q` on `3-3` after spawning on `W:♣QJ` `4-2`).
+    /// - If mixed, enqueues every causal 2-pin refinement `x ∧ z` (both 2-pin subset relaxations
+    ///   of `>= 3`-pin bootstrap seeds and sibling "any 2 of N" conjunctions).
+    fn enqueue_1pin_factor_relaxations_and_pivots(
+        &mut self,
+        idx: usize,
+        first_lead: Option<Card>,
+        pe: [u16; 4],
+        pw: [u16; 4],
+        budget: u64,
+    ) {
+        let live_shapes = self.root.valid_shapes.and_not(self.dead_shapes);
+        let enqueue = |this: &mut Self, ce: [u16; 4], cw: [u16; 4]| {
+            if (ce, cw) == (pe, pw) || this.lines[idx].swept_pins.contains_key(&(ce, cw)) {
+                return;
+            }
+            let w2 = build_state_with_explicit_pins(&this.root, self.ctx, live_shapes, &ce, &cw)
+                .map_or(0, |st2| {
+                    uncovered_weight_vs_combo(&this.root, self.ctx, &st2, &this.lines[idx].combo)
+                });
+            if w2 > 0 {
+                let e = this.lines[idx].queued_2pins.entry((ce, cw)).or_insert(0);
+                *e = (*e).max(w2);
+            }
+        };
+        let mut factors: Vec<(u8, usize, u16, bool)> = Vec::new();
+        for s in 0..4 {
+            for (is_e, mask) in [(true, pe[s]), (false, pw[s])] {
+                let mut m = self.root.run_top_mask(s, mask);
+                while m != 0 {
+                    let r = 15 - m.leading_zeros() as u8;
+                    let b = 1u16 << r;
+                    m ^= b;
+                    factors.push((self.root.higher_live_count(s, r), s, b, is_e));
+                }
+            }
+        }
+        factors.sort_unstable_by_key(|&(hl, s, _, is_e)| (hl, s, !is_e));
         let pivot_dd_b = (budget / 12).max(60_000);
-        for &(sk, bk) in &bits {
+        for &(_, sk, bk, is_e) in &factors {
             let (mut fpe, mut fpw) = ([0u16; 4], [0u16; 4]);
-            if (pe[sk] & bk) != 0 {
+            if is_e {
                 fpe[sk] = bk;
             } else {
                 fpw[sk] = bk;
@@ -2741,6 +2866,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 ) {
                     enqueue(self, p2e, p2w);
                 }
+            } else if !f_wins.is_empty() {
+                enqueue(self, fpe, fpw);
             }
         }
     }
