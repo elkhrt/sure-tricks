@@ -339,6 +339,15 @@ struct CandidateLine {
     /// Per-line strategy hint overlay: preserves this line's own proven Trick 2–12 hints across
     /// interleaved steps of other lines without wiping shared endgame hints in `solver.hint_tt`.
     hint_overlay: FastHashMap<u64, Card>,
+    /// Strictly disjoint undertrick-only hint extension (`dom(undertrick_hint_overlay)` disjoint
+    /// from `dom(hint_overlay)`, populated only when `marginal_payoff.is_some()` and `k < target`):
+    /// certifies `< target` rungs under the single joint public strategy
+    /// `hint_overlay ⊔ undertrick_hint_overlay` without ever polluting primary `target` searches.
+    undertrick_hint_overlay: FastHashMap<u64, Card>,
+    /// True once every public key reachable on `combo` (including single-state quick-trick cashouts
+    /// outside `public_hull_quick_tricks_makes`) is explicitly present in `dom(hint_overlay)`,
+    /// ensuring disjoint `undertrick_hint_overlay` writes are unreachable on `combo`.
+    combo_hints_closed: bool,
     /// Monotonic cache of `(public_path_after_first_lead, move)` proven non-viable for this
     /// line's covered set `C` (used by anytime Lazy Viable-Move Pruning `V_C`).
     vc_pruned_moves: FastHashSet<(Vec<Card>, Card)>,
@@ -1228,9 +1237,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         i != bi
                             && l.has_work()
                             && (l.steps_taken >= 1 || !l.forbidden.is_empty())
-                            && l.lb().saturating_mul(20) >= best_lb.saturating_mul(17)
+                            && l.lb().saturating_mul(4) >= best_lb.saturating_mul(3)
                     })
-                    .max_by_key(|&(_, l)| l.lb())
+                    .max_by_key(|&(_, l)| {
+                        (l.lb() / (l.swept_pins.len() as u128 + 1), l.lb())
+                    })
                     .map(|(i, _)| i);
                 if let Some(ci) = near_ci {
                     let prev = self.lines[ci].lb();

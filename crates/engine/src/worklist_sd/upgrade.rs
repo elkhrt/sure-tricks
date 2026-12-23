@@ -20,10 +20,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         sweep_after: Option<([u16; 4], [u16; 4])>,
     ) {
         self.lines[idx].combo = new_combo;
+        self.lines[idx].combo_hints_closed = false;
         self.lines[idx].rung_states = reconciled_rungs;
         self.lines[idx].vc_pruned_moves.clear();
         self.solver
             .drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
+        Self::prune_collided_undertrick_hints(&mut self.lines[idx]);
+        if self.marginal_payoff.is_some() && !self.lines[idx].undertrick_hint_overlay.is_empty() {
+            if !self.close_combo_hints_against_undertricks(idx, warm_b).0 {
+                self.lines[idx].undertrick_hint_overlay.clear();
+            }
+        }
         for st in absorbed_from_pending {
             self.lines[idx].subtract_from_pending(&self.root, self.ctx, st);
         }

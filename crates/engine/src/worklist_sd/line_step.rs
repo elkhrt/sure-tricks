@@ -147,11 +147,59 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         let mut merged_overlay = self.lines[ai].hint_overlay.clone();
                         self.solver.drain_hint_writes_into(&mut merged_overlay);
                         let prev_lb = self.lines[ai].lb();
-                        let saved_overlay = std::mem::replace(&mut self.lines[ai].hint_overlay, merged_overlay);
+                        let prev_payoff = self
+                            .marginal_payoff
+                            .is_some()
+                            .then(|| self.line_lb_payoff(&self.lines[ai]));
+                        let saved_combo = self
+                            .marginal_payoff
+                            .is_some()
+                            .then(|| self.lines[ai].combo.clone());
+                        let saved_rungs = self
+                            .marginal_payoff
+                            .is_some()
+                            .then(|| self.lines[ai].rung_states.clone());
+                        let saved_under = self
+                            .marginal_payoff
+                            .is_some()
+                            .then(|| self.lines[ai].undertrick_hint_overlay.clone());
+                        let saved_overlay =
+                            std::mem::replace(&mut self.lines[ai].hint_overlay, merged_overlay);
                         self.sweep_pin_with_hints(ai, b_pe, b_pw, fuse_b, true, false, true);
                         if self.lines[ai].lb() == prev_lb {
                             // Restore old overlay if fusion didn't grow `ai`.
                             self.lines[ai].hint_overlay = saved_overlay;
+                        } else if let Some(old_p) = prev_payoff {
+                            // `merged_overlay` may have overwritten existing `hint_overlay` keys,
+                            // so strictly re-verify all secondary rungs and enforce monotonicity.
+                            self.reconcile_line_rungs(ai, true);
+                            if self.line_lb_payoff(&self.lines[ai]) + 1e-12 < old_p {
+                                self.lines[ai].hint_overlay = saved_overlay;
+                                if let Some(sc) = saved_combo {
+                                    let old_new =
+                                        std::mem::replace(&mut self.lines[ai].combo, sc);
+                                    let ret_b = self.cfg.initial_leaf_budget.max(300_000);
+                                    for ost in &old_new.states {
+                                        for rst in subtract_combo_from_state(
+                                            &self.root,
+                                            self.ctx,
+                                            ost,
+                                            &self.lines[ai].combo,
+                                        ) {
+                                            let rw = count_layouts(&rst, self.ctx);
+                                            if rw > 0 {
+                                                self.lines[ai].push_item(1, rw, ret_b, rst);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(sr) = saved_rungs {
+                                    self.lines[ai].rung_states = sr;
+                                }
+                                if let Some(su) = saved_under {
+                                    self.lines[ai].undertrick_hint_overlay = su;
+                                }
+                            }
                         }
                         break;
                     }
@@ -346,8 +394,22 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         probe_spent >= alt_lead_b
     }
 
-    /// Returns `true` when `deferred_spawns` holds an immediately spawnable `<= 1`-pin strategic
-    /// branch off a matured contending line (`steps_taken >= 2 || !has_work()`).
+    /// Maximum explicit-pin count treated as a primary strategic conflict fork off `src`: `1` in
+    /// general, or `2` on low-coverage (`best_lb < 1/16`) deals where `src` itself carries only
+    /// `>= 2`-pin states (so a heavier 2-pin conjunction is the primary strategic alternative).
+    #[inline]
+    fn primary_conflict_pin_cap(&self, src: &CandidateLine, best_lb: u128) -> u32 {
+        let pure_2pin_src = best_lb.saturating_mul(16) < self.total_layouts
+            && !src.combo.states.is_empty()
+            && src.combo.states.iter().all(|st| {
+                let (spe, spw) = explicit_pins_relative_to_root(st, &self.root, self.ctx);
+                count_pins(&spe, &spw) >= 2
+            });
+        if pure_2pin_src { 2 } else { 1 }
+    }
+
+    /// Returns `true` when `deferred_spawns` holds an immediately spawnable primary strategic
+    /// branch off a matured contending line.
     pub(super) fn has_ready_primary_conflict_spawn(
         &self,
         best_idx: Option<usize>,
@@ -372,7 +434,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
             let (pe, pw) = explicit_pins_relative_to_root(&seed_st, &self.root, self.ctx);
             let np: u32 = pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum();
-            np <= 1
+            np <= self.primary_conflict_pin_cap(src, best_lb)
         })
     }
 
@@ -406,15 +468,19 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         if !contending && any_contending_work {
                             return None;
                         }
+                        let src_l = src?;
+                        let primary_cap = self.primary_conflict_pin_cap(src_l, best_lb);
+                        let eff_mp = mp.max(primary_cap);
                         let (pe, pw) = explicit_pins_relative_to_root(seed_st, &self.root, self.ctx);
                         let np: u32 = pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum();
-                        let min_steps = if np <= 1 && self.pending_alt_leads.is_empty() {
-                            1
-                        } else {
-                            2
-                        };
-                        if np > mp
-                            || !src.is_some_and(|l| l.steps_taken >= min_steps || !l.has_work())
+                        let min_steps =
+                            if np <= primary_cap && self.pending_alt_leads.is_empty() {
+                                1
+                            } else {
+                                2
+                            };
+                        if np > eff_mp
+                            || !(src_l.steps_taken >= min_steps || !src_l.has_work())
                         {
                             return None;
                         }
@@ -1071,6 +1137,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             dead_steps: 0,
             seq: 0,
             hint_overlay: FastHashMap::default(),
+            undertrick_hint_overlay: FastHashMap::default(),
+            combo_hints_closed: false,
             vc_pruned_moves: FastHashSet::default(),
             has_vc_unmergeable: false,
             core_synth_fail_budget: 0,
@@ -1130,8 +1198,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // side-suit shortcuts and certifies dozens of shapes in one PartitionTT pass (~0.5s vs 8s).
         let mut chunked_spawn_ok = false;
         let seed_w = count_layouts(&clean_seed, self.ctx);
+        let low_cov_2pin =
+            seed_npins == 2 && self.best_layouts().saturating_mul(16) < self.total_layouts;
         if conflict_parent.is_some()
-            && seed_npins == 1
+            && (seed_npins == 1 || low_cov_2pin)
             && seed_w > 1
             && seed_w.saturating_mul(256) >= self.total_layouts
             && self.lines[idx].lb() <= seed_w.saturating_mul(4)
@@ -1160,6 +1230,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             explicit_pins_relative_to_root(s, &self.root, self.ctx) == (ope, opw)
                         })
                     });
+                    if seed_npins == 1 {
+                        self.enqueue_1pin_refinements_after_chunked_spawn(
+                            idx, first_lead, pe, pw, sweep_b,
+                        );
+                    } else if seed_npins == 2 {
+                        self.enqueue_2pin_completion_and_pivots(
+                            idx, first_lead, pe, pw, sweep_b, true,
+                        );
+                    }
                     chunked_spawn_ok = true;
                 } else {
                     self.solver.finish_hint_tx(sp_tx, false);
@@ -1179,12 +1258,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 false,
                 warm_seed_sweep,
             );
-            // Primary 1-pin single-shape shortcut escape: if a newly spawned primary 1-pin line
-            // remained trapped on `<= 2` shapes after its initial sweep (e.g. its seed shape took
-            // a side-suit 3-3 shortcut that fails on every other break while the pin itself wins
-            // across dozens of shapes), synthesize the multi-shape core jointly in one native `State`.
+            // Primary 1-pin (or low-coverage 2-pin) single-shape shortcut escape: if a newly
+            // spawned line remained trapped on `<= 2` shapes after its initial sweep (e.g. its
+            // seed shape took a side-suit shortcut that fails on every other break while the pin
+            // itself wins across dozens of shapes), synthesize the multi-shape core jointly.
+            let esc_2pin =
+                seed_npins == 2 && self.best_layouts().saturating_mul(16) < self.total_layouts;
             if conflict_parent.is_none()
-                && seed_npins == 1
+                && (seed_npins == 1 || esc_2pin)
                 && seed_w > 1
                 && seed_w.saturating_mul(256) >= self.total_layouts
                 && !self.lines[idx].has_vc_unmergeable
@@ -1210,6 +1291,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     sp_tx,
                 ) {
                     self.lines[idx].swept_pins.insert((pe, pw), esc_b);
+                    if seed_npins == 1 {
+                        self.enqueue_1pin_refinements_after_chunked_spawn(
+                            idx, first_lead, pe, pw, esc_b,
+                        );
+                    } else if seed_npins == 2 {
+                        self.enqueue_2pin_completion_and_pivots(
+                            idx, first_lead, pe, pw, esc_b, true,
+                        );
+                    }
                 } else {
                     self.solver.finish_hint_tx(sp_tx, false);
                     self.lines[idx].hint_overlay = saved_overlay;
@@ -1948,13 +2038,32 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             trial_after.push(r_after);
             let trial_after = compress_states_by_pins(&root_after, self.ctx, &trial_after);
 
-            if can_make_union_following_hints(
+            let hint_tx = self.solver.begin_hint_tx();
+            let mut fast_hint_ok = can_make_union_following_hints(
                 &trial_after,
                 self.ctx,
                 self.target,
                 &mut self.solver,
                 item.budget,
-            ) {
+            );
+            if fast_hint_ok
+                && self.marginal_payoff.is_some()
+                && !self.lines[idx].undertrick_hint_overlay.is_empty()
+            {
+                let mut test_combo = self.lines[idx].combo.clone();
+                insert_merged_state_into_combo(
+                    &self.root,
+                    self.ctx,
+                    self.total_layouts,
+                    &mut test_combo,
+                    r_st,
+                );
+                if self.preview_upgrade_rungs_monotonic(idx, &test_combo).is_none() {
+                    fast_hint_ok = false;
+                }
+            }
+            self.solver.finish_hint_tx(hint_tx, fast_hint_ok);
+            if fast_hint_ok {
                 let gen_st = generalize_merged_state(
                     &self.root,
                     &root_after,
@@ -2185,7 +2294,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     item.budget,
                 )
             };
-            if union_res == Some(true) && used_full_union && self.marginal_payoff.is_some() {
+            if union_res == Some(true)
+                && self.marginal_payoff.is_some()
+                && (used_full_union || !self.lines[idx].undertrick_hint_overlay.is_empty())
+            {
                 let mut test_combo = self.lines[idx].combo.clone();
                 insert_merged_state_into_combo(
                     &self.root,

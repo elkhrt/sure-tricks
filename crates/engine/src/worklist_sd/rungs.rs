@@ -344,6 +344,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 dead_steps: 0,
                 seq: 0,
                 hint_overlay: FastHashMap::default(),
+                undertrick_hint_overlay: FastHashMap::default(),
+                combo_hints_closed: true,
                 vc_pruned_moves: FastHashSet::default(),
                 has_vc_unmergeable: false,
                 core_synth_fail_budget: 0,
@@ -469,19 +471,116 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         Some((east_c, west_c))
     }
 
-    /// Reconciles `lines[idx].rung_states` after `lines[idx].combo` grows.
+    /// Removes any `undertrick_hint_overlay` keys that now belong to `hint_overlay` (maintaining
+    /// `dom(undertrick_hint_overlay) ∩ dom(hint_overlay) = ∅`), returning `true` iff any removed
+    /// key mapped to a different card than `hint_overlay`.
+    pub(super) fn prune_collided_undertrick_hints(line: &mut CandidateLine) -> bool {
+        if line.undertrick_hint_overlay.is_empty() {
+            return false;
+        }
+        let mut conflicted = false;
+        let primary = &line.hint_overlay;
+        line.undertrick_hint_overlay.retain(|k, u_card| {
+            if let Some(p_card) = primary.get(k) {
+                if p_card != u_card {
+                    conflicted = true;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        conflicted
+    }
+
+    /// Ensures every public key consulted by `lines[idx].combo` over `root_eff.valid_shapes`
+    /// (including single-state quick-trick cashout continuations outside
+    /// `public_hull_quick_tricks_makes`) sits explicitly in `dom(hint_overlay)`, then prunes any
+    /// collided `undertrick_hint_overlay` keys. Returns `(closed, had_conflict)`.
+    pub(super) fn close_combo_hints_against_undertricks(
+        &mut self,
+        idx: usize,
+        budget: u64,
+    ) -> (bool, bool) {
+        if self.lines[idx].combo_hints_closed || self.lines[idx].combo.states.is_empty() {
+            self.lines[idx].combo_hints_closed = true;
+            return (true, false);
+        }
+        let first_lead = self.lines[idx].root_lead;
+        let Some(root_eff) = apply_root_lead(&self.root, self.ctx, first_lead) else {
+            return (false, false);
+        };
+        let combo_after: Vec<State> = self.lines[idx]
+            .combo
+            .states
+            .iter()
+            .filter_map(|s| apply_root_lead(s, self.ctx, first_lead))
+            .collect();
+        if combo_after.len() != self.lines[idx].combo.states.len() {
+            return (false, false);
+        }
+        self.solver.clear_hint_tt();
+        self.solver
+            .apply_hint_overlay(&self.lines[idx].hint_overlay);
+        let close_b = budget.saturating_mul(2).max(65_536);
+        let mut c_locked = LockedHintSet::new();
+        let c_tx = self.solver.begin_hint_tx();
+        let (ok_c, _) = extend_strict_hints_with_hull(
+            &combo_after,
+            root_eff.valid_shapes,
+            &mut c_locked,
+            self.ctx,
+            self.target,
+            &mut self.solver,
+            close_b,
+            budget.max(32_768),
+            0,
+        );
+        if ok_c {
+            self.solver.finish_hint_tx(c_tx, true);
+            self.solver
+                .drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
+            let conflicted = Self::prune_collided_undertrick_hints(&mut self.lines[idx]);
+            self.lines[idx].combo_hints_closed = true;
+            (true, conflicted)
+        } else {
+            self.solver.finish_hint_tx(c_tx, false);
+            (false, false)
+        }
+    }
+
+    /// Reconciles `lines[idx].rung_states` after `lines[idx].combo` (or `hint_overlay`) changes.
     ///
-    /// - When `reverify_all` is `false` (additive `hint_overlay` growth), subtracts `combo` from
-    ///   every `k < target` `delta_k` so `C_T ∩ delta_k = ∅` remains exact.
-    /// - When `reverify_all` is `true` (strategy rewrite), clears `solver.hints`, applies
-    ///   `lines[idx].hint_overlay`, and strictly re-verifies every rung state via
-    ///   `can_make_union_strict_hints_with_hull` before subtracting/intersecting with `combo`.
+    /// - Enforces strict disjointness `dom(undertrick_hint_overlay) ∩ dom(hint_overlay) = ∅`.
+    /// - When `reverify_all` is `false` and no `undertrick_hint_overlay` key collided with a
+    ///   different card, subtracts `combo` from every `k < target` `delta_k` (`C_T ∩ delta_k = ∅`).
+    /// - When `reverify_all` is `true` (or an undertrick key collided), strictly re-verifies
+    ///   affected rungs under `hint_overlay` (for `k > target`) and
+    ///   `hint_overlay ⊔ undertrick_hint_overlay` (for `k < target`) via
+    ///   `can_make_union_strict_hints_with_hull`.
     pub(super) fn reconcile_line_rungs(&mut self, idx: usize, reverify_all: bool) {
         if self.marginal_payoff.is_none() {
             return;
         }
-        // `combo` grew or changed, so overtrick rungs may have fresh candidates.
-        self.lines[idx].rung_exhausted.retain(|&k| k < self.target);
+        self.lines[idx].combo_hints_closed = false;
+        let mut undertrick_conflict = Self::prune_collided_undertrick_hints(&mut self.lines[idx]);
+        if !self.lines[idx].undertrick_hint_overlay.is_empty() {
+            let (closed, close_conflict) =
+                self.close_combo_hints_against_undertricks(idx, 131_072);
+            undertrick_conflict |= close_conflict;
+            if !closed {
+                // Conservatively purge any `undertrick_hint_overlay` keys that couldn't yet be
+                // proven unreachable on `combo` so `hint_overlay ⊔ undertrick_hint_overlay` stays
+                // 100% sound on `combo` at every intermediate step.
+                self.lines[idx].undertrick_hint_overlay.clear();
+                undertrick_conflict = true;
+            }
+        }
+        if reverify_all || undertrick_conflict {
+            self.lines[idx].rung_exhausted.clear();
+        } else {
+            self.lines[idx].rung_exhausted.retain(|&k| k < self.target);
+        }
         if self.lines[idx].rung_states.is_empty() {
             return;
         }
@@ -490,7 +589,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             self.lines[idx].rung_states.clear();
             return;
         };
-        if reverify_all {
+        let reverify_under = reverify_all || undertrick_conflict;
+        if reverify_under {
             self.solver.clear_hint_tt();
             self.solver
                 .apply_hint_overlay(&self.lines[idx].hint_overlay);
@@ -499,10 +599,24 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let old_rungs = std::mem::take(&mut self.lines[idx].rung_states);
         let mut new_rungs = Vec::with_capacity(old_rungs.len());
         for (k, states, _) in old_rungs {
+            let need_verify = if k < self.target {
+                reverify_under
+            } else {
+                reverify_all
+            };
+            let u_tx = (need_verify
+                && k < self.target
+                && !self.lines[idx].undertrick_hint_overlay.is_empty())
+            .then(|| {
+                let tx = self.solver.begin_hint_tx();
+                self.solver
+                    .apply_hint_overlay_if_empty(&self.lines[idx].undertrick_hint_overlay);
+                tx
+            });
             let mut kept = Vec::new();
             let mut kept_w = 0u128;
             for st in states {
-                if reverify_all {
+                if need_verify {
                     let Some(probe) = apply_root_lead(&st, self.ctx, first_lead) else {
                         continue;
                     };
@@ -528,43 +642,42 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         Some(&combo),
                         st,
                     );
-                } else {
-                    // For `k > target`, keep only the intersection with `combo` (subtracting
-                    // `root \ combo` is equivalent to keeping only pieces inside `combo`).
-                    if reverify_all {
-                        let outside = subtract_combo_from_state(&self.root, self.ctx, &st, &combo);
-                        let mut inside = vec![st];
-                        for o in &outside {
-                            let mut nxt = Vec::new();
-                            for p in inside {
-                                nxt.extend(subtract_state_from_region(&self.root, self.ctx, &p, o));
-                            }
-                            inside = nxt;
-                            if inside.is_empty() {
-                                break;
-                            }
-                        }
+                } else if reverify_all {
+                    let outside = subtract_combo_from_state(&self.root, self.ctx, &st, &combo);
+                    let mut inside = vec![st];
+                    for o in &outside {
+                        let mut nxt = Vec::new();
                         for p in inside {
-                            insert_disjoint_into_rung(
-                                &self.root,
-                                self.ctx,
-                                &mut kept,
-                                &mut kept_w,
-                                None,
-                                p,
-                            );
+                            nxt.extend(subtract_state_from_region(&self.root, self.ctx, &p, o));
                         }
-                    } else {
+                        inside = nxt;
+                        if inside.is_empty() {
+                            break;
+                        }
+                    }
+                    for p in inside {
                         insert_disjoint_into_rung(
                             &self.root,
                             self.ctx,
                             &mut kept,
                             &mut kept_w,
                             None,
-                            st,
+                            p,
                         );
                     }
+                } else {
+                    insert_disjoint_into_rung(
+                        &self.root,
+                        self.ctx,
+                        &mut kept,
+                        &mut kept_w,
+                        None,
+                        st,
+                    );
                 }
+            }
+            if let Some(tx) = u_tx {
+                self.solver.finish_hint_tx(tx, false);
             }
             if !kept.is_empty() {
                 new_rungs.push((k, kept, kept_w));
@@ -574,20 +687,21 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
     }
 
     /// Previews reconciled `rung_states` against the candidate upgraded hints currently live in
-    /// `self.solver` (before committing an upgrade `hint_tx`). Returns `None` if committing
-    /// `new_combo` would strictly decrease `lb_eimp`, ensuring 100% monotone `LB_EIMP`!
+    /// `self.solver` (plus non-colliding `undertrick_hint_overlay` entries on `k < target` rungs,
+    /// rolled back cleanly before returning). Returns `None` if committing `new_combo` would
+    /// strictly decrease `lb_eimp`, ensuring 100% monotone `LB_EIMP`!
     pub(super) fn preview_upgrade_rungs_monotonic(
-        &self,
+        &mut self,
         idx: usize,
         new_combo: &SingleDummyCombination,
     ) -> Option<Vec<(u8, Vec<State>, u128)>> {
-        let Some(ref m) = self.marginal_payoff else {
+        let Some(m) = self.marginal_payoff else {
             return Some(Vec::new());
         };
         let old_eimp = self.line_lb_payoff(&self.lines[idx]);
         if self.lines[idx].rung_states.is_empty() {
             let new_eimp = eimp_from_parts(
-                m,
+                &m,
                 self.target,
                 self.root.tricks_ns,
                 self.max_possible_tricks(),
@@ -595,15 +709,58 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 new_combo.layouts,
                 &[],
             );
-            return (new_eimp >= old_eimp).then(Vec::new);
+            return (new_eimp + 1e-12 >= old_eimp).then(Vec::new);
         }
         let first_lead = self.lines[idx].root_lead;
         let root_eff = apply_root_lead(&self.root, self.ctx, first_lead)?;
-        let mut new_rungs = Vec::with_capacity(self.lines[idx].rung_states.len());
-        for (k, states, _) in &self.lines[idx].rung_states {
+        // Temporarily close `new_combo`'s single-state quick-trick cashout keys so any collision
+        // with `undertrick_hint_overlay` is accurately reflected in `new_eimp` (rolled back below).
+        let close_tx = (!self.lines[idx].undertrick_hint_overlay.is_empty()
+            && !new_combo.states.is_empty())
+        .then(|| {
+            let tx = self.solver.begin_hint_tx();
+            let ca: Vec<State> = new_combo
+                .states
+                .iter()
+                .filter_map(|s| apply_root_lead(s, self.ctx, first_lead))
+                .collect();
+            let ok = if ca.len() == new_combo.states.len() {
+                let mut lk = LockedHintSet::new();
+                extend_strict_hints_with_hull(
+                    &ca,
+                    root_eff.valid_shapes,
+                    &mut lk,
+                    self.ctx,
+                    self.target,
+                    &mut self.solver,
+                    131_072,
+                    65_536,
+                    0,
+                )
+                .0
+            } else {
+                false
+            };
+            (tx, ok)
+        });
+        let allow_under_overlay = close_tx.is_none_or(|(_, ok)| ok);
+        let n_rungs = self.lines[idx].rung_states.len();
+        let mut new_rungs = Vec::with_capacity(n_rungs);
+        for ri in 0..n_rungs {
+            let k = self.lines[idx].rung_states[ri].0;
+            let states = self.lines[idx].rung_states[ri].1.clone();
+            let u_tx = (allow_under_overlay
+                && k < self.target
+                && !self.lines[idx].undertrick_hint_overlay.is_empty())
+                .then(|| {
+                    let tx = self.solver.begin_hint_tx();
+                    self.solver
+                        .apply_hint_overlay_if_empty(&self.lines[idx].undertrick_hint_overlay);
+                    tx
+                });
             let mut kept = Vec::new();
             let mut kept_w = 0u128;
-            for st in states {
+            for st in &states {
                 let Some(probe) = apply_root_lead(st, self.ctx, first_lead) else {
                     continue;
                 };
@@ -611,7 +768,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     std::slice::from_ref(&probe),
                     root_eff.valid_shapes,
                     self.ctx,
-                    *k,
+                    k,
                     &self.solver,
                     32_768,
                 )
@@ -619,7 +776,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 {
                     continue;
                 }
-                if *k < self.target {
+                if k < self.target {
                     insert_disjoint_into_rung(
                         &self.root,
                         self.ctx,
@@ -653,12 +810,18 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     }
                 }
             }
+            if let Some(tx) = u_tx {
+                self.solver.finish_hint_tx(tx, false);
+            }
             if !kept.is_empty() {
-                new_rungs.push((*k, kept, kept_w));
+                new_rungs.push((k, kept, kept_w));
             }
         }
+        if let Some((ctx_tx, _)) = close_tx {
+            self.solver.finish_hint_tx(ctx_tx, false);
+        }
         let new_eimp = eimp_from_parts(
-            m,
+            &m,
             self.target,
             self.root.tricks_ns,
             self.max_possible_tricks(),
@@ -666,7 +829,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             new_combo.layouts,
             &new_rungs,
         );
-        (new_eimp >= old_eimp).then_some(new_rungs)
+        (new_eimp + 1e-12 >= old_eimp).then_some(new_rungs)
     }
 
     /// Attempts a 100% zero-fusion overtrick-preserving strategy upgrade for `lines[idx]`:
@@ -685,7 +848,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         k: u8,
         budget: u64,
     ) -> (bool, u64) {
-        let Some(ref m) = self.marginal_payoff else {
+        let Some(m) = self.marginal_payoff else {
             return (false, 0);
         };
         let old_eimp = self.line_lb_payoff(&self.lines[idx]);
@@ -745,12 +908,23 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             return (false, used);
         }
 
-        // Reconcile existing secondary rungs under the upgraded hints and include `cand_st` at `k`.
-        let mut new_rungs = Vec::with_capacity(self.lines[idx].rung_states.len() + 1);
-        for (rk, states, _) in &self.lines[idx].rung_states {
+        // Reconcile existing secondary rungs under the upgraded hints (plus non-colliding
+        // `undertrick_hint_overlay` entries on `rk < target`) and include `cand_st` at `k`.
+        let n_rungs = self.lines[idx].rung_states.len();
+        let mut new_rungs = Vec::with_capacity(n_rungs + 1);
+        for ri in 0..n_rungs {
+            let rk = self.lines[idx].rung_states[ri].0;
+            let states = self.lines[idx].rung_states[ri].1.clone();
+            let u_tx = (rk < self.target && !self.lines[idx].undertrick_hint_overlay.is_empty())
+                .then(|| {
+                    let tx = self.solver.begin_hint_tx();
+                    self.solver
+                        .apply_hint_overlay_if_empty(&self.lines[idx].undertrick_hint_overlay);
+                    tx
+                });
             let mut kept = Vec::new();
             let mut kept_w = 0u128;
-            for st in states {
+            for st in &states {
                 let Some(sp) = apply_root_lead(st, self.ctx, first_lead) else {
                     continue;
                 };
@@ -758,7 +932,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     std::slice::from_ref(&sp),
                     root_eff.valid_shapes,
                     self.ctx,
-                    *rk,
+                    rk,
                     &self.solver,
                     32_768,
                 );
@@ -766,11 +940,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 if !s_ok {
                     continue;
                 }
-                let excl = (*rk < self.target).then_some(&self.lines[idx].combo);
+                let excl = (rk < self.target).then_some(&self.lines[idx].combo);
                 insert_disjoint_into_rung(&self.root, self.ctx, &mut kept, &mut kept_w, excl, *st);
             }
+            if let Some(tx) = u_tx {
+                self.solver.finish_hint_tx(tx, false);
+            }
             if !kept.is_empty() {
-                new_rungs.push((*rk, kept, kept_w));
+                new_rungs.push((rk, kept, kept_w));
             }
         }
         // Preview adding `cand_st` at rung `k` (and active `target < j <= k`).
@@ -790,7 +967,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             insert_disjoint_into_rung(&self.root, self.ctx, states, layouts, None, *cand_st);
         }
         let new_eimp = eimp_from_parts(
-            m,
+            &m,
             self.target,
             self.root.tricks_ns,
             self.max_possible_tricks(),
@@ -805,7 +982,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         self.solver.finish_hint_tx(up_tx, true);
         self.solver
             .drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
+        Self::prune_collided_undertrick_hints(&mut self.lines[idx]);
         self.lines[idx].rung_states = new_rungs;
+        self.lines[idx].combo_hints_closed = true;
         self.lines[idx].vc_pruned_moves.clear();
         (true, used)
     }
@@ -1102,10 +1281,48 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         }
 
         // Self-contained strategy load: clear ambient hints from other lines so every consulted
-        // hint is strictly present in `lines[idx].hint_overlay`.
+        // hint is strictly present in `hint_overlay` (plus disjoint `undertrick_hint_overlay` on
+        // `k < target` passes only — undertrick hints never touch `hint_overlay` or `>= target`).
         self.solver.clear_hint_tt();
         self.solver
             .apply_hint_overlay(&self.lines[idx].hint_overlay);
+        let mut allow_undertrick_writes = true;
+        if k < self.target {
+            // Close any single-state quick-trick cashout keys of `combo` into `hint_overlay` first
+            // so every key consulted by `combo` over `root_eff.valid_shapes` sits in
+            // `dom(hint_overlay)`, making disjoint `undertrick_hint_overlay` writes provably
+            // unreachable on `combo` under `hint_overlay ⊔ undertrick_hint_overlay`.
+            if !self.lines[idx].combo_hints_closed && !self.lines[idx].combo.states.is_empty() {
+                let old_e = self.line_lb_payoff(&self.lines[idx]);
+                let saved_h = self.lines[idx].hint_overlay.clone();
+                let saved_u = self.lines[idx].undertrick_hint_overlay.clone();
+                let (closed, conflicted) =
+                    self.close_combo_hints_against_undertricks(idx, budget);
+                if closed && conflicted {
+                    let saved_r = self.lines[idx].rung_states.clone();
+                    let saved_ex = self.lines[idx].rung_exhausted.clone();
+                    self.reconcile_line_rungs_undertricks_only(idx, first_lead, &root_eff);
+                    if self.line_lb_payoff(&self.lines[idx]) + 1e-12 < old_e {
+                        self.lines[idx].hint_overlay = saved_h;
+                        self.lines[idx].undertrick_hint_overlay = saved_u;
+                        self.lines[idx].rung_states = saved_r;
+                        self.lines[idx].rung_exhausted = saved_ex;
+                        self.lines[idx].combo_hints_closed = false;
+                        self.solver.clear_hint_tt();
+                        self.solver
+                            .apply_hint_overlay(&self.lines[idx].hint_overlay);
+                        allow_undertrick_writes = false;
+                    }
+                } else {
+                    allow_undertrick_writes = closed;
+                }
+            }
+            if !self.lines[idx].undertrick_hint_overlay.is_empty() {
+                self.solver
+                    .apply_hint_overlay(&self.lines[idx].undertrick_hint_overlay);
+                self.solver.clear_hint_write_log();
+            }
+        }
 
         let pass_node_cap = budget
             .saturating_mul(if primary_active { 3 } else { 6 })
@@ -1139,6 +1356,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             pass_nodes = pass_nodes.saturating_add(fast_nodes);
             if fast_ok {
                 newly_certified.push(cand_st);
+                continue;
+            }
+            if k < self.target && !allow_undertrick_writes {
+                any_unresolved = true;
                 continue;
             }
             // (b) Cheap concrete DD pre-filter at target `k`. If mixed (has both a DD-losing and
@@ -1193,10 +1414,104 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             );
             pass_nodes = pass_nodes.saturating_add(strict_nodes);
             if strict_ok {
-                self.solver.finish_hint_tx(tx, true);
-                self.solver
-                    .drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
-                newly_certified.push(cand_st);
+                if k < self.target {
+                    self.solver.finish_hint_tx(tx, true);
+                    self.solver
+                        .drain_hint_writes_into(&mut self.lines[idx].undertrick_hint_overlay);
+                    Self::prune_collided_undertrick_hints(&mut self.lines[idx]);
+                    newly_certified.push(cand_st);
+                } else {
+                    // For `k > target`, new slots enter `hint_overlay`; if `undertrick_hint_overlay`
+                    // already held a differing card on any newly filled slot, ensure committing
+                    // `cand_st` (over `target < j <= k`) is monotone in `lb_eimp`.
+                    let ok_commit = if self.lines[idx].undertrick_hint_overlay.is_empty() {
+                        true
+                    } else {
+                        let old_e = self.line_lb_payoff(&self.lines[idx]);
+                        let combo_cl = self.lines[idx].combo.clone();
+                        if self.preview_upgrade_rungs_monotonic(idx, &combo_cl).is_some() {
+                            true
+                        } else {
+                            let mut kept_all = Vec::new();
+                            let nr = self.lines[idx].rung_states.len();
+                            for ri in 0..nr {
+                                let rk = self.lines[idx].rung_states[ri].0;
+                                let sts = self.lines[idx].rung_states[ri].1.clone();
+                                let utx = (rk < self.target).then(|| {
+                                    let t = self.solver.begin_hint_tx();
+                                    self.solver.apply_hint_overlay_if_empty(
+                                        &self.lines[idx].undertrick_hint_overlay,
+                                    );
+                                    t
+                                });
+                                let mut kp = Vec::new();
+                                let mut kw = 0u128;
+                                for st in &sts {
+                                    if let Some(sp) = apply_root_lead(st, self.ctx, first_lead) {
+                                        if can_make_union_strict_hints_with_hull(
+                                            std::slice::from_ref(&sp),
+                                            root_eff.valid_shapes,
+                                            self.ctx,
+                                            rk,
+                                            &self.solver,
+                                            32_768,
+                                        )
+                                        .0
+                                        {
+                                            let ex = (rk < self.target).then_some(&combo_cl);
+                                            insert_disjoint_into_rung(
+                                                &self.root, self.ctx, &mut kp, &mut kw, ex, *st,
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Some(t) = utx {
+                                    self.solver.finish_hint_tx(t, false);
+                                }
+                                if !kp.is_empty() {
+                                    kept_all.push((rk, kp, kw));
+                                }
+                            }
+                            for &j in &active_rungs {
+                                if j > self.target && j <= k {
+                                    let pos = match kept_all.iter().position(|(rk, _, _)| *rk == j)
+                                    {
+                                        Some(p) => p,
+                                        None => {
+                                            kept_all.push((j, Vec::new(), 0));
+                                            kept_all.len() - 1
+                                        }
+                                    };
+                                    let (_, ref mut sts, ref mut lay) = kept_all[pos];
+                                    insert_disjoint_into_rung(
+                                        &self.root, self.ctx, sts, lay, None, cand_st,
+                                    );
+                                }
+                            }
+                            let new_e = eimp_from_parts(
+                                &m,
+                                self.target,
+                                self.root.tricks_ns,
+                                self.max_possible_tricks(),
+                                self.total_layouts,
+                                combo_cl.layouts,
+                                &kept_all,
+                            );
+                            new_e + 1e-12 >= old_e
+                        }
+                    };
+                    if ok_commit {
+                        self.solver.finish_hint_tx(tx, true);
+                        self.solver
+                            .drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
+                        if Self::prune_collided_undertrick_hints(&mut self.lines[idx]) {
+                            self.reconcile_line_rungs_undertricks_only(idx, first_lead, &root_eff);
+                        }
+                        newly_certified.push(cand_st);
+                    } else {
+                        self.solver.finish_hint_tx(tx, false);
+                    }
+                }
             } else {
                 let aborted = strict_nodes >= eff_budget.max(32_768);
                 self.solver.finish_hint_tx(tx, false);
@@ -1365,13 +1680,79 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         .unwrap_or_default()
     }
 
+    /// Re-verifies only `k < target` rungs against the current `solver.hints` (`hint_overlay`)
+    /// plus disjoint `undertrick_hint_overlay`, leaving `solver.hints` unchanged on exit.
+    fn reconcile_line_rungs_undertricks_only(
+        &mut self,
+        idx: usize,
+        first_lead: Option<Card>,
+        root_eff: &State,
+    ) {
+        self.lines[idx].rung_exhausted.retain(|&k| k >= self.target);
+        if self.lines[idx].rung_states.is_empty() {
+            return;
+        }
+        let u_tx = (!self.lines[idx].undertrick_hint_overlay.is_empty()).then(|| {
+            let tx = self.solver.begin_hint_tx();
+            self.solver
+                .apply_hint_overlay_if_empty(&self.lines[idx].undertrick_hint_overlay);
+            tx
+        });
+        let combo = self.lines[idx].combo.clone();
+        let old_rungs = std::mem::take(&mut self.lines[idx].rung_states);
+        let mut new_rungs = Vec::with_capacity(old_rungs.len());
+        for (k, states, w) in old_rungs {
+            if k >= self.target {
+                new_rungs.push((k, states, w));
+                continue;
+            }
+            let mut kept = Vec::new();
+            let mut kept_w = 0u128;
+            for st in states {
+                let Some(probe) = apply_root_lead(&st, self.ctx, first_lead) else {
+                    continue;
+                };
+                if can_make_union_strict_hints_with_hull(
+                    std::slice::from_ref(&probe),
+                    root_eff.valid_shapes,
+                    self.ctx,
+                    k,
+                    &self.solver,
+                    32_768,
+                )
+                .0
+                {
+                    insert_disjoint_into_rung(
+                        &self.root,
+                        self.ctx,
+                        &mut kept,
+                        &mut kept_w,
+                        Some(&combo),
+                        st,
+                    );
+                }
+            }
+            if !kept.is_empty() {
+                new_rungs.push((k, kept, kept_w));
+            }
+        }
+        if let Some(tx) = u_tx {
+            self.solver.finish_hint_tx(tx, false);
+        }
+        self.lines[idx].rung_states = new_rungs;
+    }
+
     /// Returns the self-contained public-information strategy hint map (`public_strategy_key -> Card`)
-    /// certifying `line_id`'s primary target `C_T` and all secondary rungs.
-    pub fn line_hint_overlay(&self, line_id: usize) -> Option<&FastHashMap<u64, Card>> {
-        self.lines
-            .iter()
-            .find(|l| l.id == line_id)
-            .map(|l| &l.hint_overlay)
+    /// certifying `line_id`'s primary target `C_T` and all secondary `{<T, >T}` rungs
+    /// (`hint_overlay ⊔ undertrick_hint_overlay`, with disjoint key domains).
+    pub fn line_hint_overlay(&self, line_id: usize) -> Option<FastHashMap<u64, Card>> {
+        self.lines.iter().find(|l| l.id == line_id).map(|l| {
+            let mut full = l.hint_overlay.clone();
+            for (&k, &card) in &l.undertrick_hint_overlay {
+                full.entry(k).or_insert(card);
+            }
+            full
+        })
     }
 
     /// Returns certified secondary rung states `(k, states)` for `line_id` (excluding primary `target`).

@@ -2094,14 +2094,39 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
         }
         if !newly_merged.is_empty() {
-            insert_merged_states_into_combo(
-                &self.root,
-                self.ctx,
-                self.total_layouts,
-                &mut self.lines[idx].combo,
-                &newly_merged,
-            );
-            self.reconcile_line_rungs(idx, false);
+            let committed = if !self.lines[idx].undertrick_hint_overlay.is_empty()
+                && self.marginal_payoff.is_some()
+            {
+                let mut test_combo = self.lines[idx].combo.clone();
+                insert_merged_states_into_combo(
+                    &self.root,
+                    self.ctx,
+                    self.total_layouts,
+                    &mut test_combo,
+                    &newly_merged,
+                );
+                self.preview_upgrade_rungs_monotonic(idx, &test_combo)
+                    .is_some()
+            } else {
+                true
+            };
+            if committed {
+                insert_merged_states_into_combo(
+                    &self.root,
+                    self.ctx,
+                    self.total_layouts,
+                    &mut self.lines[idx].combo,
+                    &newly_merged,
+                );
+                self.solver
+                    .drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
+                self.reconcile_line_rungs(idx, false);
+            } else {
+                self.solver.clear_hint_write_log();
+                self.solver
+                    .apply_hint_overlay(&self.lines[idx].hint_overlay);
+                newly_merged.clear();
+            }
         }
         let mut merged_w = 0u128;
         let mut max_merged_shape_w = 0u128;
@@ -2119,7 +2144,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             win_weight.saturating_sub(merged_w).max(rejected_w)
         };
         if !newly_merged.is_empty() {
-            self.solver.drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
             let sub_compressed = compress_states_by_pins(&self.root, self.ctx, &newly_merged);
             for st in &sub_compressed {
                 self.lines[idx].subtract_from_pending(&self.root, self.ctx, st);
@@ -2208,14 +2232,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         if let Some(seed_st) = spawn_seed {
             self.offer_incompatible_seed(idx, seed_st, leads_for_root_lead(first_lead));
         }
-        // Skip synchronous 2-pin fanout on opportunistic hint-only (`!warm_if_miss`) calls and on
-        // freshly spawned pinned conflict branches (unpinned conflict branches still enqueue their
-        // lightweight ~1ms causal 1-pin fallback queue with zero synchronous sub-sweeps).
-        let in_fresh_conflict_spawn = !allow_spawn
-            && swept_n_pins >= 1
+        // Skip causal refinement discovery on opportunistic hint-only (`!warm_if_miss`) calls and
+        // on deep (`>= 3`-pin) conflict spawns; `0/1/2`-pin spawns still enqueue their lightweight
+        // ~2ms DD refinements/pivots into `queued_2pins` with zero synchronous sub-sweeps.
+        let in_fresh_deep_conflict_spawn = !allow_spawn
+            && swept_n_pins >= 3
             && self.lines[idx].steps_taken == 0
             && !self.lines[idx].forbidden.is_empty();
-        if !warm_if_miss || in_fresh_conflict_spawn {
+        if !warm_if_miss || in_fresh_deep_conflict_spawn {
             return;
         }
         // On a fresh root 1-pin line (before any 2-pins enter `combo`), warm the symmetric E<->W
@@ -2281,10 +2305,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             && discovered_2pins.len() < max_2pins
             && !non_winners_copy_for_2pin.is_empty()
         {
-            // Diversify across the pinned suit's length for 1-pin sweeps, or for 0-pin sweeps
-            // across the most-concentrated (fewest distinct winning lengths) suit of `newly_merged`
-            // so e.g. both `4-2` and `2-4` breaks outside an unpinned `3-3` expose their 1-pin
-            // fallback finesses and doubleton honor drops immediately.
             let pin_suit = if swept_n_pins == 1 {
                 (0..4).find(|&s| (pe[s] | pw[s]) != 0).unwrap_or(0)
             } else {
@@ -2308,187 +2328,30 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     .unwrap_or(0)
             };
             discovered_pin_suit = Some(pin_suit);
-            non_winners_copy_for_2pin.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-            let max_mixed = 2usize.saturating_add(sat_usize(budget / 600_000));
-            let mut mixed_checked = 0usize;
-            let mut probes_checked = 0usize;
-            let max_probes = max_mixed.saturating_mul(2);
-            let mut seen_pin_len_mask = 0u16;
-            // Two passes: first pick one heaviest mixed shape per distinct length in `pin_suit`
-            // (exposing length-dependent 2-pin chances across 3-3, 4-2, 5-1 breaks), then fill
-            // any remaining `max_mixed` budget by weight.
-            for diversify in [true, false] {
-                if mixed_checked >= max_mixed
-                    || probes_checked >= max_probes
-                    || discovered_2pins.len() >= max_2pins
-                {
-                    break;
-                }
-                for &(_, sh_st, probe) in &non_winners_copy_for_2pin {
-                    if mixed_checked >= max_mixed
-                        || probes_checked >= max_probes
-                        || discovered_2pins.len() >= max_2pins
-                    {
-                        break;
-                    }
-                    let Some(sidx) = sh_st.valid_shapes.iter_ones().next() else {
-                        continue;
-                    };
-                    let plen = self.ctx.shapes[sidx][pin_suit];
-                    let pbit = 1u16 << plen;
-                    if diversify && (seen_pin_len_mask & pbit) != 0 {
-                        continue;
-                    }
-                    if !diversify && (seen_pin_len_mask & pbit) != 0 && mixed_checked >= 2 {
-                        // Still allow revisiting lengths not yet saturated.
-                    }
-                    probes_checked += 1;
-                    let pin2_dd_b = (budget / 12).max(60_000);
-                    let shared = SharedState::from_state(&probe, self.ctx);
-                    let ws = extract_up_to_two_witnesses(&probe, self.ctx);
-                    let mut dd_win_ws: Vec<([SuitMask; 4], [SuitMask; 4])> = Vec::new();
-                    let mut dd_loss_w: Option<([SuitMask; 4], [SuitMask; 4])> = None;
-                    for &(ew, ww) in &ws {
-                        self.dd_concrete.reset_search_limits(Some(pin2_dd_b));
-                        let (ok, _) = self
-                            .dd_concrete
-                            .can_make(&shared.to_dd_state(ew, ww), self.target);
-                        if !self.dd_concrete.aborted() {
-                            if ok {
-                                dd_win_ws.push((ew, ww));
-                            } else if dd_loss_w.is_none() {
-                                dd_loss_w = Some((ew, ww));
-                            }
-                        }
-                    }
-                    let n_fl_p: u32 = probe.floating.iter().map(|m| m.count_ones()).sum();
-                    if dd_win_ws.is_empty() && dd_loss_w.is_some() {
-                        if let Some((ew, ww)) = high_to_east_witness(&probe, self.ctx) {
-                            if !ws.contains(&(ew, ww)) {
-                                self.dd_concrete.reset_search_limits(Some(pin2_dd_b));
-                                let (ok, _) = self
-                                    .dd_concrete
-                                    .can_make(&shared.to_dd_state(ew, ww), self.target);
-                                if !self.dd_concrete.aborted() && ok {
-                                    dd_win_ws.push((ew, ww));
-                                }
-                            }
-                        }
-                    }
-                    if dd_loss_w.is_none() && !dd_win_ws.is_empty() && n_fl_p > 16 {
-                        for &(ew, ww) in &self.extract_covering_witnesses(&probe) {
-                            if ws.contains(&(ew, ww)) {
-                                continue;
-                            }
-                            self.dd_concrete.reset_search_limits(Some(pin2_dd_b));
-                            let (ok, _) = self
-                                .dd_concrete
-                                .can_make(&shared.to_dd_state(ew, ww), self.target);
-                            if !self.dd_concrete.aborted() && !ok {
-                                dd_loss_w = Some((ew, ww));
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(lw) = dd_loss_w {
-                        // Run causal pin discovery both on mixed shapes (`!dd_win_ws.is_empty()`)
-                        // and — via the dual `LOSS -> WIN` single-honor flip pass — on the heaviest
-                        // shape of each unseen `plen` whose extreme witnesses both lost (exposing
-                        // concentrated 2-pin honor holdings like `y ∧ x` doubleton in one probe!).
-                        let try_dual_only =
-                            dd_win_ws.is_empty() && (seen_pin_len_mask & pbit) == 0;
-                        if !dd_win_ws.is_empty() || try_dual_only {
-                            let mut found_here = false;
-                            for p2 in self.discover_causal_pins(
-                                idx,
-                                &sh_st,
-                                first_lead,
-                                &dd_win_ws,
-                                Some(lw),
-                                pe,
-                                pw,
-                                budget,
-                                false,
-                            ) {
-                                found_here = true;
-                                if !discovered_2pins.contains(&p2) {
-                                    discovered_2pins.push(p2);
-                                }
-                            }
-                            if found_here {
-                                seen_pin_len_mask |= pbit;
-                                mixed_checked += 1;
-                            } else if try_dual_only {
-                                seen_pin_len_mask |= pbit;
-                            }
-                        }
-                    }
-                }
-            }
+            self.collect_mixed_shape_causal_refinements(
+                idx,
+                first_lead,
+                pe,
+                pw,
+                pin_suit,
+                &mut non_winners_copy_for_2pin,
+                &mut discovered_2pins,
+                max_2pins,
+                budget,
+            );
         }
         // Enqueue discovered 1-pin/2-pin causal refinements (plus same-suit Boolean completions
         // and symmetric 1-pin mirrors) into `lines[idx].queued_2pins` so individual steps stay
         // sub-second and all primary 1-pins promote in descending uncovered weight order.
         if swept_n_pins <= 1 && !discovered_2pins.is_empty() && !newly_merged.is_empty() {
-            let base_len = discovered_2pins.len();
-            for di in 0..base_len {
-                let (dpe, dpw) = discovered_2pins[di];
-                let d_np: u32 = dpe.iter().chain(dpw.iter()).map(|m| m.count_ones()).sum();
-                if swept_n_pins == 0 && d_np == 1 {
-                    // For a 1-pin honor drop/finesse discovered outside an unpinned break (e.g.
-                    // `♥Qx` in West on `4-2`), also queue its symmetric E<->W mirror (`♥Qx` in East
-                    // on `2-4`) when it sits in the break suit `pin_suit`.
-                    if discovered_pin_suit.is_some_and(|ps| (dpe[ps] | dpw[ps]) != 0)
-                        && !discovered_2pins.contains(&(dpw, dpe))
-                    {
-                        discovered_2pins.push((dpw, dpe));
-                    }
-                    continue;
-                }
-                for s in 0..4 {
-                    if dpe[s] != 0 && dpw[s] != 0 && (pe[s] | pw[s]) != 0 {
-                        let parent_bit = pe[s] | pw[s];
-                        let extra_bit = (dpe[s] | dpw[s]) & !parent_bit;
-                        if extra_bit.count_ones() == 1 {
-                            let mut spe = pe;
-                            let mut spw = pw;
-                            if pe[s] != 0 {
-                                spe[s] |= extra_bit;
-                            } else {
-                                spw[s] |= extra_bit;
-                            }
-                            if !discovered_2pins.contains(&(spe, spw)) {
-                                discovered_2pins.push((spe, spw));
-                            }
-                        }
-                    }
-                }
-            }
-            let live_shapes = self.root.valid_shapes.and_not(self.dead_shapes);
-            for (dpe, dpw) in discovered_2pins {
-                if self.lines[idx].swept_pins.contains_key(&(dpe, dpw)) {
-                    continue;
-                }
-                let w2 = build_state_with_explicit_pins(
-                    &self.root,
-                    self.ctx,
-                    live_shapes,
-                    &dpe,
-                    &dpw,
-                )
-                .map_or(0, |st2| {
-                    uncovered_weight_vs_combo(
-                        &self.root,
-                        self.ctx,
-                        &st2,
-                        &self.lines[idx].combo,
-                    )
-                });
-                if w2 > 0 {
-                    let e = self.lines[idx].queued_2pins.entry((dpe, dpw)).or_insert(0);
-                    *e = (*e).max(w2);
-                }
-            }
+            self.enqueue_discovered_causal_refinements(
+                idx,
+                pe,
+                pw,
+                swept_n_pins,
+                discovered_pin_suit,
+                discovered_2pins,
+            );
             if swept_n_pins == 1 && is_root_1pin_spawn && self.lines[idx].combo.states.len() <= 2 {
                 let pin_suit = (0..4).find(|&s| (pe[s] | pw[s]) != 0).unwrap_or(0);
                 for _ in 0..4 {
@@ -2750,7 +2613,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
     /// `run_pivots` is `true`, pivots through each 1-pin factor `x` and `y` on its heaviest
     /// uncovered shape (~2ms concrete DD) to discover and enqueue sibling 2-pin conjunctions
     /// `(x ∧ z)` and `(y ∧ w)` (e.g. "any 2 of N" finesses/stoppers on partscores and games).
-    fn enqueue_2pin_completion_and_pivots(
+    pub(super) fn enqueue_2pin_completion_and_pivots(
         &mut self,
         idx: usize,
         first_lead: Option<Card>,
@@ -2891,6 +2754,249 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 ) {
                     enqueue(self, p2e, p2w);
                 }
+            }
+        }
+    }
+
+    /// Enqueues causal 2-pin refinements (~2ms DD, zero synchronous sub-sweeps) after a 1-pin
+    /// line was synthesized via `try_same_family_chunked_core_upgrade` instead of
+    /// `sweep_pin_with_hints`, so follow-up conjunctions (e.g. `x ∧ y` on uncovered breaks)
+    /// populate `queued_2pins` immediately.
+    pub(super) fn enqueue_1pin_refinements_after_chunked_spawn(
+        &mut self,
+        idx: usize,
+        first_lead: Option<Card>,
+        pe: [u16; 4],
+        pw: [u16; 4],
+        budget: u64,
+    ) {
+        let Some(pin_suit) = (0..4).find(|&s| (pe[s] | pw[s]) != 0) else {
+            return;
+        };
+        let mut non_winners: Vec<(u128, State, State)> = Vec::new();
+        for sidx in self.root.valid_shapes.iter_ones() {
+            if self.dead_shapes.contains(sidx) {
+                continue;
+            }
+            let mut one_sh = ShapeSet::EMPTY;
+            one_sh.set(sidx);
+            let Some(sh_st) =
+                build_state_with_explicit_pins(&self.root, self.ctx, one_sh, &pe, &pw)
+            else {
+                continue;
+            };
+            for piece_st in self.subtract_forbidden(&sh_st, &self.lines[idx].forbidden) {
+                let uncov = uncovered_weight_vs_combo(
+                    &self.root,
+                    self.ctx,
+                    &piece_st,
+                    &self.lines[idx].combo,
+                );
+                if uncov == 0 {
+                    continue;
+                }
+                if let Some(probe) = apply_root_lead(&piece_st, self.ctx, first_lead) {
+                    non_winners.push((uncov, piece_st, probe));
+                }
+            }
+        }
+        if non_winners.is_empty() {
+            return;
+        }
+        let max_2pins = 4usize.saturating_add(sat_usize(budget / 500_000));
+        let mut discovered: Vec<([u16; 4], [u16; 4])> = Vec::new();
+        self.collect_mixed_shape_causal_refinements(
+            idx,
+            first_lead,
+            pe,
+            pw,
+            pin_suit,
+            &mut non_winners,
+            &mut discovered,
+            max_2pins,
+            budget,
+        );
+        if !discovered.is_empty() {
+            self.enqueue_discovered_causal_refinements(
+                idx,
+                pe,
+                pw,
+                1,
+                Some(pin_suit),
+                discovered,
+            );
+        }
+    }
+
+    /// Diversifies across `pin_suit` lengths among `non_winners` and discovers causal 1/2-pin
+    /// refinements via fast concrete DD witness flips (both `WIN -> LOSS` and dual `LOSS -> WIN`).
+    #[allow(clippy::too_many_arguments)]
+    fn collect_mixed_shape_causal_refinements(
+        &mut self,
+        idx: usize,
+        first_lead: Option<Card>,
+        pe: [u16; 4],
+        pw: [u16; 4],
+        pin_suit: usize,
+        non_winners: &mut [(u128, State, State)],
+        discovered: &mut Vec<([u16; 4], [u16; 4])>,
+        max_2pins: usize,
+        budget: u64,
+    ) {
+        non_winners.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let max_mixed = 2usize.saturating_add(sat_usize(budget / 600_000));
+        let max_probes = max_mixed.saturating_mul(2);
+        let pin2_dd_b = (budget / 12).max(60_000);
+        let mut mixed_checked = 0usize;
+        let mut probes_checked = 0usize;
+        let mut seen_len_mask = 0u16;
+        for diversify in [true, false] {
+            for &(_, sh_st, probe) in non_winners.iter() {
+                if mixed_checked >= max_mixed
+                    || probes_checked >= max_probes
+                    || discovered.len() >= max_2pins
+                {
+                    break;
+                }
+                let Some(sidx) = sh_st.valid_shapes.iter_ones().next() else {
+                    continue;
+                };
+                let pbit = 1u16 << self.ctx.shapes[sidx][pin_suit];
+                if diversify && (seen_len_mask & pbit) != 0 {
+                    continue;
+                }
+                probes_checked += 1;
+                let shared = SharedState::from_state(&probe, self.ctx);
+                let ws = extract_up_to_two_witnesses(&probe, self.ctx);
+                let mut dd_wins: Vec<([SuitMask; 4], [SuitMask; 4])> = Vec::new();
+                let mut dd_loss: Option<([SuitMask; 4], [SuitMask; 4])> = None;
+                for &(ew, ww) in &ws {
+                    self.dd_concrete.reset_search_limits(Some(pin2_dd_b));
+                    let (ok, _) = self
+                        .dd_concrete
+                        .can_make(&shared.to_dd_state(ew, ww), self.target);
+                    if !self.dd_concrete.aborted() {
+                        if ok {
+                            dd_wins.push((ew, ww));
+                        } else if dd_loss.is_none() {
+                            dd_loss = Some((ew, ww));
+                        }
+                    }
+                }
+                let n_fl_p: u32 = probe.floating.iter().map(|m| m.count_ones()).sum();
+                if dd_wins.is_empty() && dd_loss.is_some() {
+                    if let Some((ew, ww)) = high_to_east_witness(&probe, self.ctx) {
+                        if !ws.contains(&(ew, ww)) {
+                            self.dd_concrete.reset_search_limits(Some(pin2_dd_b));
+                            let (ok, _) = self
+                                .dd_concrete
+                                .can_make(&shared.to_dd_state(ew, ww), self.target);
+                            if !self.dd_concrete.aborted() && ok {
+                                dd_wins.push((ew, ww));
+                            }
+                        }
+                    }
+                }
+                if dd_loss.is_none() && !dd_wins.is_empty() && n_fl_p > 16 {
+                    for &(ew, ww) in &self.extract_covering_witnesses(&probe) {
+                        if ws.contains(&(ew, ww)) {
+                            continue;
+                        }
+                        self.dd_concrete.reset_search_limits(Some(pin2_dd_b));
+                        let (ok, _) = self
+                            .dd_concrete
+                            .can_make(&shared.to_dd_state(ew, ww), self.target);
+                        if !self.dd_concrete.aborted() && !ok {
+                            dd_loss = Some((ew, ww));
+                            break;
+                        }
+                    }
+                }
+                if let Some(lw) = dd_loss {
+                    let try_dual = dd_wins.is_empty() && (seen_len_mask & pbit) == 0;
+                    if !dd_wins.is_empty() || try_dual {
+                        let mut found = false;
+                        for p2 in self.discover_causal_pins(
+                            idx,
+                            &sh_st,
+                            first_lead,
+                            &dd_wins,
+                            Some(lw),
+                            pe,
+                            pw,
+                            budget,
+                            false,
+                        ) {
+                            found = true;
+                            if !discovered.contains(&p2) {
+                                discovered.push(p2);
+                            }
+                        }
+                        if found {
+                            seen_len_mask |= pbit;
+                            mixed_checked += 1;
+                        } else if try_dual {
+                            seen_len_mask |= pbit;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Completes same-suit Boolean pairs / 0-pin break mirrors and inserts unswept refinements
+    /// with positive uncovered weight into `lines[idx].queued_2pins`.
+    fn enqueue_discovered_causal_refinements(
+        &mut self,
+        idx: usize,
+        pe: [u16; 4],
+        pw: [u16; 4],
+        swept_n_pins: u32,
+        discovered_pin_suit: Option<usize>,
+        mut discovered: Vec<([u16; 4], [u16; 4])>,
+    ) {
+        let base_len = discovered.len();
+        for di in 0..base_len {
+            let (dpe, dpw) = discovered[di];
+            let d_np: u32 = dpe.iter().chain(dpw.iter()).map(|m| m.count_ones()).sum();
+            if swept_n_pins == 0 && d_np == 1 {
+                if discovered_pin_suit.is_some_and(|ps| (dpe[ps] | dpw[ps]) != 0)
+                    && !discovered.contains(&(dpw, dpe))
+                {
+                    discovered.push((dpw, dpe));
+                }
+                continue;
+            }
+            for s in 0..4 {
+                if dpe[s] != 0 && dpw[s] != 0 && (pe[s] | pw[s]) != 0 {
+                    let parent_bit = pe[s] | pw[s];
+                    let extra_bit = (dpe[s] | dpw[s]) & !parent_bit;
+                    if extra_bit.count_ones() == 1 {
+                        let (mut spe, mut spw) = (pe, pw);
+                        if pe[s] != 0 {
+                            spe[s] |= extra_bit;
+                        } else {
+                            spw[s] |= extra_bit;
+                        }
+                        if !discovered.contains(&(spe, spw)) {
+                            discovered.push((spe, spw));
+                        }
+                    }
+                }
+            }
+        }
+        let live_shapes = self.root.valid_shapes.and_not(self.dead_shapes);
+        for (dpe, dpw) in discovered {
+            if self.lines[idx].swept_pins.contains_key(&(dpe, dpw)) {
+                continue;
+            }
+            let w2 = build_state_with_explicit_pins(&self.root, self.ctx, live_shapes, &dpe, &dpw)
+                .map_or(0, |st2| {
+                    uncovered_weight_vs_combo(&self.root, self.ctx, &st2, &self.lines[idx].combo)
+                });
+            if w2 > 0 {
+                let e = self.lines[idx].queued_2pins.entry((dpe, dpw)).or_insert(0);
+                *e = (*e).max(w2);
             }
         }
     }

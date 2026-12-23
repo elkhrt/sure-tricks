@@ -751,6 +751,13 @@ impl Solver {
         self.hints.apply_overlay(overlay);
     }
 
+    /// Inserts entries from `overlay` only into currently empty hint slots (logged for `hint_tx`).
+    pub(crate) fn apply_hint_overlay_if_empty(&mut self, overlay: &FastHashMap<u64, Card>) {
+        for (&key, &card) in overlay {
+            self.write_hint_slot_if_empty(key, card);
+        }
+    }
+
     #[inline]
     pub(crate) fn ensure_union_ctx(&mut self, ctx: &RootContext) {
         self.union_cache.ensure_ctx(ctx);

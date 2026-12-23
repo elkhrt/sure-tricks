@@ -877,6 +877,8 @@
             dead_steps: 0,
             seq: 0,
             hint_overlay: FastHashMap::default(),
+            undertrick_hint_overlay: FastHashMap::default(),
+            combo_hints_closed: false,
             vc_pruned_moves: FastHashSet::default(),
             has_vc_unmergeable: false,
             core_synth_fail_budget: 0,
@@ -906,6 +908,8 @@
             dead_steps: 0,
             seq: 0,
             hint_overlay: FastHashMap::default(),
+            undertrick_hint_overlay: FastHashMap::default(),
+            combo_hints_closed: false,
             vc_pruned_moves: FastHashSet::default(),
             has_vc_unmergeable: true,
             core_synth_fail_budget: 0,
@@ -1055,7 +1059,7 @@
             use_dd_upper_bound: true,
         });
         verifier.clear_hint_tt();
-        verifier.apply_hint_overlay(overlay);
+        verifier.apply_hint_overlay(&overlay);
         let root_eff = apply_root_lead(&root, &ctx, best_lead).unwrap();
         let line = wl.lines.iter().find(|l| l.id == best_id).unwrap();
         for st in &line.combo.states {
@@ -1160,7 +1164,7 @@
             use_dd_upper_bound: true,
         });
         verifier.clear_hint_tt();
-        verifier.apply_hint_overlay(overlay);
+        verifier.apply_hint_overlay(&overlay);
         let root_eff = apply_root_lead(&root, &ctx, best_lead).unwrap();
         for (k, states) in wl.line_rung_states(best_id).unwrap() {
             for st in &states {
@@ -1227,7 +1231,7 @@
             use_dd_upper_bound: true,
         });
         verifier.clear_hint_tt();
-        verifier.apply_hint_overlay(overlay);
+        verifier.apply_hint_overlay(&overlay);
         let root_eff = apply_root_lead(&root, &ctx, best_lead).unwrap();
         for (k, states) in wl.line_rung_states(best_id).unwrap() {
             for st in &states {
@@ -1319,4 +1323,126 @@
             }
         }
         assert_eq!(s_hi.is_done(), s_lo.is_done());
+    }
+
+    #[test]
+    fn test_payoff_undertrick_hints_stay_disjoint_and_never_block_primary() {
+        // 5-card NT, South on lead, target = 4: ♠AQ/32, ♥AQ/32, ♦A/2.
+        // Payoff rewards down-2 (k=2), down-1 (k=3), making (k=4, big jump), and overtrick (k=5).
+        // Undertrick sweeps must stay strictly disjoint from primary `hint_overlay`, never block
+        // primary C_4 from upgrading over a lazy k=3 cash-out hint, maintain monotone per-step
+        // `LB_payoff`, and keep `line_hint_overlay` 100% zero-fusion across all rungs.
+        let prob = DealProblem {
+            north: parse_hand("AQ.AQ.A.").unwrap(),
+            south: parse_hand("32.32.2.").unwrap(),
+            opp_cards: parse_hand("KJ54.KJ54.43.").unwrap(),
+            trump: None,
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+        let mut table = [0.0f64; 14];
+        table[2] = 1.0;
+        table[3] = 3.0;
+        table[4] = 13.0;
+        table[5] = 14.0;
+        let mut wl = WorklistSymbolicSuitPlay::new(
+            &root,
+            &ctx,
+            4,
+            AnytimeSuitPlayConfig::default(),
+        )
+        .with_payoff(table);
+        let mut prev_per_line: FastHashMap<usize, f64> = FastHashMap::default();
+        for _ in 0..2000 {
+            if !wl.step() {
+                break;
+            }
+            for l in &wl.lines {
+                assert!(
+                    l.undertrick_hint_overlay
+                        .keys()
+                        .all(|k| !l.hint_overlay.contains_key(k)),
+                    "undertrick_hint_overlay must stay strictly disjoint from hint_overlay"
+                );
+            }
+            for (lid, _, lb_p, ub_p, _) in wl.line_payoff_summary() {
+                assert!(lb_p <= ub_p + 1e-12);
+                let prev = prev_per_line.entry(lid).or_insert(lb_p);
+                assert!(
+                    lb_p + 1e-12 >= *prev,
+                    "line {lid} LB_payoff decreased: prev={prev}, now={lb_p}"
+                );
+                *prev = prev.max(lb_p);
+            }
+        }
+        // Compare against uncoupled single-target (target=4) exact optimal `C_4`, and verify that
+        // undertrick rung k=3 also certifies strictly more layouts via disjoint hints with 0 fusion.
+        let mut wl_single = WorklistSymbolicSuitPlay::new(
+            &root,
+            &ctx,
+            4,
+            AnytimeSuitPlayConfig::default(),
+        );
+        while wl_single.step() {}
+        let (best_id, best_lead, _, _, best_rungs) = wl.line_payoff_summary()[0].clone();
+        let c3 = best_rungs.iter().find(|&&(k, _)| k == 3).unwrap().1;
+        let c4 = best_rungs.iter().find(|&&(k, _)| k == 4).unwrap().1;
+        assert_eq!(
+            c4,
+            wl_single.best_layouts(),
+            "undertrick hints must never block primary C_4 from reaching exact single-target optimal"
+        );
+        assert!(
+            c3 > c4,
+            "expected undertrick rung k=3 ({c3}) to strictly exceed primary k=4 ({c4})"
+        );
+        assert!(
+            wl.is_done(),
+            "5-card coupled payoff solve must reach exact done"
+        );
+        let overlay = wl.line_hint_overlay(best_id).unwrap();
+        let mut verifier = Solver::new(SolveConfig {
+            tt_mb: 4,
+            max_nodes: Some(50_000),
+            use_quick_tricks: true,
+            use_dd_upper_bound: true,
+        });
+        verifier.clear_hint_tt();
+        verifier.apply_hint_overlay(&overlay);
+        let root_eff = apply_root_lead(&root, &ctx, best_lead).unwrap();
+        let line = wl.lines.iter().find(|l| l.id == best_id).unwrap();
+        for st in &line.combo.states {
+            let probe = apply_root_lead(st, &ctx, best_lead).unwrap();
+            assert!(
+                crate::exact_sd::can_make_union_strict_hints_with_hull(
+                    std::slice::from_ref(&probe),
+                    root_eff.valid_shapes,
+                    &ctx,
+                    4,
+                    &verifier,
+                    50_000,
+                )
+                .0
+            );
+        }
+        for (k, states) in wl.line_rung_states(best_id).unwrap() {
+            for st in &states {
+                let probe = apply_root_lead(st, &ctx, best_lead).unwrap();
+                assert!(
+                    crate::exact_sd::can_make_union_strict_hints_with_hull(
+                        std::slice::from_ref(&probe),
+                        root_eff.valid_shapes,
+                        &ctx,
+                        k,
+                        &verifier,
+                        50_000,
+                    )
+                    .0,
+                    "rung k={k} failed zero-fusion check"
+                );
+            }
+        }
     }
