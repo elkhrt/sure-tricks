@@ -115,6 +115,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             return false;
         }
         let mut commit_st = sh_st;
+        let mut used_prefix_only = false;
         if family_generalize {
             // Fast hint-guided multi-shape harvest across `(pe, pw)`: when a line bootstrapped on
             // a narrow `>= 2`-pin sliver (`old_lb` > single shape `sh_w`) and a strictly more
@@ -225,21 +226,28 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     }
                 }
                 // Certify the single combined `State` (falling back to the minimal `> old_lb`
-                // heaviest-first prefix if a tail shape's empty-slot fill conflicted).
-                let certify = |shapes: ShapeSet, this: &mut Self| -> Option<State> {
+                // heaviest-first prefix — guided first, then full single-`State` `can_make` — if a
+                // tail shape's empty-slot fill conflicted, then sweeping the rest of `(pe, pw)`).
+                let cert_b = probe_b.saturating_mul(3) / 2;
+                let mut certify = |shapes: ShapeSet, full: bool, this: &mut Self| -> Option<State> {
                     let cst =
                         build_state_with_explicit_pins(&this.root, this.ctx, shapes, &pe, &pw)?;
                     let ca = apply_root_lead(&cst, this.ctx, first_lead)?;
                     let ctx_tx = this.solver.begin_hint_tx();
-                    this.solver.reset_search_limits(Some(probe_b));
-                    let cok = this
-                        .solver
-                        .can_make_following_hints(&ca, this.ctx, this.target);
+                    this.solver.reset_search_limits(Some(cert_b));
+                    let cok = if full {
+                        let (ok, _) = this.solver.can_make(&ca, this.ctx, this.target);
+                        ok && !this.solver.aborted()
+                    } else {
+                        this.solver
+                            .can_make_following_hints(&ca, this.ctx, this.target)
+                    };
+                    *extra_nodes = extra_nodes.saturating_add(this.solver.nodes() / 2);
                     this.solver.finish_hint_tx(ctx_tx, cok);
                     cok.then_some(cst)
                 };
                 if cert_w > old_lb {
-                    if let Some(cst) = certify(cert_sh, self) {
+                    if let Some(cst) = certify(cert_sh, false, self) {
                         commit_st = cst;
                     } else {
                         let mut pref_sh = sh_st.valid_shapes;
@@ -252,8 +260,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             }
                         }
                         if pref_w > old_lb {
-                            if let Some(cst) = certify(pref_sh, self) {
+                            if let Some(cst) = certify(pref_sh, false, self)
+                                .or_else(|| certify(pref_sh, true, self))
+                            {
                                 commit_st = cst;
+                                used_prefix_only = pref_sh != cert_sh;
                             }
                         }
                     }
@@ -300,9 +311,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             returned,
             probe_b,
             old_ub,
-            (!family_generalize).then_some((pe, pw)),
+            (!family_generalize || used_prefix_only).then_some((pe, pw)),
         );
-        if family_generalize && new_npins == 1 {
+        if family_generalize && !used_prefix_only && new_npins == 1 {
+            self.enqueue_1pin_refinements_after_chunked_spawn(idx, first_lead, pe, pw, probe_b);
             self.enqueue_1pin_complement_fallbacks(idx, first_lead, pe, pw, probe_b);
         }
         true

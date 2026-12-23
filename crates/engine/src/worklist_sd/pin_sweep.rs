@@ -2301,7 +2301,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         } else if incompat_seed.is_some()
             && (incompat_seed_w > merged_w.saturating_mul(2)
                 || (incompat_seed_w > max_merged_shape_w.saturating_mul(2)
-                    && incompat_seed_w.saturating_mul(2) >= merged_w))
+                    && incompat_seed_w.saturating_mul(2) >= merged_w)
+                || (swept_n_pins <= 1
+                    && incompat_seed_w > max_merged_shape_w
+                    && merged_w.saturating_mul(8) < total_cand_weight))
         {
             // Even when minor/secondary shapes of this pin family merged, a single incompatible
             // shape `incompat_seed` is strictly > 2× heavier than every individual merged shape
@@ -2926,6 +2929,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
             }
             if let Some(lw) = f_loss {
+                let one_sh = fst.valid_shapes;
                 for (p2e, p2w) in self.discover_causal_pins(
                     idx,
                     &fst,
@@ -2937,12 +2941,93 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     budget,
                     false,
                 ) {
-                    enqueue(self, p2e, p2w);
+                    if !self.try_promote_deconditioned_1pin(
+                        idx,
+                        first_lead,
+                        one_sh,
+                        fpe,
+                        fpw,
+                        p2e,
+                        p2w,
+                        pivot_dd_b,
+                    ) {
+                        enqueue(self, p2e, p2w);
+                    }
                 }
             } else if !f_wins.is_empty() {
                 enqueue(self, fpe, fpw);
             }
         }
+    }
+
+    /// Given a causal pin `(p2e, p2w)` discovered under conditioning `(cond_pe, cond_pw)` on
+    /// single shape `one_sh`, extracts the new pin `y = p2 \ cond`: if `y` is an unswept 1-pin
+    /// that passes dual-polarity concrete DD on `one_sh` without needing `cond`, enqueues the
+    /// standalone 1-pin `y` directly (covering both `cond ∧ y` and `¬cond ∧ y` and enabling clean
+    /// 1-pin supersedes on multi-pin bootstrap lines).
+    #[allow(clippy::too_many_arguments)]
+    fn try_promote_deconditioned_1pin(
+        &mut self,
+        idx: usize,
+        first_lead: Option<Card>,
+        one_sh: ShapeSet,
+        cond_pe: [u16; 4],
+        cond_pw: [u16; 4],
+        p2e: [u16; 4],
+        p2w: [u16; 4],
+        dd_b: u64,
+    ) -> bool {
+        let ye = [
+            p2e[0] & !cond_pe[0],
+            p2e[1] & !cond_pe[1],
+            p2e[2] & !cond_pe[2],
+            p2e[3] & !cond_pe[3],
+        ];
+        let yw = [
+            p2w[0] & !cond_pw[0],
+            p2w[1] & !cond_pw[1],
+            p2w[2] & !cond_pw[2],
+            p2w[3] & !cond_pw[3],
+        ];
+        if count_pins(&ye, &yw) != 1 || self.lines[idx].swept_pins.contains_key(&(ye, yw)) {
+            return false;
+        }
+        let Some(yst) = build_state_with_explicit_pins(&self.root, self.ctx, one_sh, &ye, &yw)
+        else {
+            return false;
+        };
+        let Some(ya) = apply_root_lead(&yst, self.ctx, first_lead) else {
+            return false;
+        };
+        let ysh = SharedState::from_state(&ya, self.ctx);
+        let mut yws = extract_up_to_two_witnesses(&ya, self.ctx);
+        if let Some(hi_w) = high_to_east_witness(&ya, self.ctx) {
+            if !yws.contains(&hi_w) {
+                yws.push(hi_w);
+            }
+        }
+        let y_clean = !yws.is_empty()
+            && yws.iter().all(|&(ew, ww)| {
+                self.dd_concrete.reset_search_limits(Some(dd_b));
+                let (ok, _) = self
+                    .dd_concrete
+                    .can_make(&ysh.to_dd_state(ew, ww), self.target);
+                !self.dd_concrete.aborted() && ok
+            });
+        if !y_clean {
+            return false;
+        }
+        let live_shapes = self.root.valid_shapes.and_not(self.dead_shapes);
+        let wy = build_state_with_explicit_pins(&self.root, self.ctx, live_shapes, &ye, &yw)
+            .map_or(0, |s1| {
+                uncovered_weight_vs_combo(&self.root, self.ctx, &s1, &self.lines[idx].combo)
+            });
+        if wy == 0 {
+            return false;
+        }
+        let e = self.lines[idx].queued_2pins.entry((ye, yw)).or_insert(0);
+        *e = (*e).max(wy);
+        true
     }
 
     /// Probes the complement `¬x = (pw, pe)` of a newly merged 1-pin `x = (pe, pw)` on its single
@@ -3030,63 +3115,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         );
         let one_sh = cst.valid_shapes;
         for (p2e, p2w) in cands {
-            // Extract the newly discovered pin `y = (p2 \ ¬x)` and prefer standalone 1-pin `y`
-            // whenever `y` passes the two-polarity DD check on `one_sh` without needing `¬x`
-            // (e.g. `W:♦J` or `E:♣K` after `W:♦K` merges, covering both `x ∧ y` and `¬x ∧ y`).
-            let ye = [
-                p2e[0] & !cpe[0],
-                p2e[1] & !cpe[1],
-                p2e[2] & !cpe[2],
-                p2e[3] & !cpe[3],
-            ];
-            let yw = [
-                p2w[0] & !cpw[0],
-                p2w[1] & !cpw[1],
-                p2w[2] & !cpw[2],
-                p2w[3] & !cpw[3],
-            ];
-            let y_np: u32 = ye.iter().chain(yw.iter()).map(|m| m.count_ones()).sum();
-            let mut promoted_1pin = false;
-            if y_np == 1 && !self.lines[idx].swept_pins.contains_key(&(ye, yw)) {
-                if let Some(yst) =
-                    build_state_with_explicit_pins(&self.root, self.ctx, one_sh, &ye, &yw)
-                {
-                    if let Some(ya) = apply_root_lead(&yst, self.ctx, first_lead) {
-                        let ysh = SharedState::from_state(&ya, self.ctx);
-                        let yws = extract_up_to_two_witnesses(&ya, self.ctx);
-                        let y_clean = !yws.is_empty()
-                            && yws.iter().all(|&(ew, ww)| {
-                                self.dd_concrete.reset_search_limits(Some(dd_b));
-                                let (ok, _) = self
-                                    .dd_concrete
-                                    .can_make(&ysh.to_dd_state(ew, ww), self.target);
-                                !self.dd_concrete.aborted() && ok
-                            });
-                        if y_clean {
-                            let wy = build_state_with_explicit_pins(
-                                &self.root,
-                                self.ctx,
-                                live_shapes,
-                                &ye,
-                                &yw,
-                            )
-                            .map_or(0, |s1| {
-                                uncovered_weight_vs_combo(
-                                    &self.root,
-                                    self.ctx,
-                                    &s1,
-                                    &self.lines[idx].combo,
-                                )
-                            });
-                            if wy > 0 {
-                                let e = self.lines[idx].queued_2pins.entry((ye, yw)).or_insert(0);
-                                *e = (*e).max(wy);
-                                promoted_1pin = true;
-                            }
-                        }
-                    }
-                }
-            }
+            let promoted_1pin = self.try_promote_deconditioned_1pin(
+                idx, first_lead, one_sh, cpe, cpw, p2e, p2w, dd_b,
+            );
             if !promoted_1pin && !self.lines[idx].swept_pins.contains_key(&(p2e, p2w)) {
                 let p2_np: u32 = p2e.iter().chain(p2w.iter()).map(|m| m.count_ones()).sum();
                 if p2_np <= 2 {

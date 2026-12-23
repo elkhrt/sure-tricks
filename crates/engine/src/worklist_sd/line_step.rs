@@ -1047,6 +1047,118 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
         }
 
+        // On a fresh unforbidden `<= 1`-pin root line with no cross-family `compat_reps`, attempt
+        // a fast joint 4-shape heavy-core synthesis (`clean_seed` + up to 3 heaviest DD-clean live
+        // sibling shapes) before constructing `combo`: replaces single-shape tactical shortcuts
+        // with a strategy valid across mainstream suit breaks in one PartitionTT pass (e.g. a
+        // safety play covering both `3-2` and `4-1` breaks immediately on spawn), rolling back
+        // cleanly with zero hint pollution if any top shape conflicts or exceeds budget.
+        let mut init_seed = clean_seed;
+        let init_npins = count_pins(&pe, &pw);
+        if conflict_parent.is_none()
+            && init_npins == 0
+            && compat_reps.is_empty()
+            && count_layouts(&clean_seed, self.ctx) > 1
+        {
+            let core4_b = self.cfg.initial_leaf_budget.max(350_000);
+            let first_c4_b = (core4_b / 4).max(80_000);
+            let live_sh = self.root.valid_shapes.and_not(self.dead_shapes);
+            let mut heavy_sibs: Vec<(u128, usize, State)> = Vec::new();
+            for si in live_sh.iter_ones() {
+                if clean_seed.valid_shapes.contains(si) {
+                    continue;
+                }
+                let mut one = ShapeSet::EMPTY;
+                one.set(si);
+                let Some(sst) = build_state_with_explicit_pins(&self.root, self.ctx, one, &pe, &pw)
+                else {
+                    continue;
+                };
+                let Some(sp) = apply_root_lead(&sst, self.ctx, first_lead) else {
+                    continue;
+                };
+                if self.has_cached_dd_loss(first_lead, si, &sp) {
+                    continue;
+                }
+                let sw = count_layouts(&sst, self.ctx);
+                if sw > 0 {
+                    heavy_sibs.push((sw, si, sp));
+                }
+            }
+            heavy_sibs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            // Doubling multi-shape core synthesis (`4 -> 8 -> 16 -> 32 -> ...`): begins with a
+            // 4-shape seed and keeps doubling across all DD-clean shapes whenever the previous
+            // joint solve finished in `<= core4_b / 8` nodes (~10ms), certifying 32-128+ shapes
+            // (including `4-1` safety plays) in one PartitionTT pass with zero latency on hard deals.
+            let mut core_sh = clean_seed.valid_shapes;
+            let mut sib_cursor = 0usize;
+            let mut target_extra = 3usize;
+            let mut clean_extra = 0usize;
+            loop {
+                let prev_extra = clean_extra;
+                let probe_limit = if prev_extra == 0 {
+                    10usize
+                } else {
+                    target_extra.saturating_mul(3)
+                };
+                let mut batch_sh = core_sh;
+                let mut probes = 0usize;
+                while clean_extra < target_extra
+                    && sib_cursor < heavy_sibs.len()
+                    && probes < probe_limit
+                {
+                    let (_, si, sp) = heavy_sibs[sib_cursor];
+                    sib_cursor += 1;
+                    probes += 1;
+                    let n_fl: u32 = sp.floating.iter().map(|m| m.count_ones()).sum();
+                    let (dd_loss, _, dd_ab) = phase_a_dd_loss(
+                        &mut self.dd_concrete,
+                        &sp,
+                        self.ctx,
+                        self.target,
+                        n_fl,
+                        core4_b / 8,
+                        true,
+                    );
+                    if let Some(lw) = dd_loss {
+                        self.record_dd_loss_witness(first_lead, si, lw);
+                        continue;
+                    }
+                    if !dd_ab {
+                        batch_sh.set(si);
+                        clean_extra += 1;
+                    }
+                }
+                if clean_extra == prev_extra {
+                    break;
+                }
+                let Some(core_st) =
+                    build_state_with_explicit_pins(&self.root, self.ctx, batch_sh, &pe, &pw)
+                else {
+                    break;
+                };
+                let Some(core_after) = apply_root_lead(&core_st, self.ctx, first_lead) else {
+                    break;
+                };
+                let c4_tx = self.solver.begin_hint_tx();
+                let step_c4_b = if prev_extra == 0 { first_c4_b } else { core4_b };
+                self.solver.reset_search_limits(Some(step_c4_b));
+                let (c4_ok, _) = self.solver.can_make(&core_after, self.ctx, self.target);
+                let c4_used = self.solver.nodes();
+                let c4_won = c4_ok && !self.solver.aborted();
+                self.solver.finish_hint_tx(c4_tx, c4_won);
+                if !c4_won {
+                    break;
+                }
+                core_sh = batch_sh;
+                init_seed = core_st;
+                if sib_cursor >= heavy_sibs.len() || c4_used.saturating_mul(4) > core4_b {
+                    break;
+                }
+                target_extra = target_extra.saturating_mul(2).saturating_add(1);
+            }
+        }
+
         let mut combo = SingleDummyCombination {
             layouts: 0,
             prob_pct: 0.0,
@@ -1059,7 +1171,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             self.ctx,
             self.total_layouts,
             &mut combo,
-            clean_seed,
+            init_seed,
         );
         for &(rep_st, _, _) in &compat_reps {
             for piece in subtract_combo_from_state(&self.root, self.ctx, &rep_st, &combo) {
