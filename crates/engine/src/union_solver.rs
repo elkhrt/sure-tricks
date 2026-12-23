@@ -604,20 +604,23 @@ fn can_make_union_tx(
         {
             return Some(false);
         }
-        // On non-trivial budgets:
-        // 1. If `hint_tt` is already warm, try `can_make_following_hints(&cond_st)` directly
-        //    (covers both two-sided `[A, B]` and one-sided `[base, pin]` unions in ~1ms).
-        // 2. Otherwise pre-solve one branch natively (MRV on two-sided `[A, B]` such as
-        //    `[W:♦K, W:♦J]` or `[W:♣Q, E:♦K]`; most-general branch on cold one-sided `[base, pin]`
-        //    such as `[3-2♠ unpinned, 4-1♠ E:♥K]` so its strategy cannot rely on the conditional
-        //    pin) — immediately proving `Some(false)` if that branch is unwinnable, or verifying
-        //    `cond_st` in milliseconds via `can_make_following_hints` when the strategy extends!
+        // On non-trivial 2-state conditional unions:
+        // - Two-sided `[A, B]` (`alt_* != 0`): try warm `can_make_following_hints`, then MRV
+        //   single-branch pre-solve + `can_make_following_hints` extension.
+        // - Cold one-sided `[base, pin]` (`!has_hints`): pre-solve the most-general branch `base`
+        //   and test `can_make_following_hints(&cond_st)` (never on warm one-sided probes, which
+        //   already missed Phase A hints and benefit from full `node_budget` joint `can_make`).
+        // Single-branch hints roll back cleanly whenever they fail to certify `cond_st`.
         let mut rem_b = node_budget;
         let is_two_sided =
             cond_st.has_cond() && (cond_st.alt_e != [0; 4] || cond_st.alt_w != [0; 4]);
         let has_hints = !solver.hint_tt_is_empty();
-        if cond_st.has_cond() && node_budget >= 80_000 && initial.len() == 2 {
-            if has_hints {
+        if cond_st.has_cond()
+            && (is_two_sided || !has_hints)
+            && node_budget >= 80_000
+            && initial.len() == 2
+        {
+            if is_two_sided && has_hints {
                 let h_cap = (node_budget / 8).max(20_000).min(rem_b);
                 solver.reset_search_limits(Some(h_cap));
                 if solver.can_make_following_hints(&cond_st, ctx, target) {
@@ -628,56 +631,54 @@ fn can_make_union_tx(
                     return Some(false);
                 }
             }
-            if is_two_sided || !has_hints {
-                let pre_idx = if is_two_sided {
-                    initial
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|&(_, st)| {
-                            let fl: u32 = st.floating.iter().map(|m| m.count_ones()).sum();
-                            (fl, st.valid_shapes.iter_ones().count())
-                        })
-                        .map(|(i, _)| i)
-                        .unwrap_or(0)
-                } else {
-                    initial
-                        .iter()
-                        .enumerate()
-                        .max_by_key(|&(_, st)| {
-                            let fl: u32 = st.floating.iter().map(|m| m.count_ones()).sum();
-                            (fl, std::cmp::Reverse(st.valid_shapes.iter_ones().count()))
-                        })
-                        .map(|(i, _)| i)
-                        .unwrap_or(0)
-                };
-                let mrv_cap = (node_budget / 4).min(rem_b);
-                if mrv_cap >= 10_000 {
-                    let pre_tx = solver.begin_hint_tx();
-                    solver.reset_search_limits(Some(mrv_cap));
-                    let (mrv_ok, _) = solver.can_make(&initial[pre_idx], ctx, target);
-                    let mrv_ab = solver.aborted();
-                    rem_b = rem_b.saturating_sub(solver.nodes());
-                    if !mrv_ab && !mrv_ok {
-                        solver.finish_hint_tx(pre_tx, false);
-                        return Some(false);
-                    }
-                    if !mrv_ab && mrv_ok {
-                        solver.finish_hint_tx(pre_tx, true);
-                        let ext_cap = (node_budget / 6).min(rem_b);
-                        if ext_cap >= 8_000 {
-                            solver.reset_search_limits(Some(ext_cap));
-                            if solver.can_make_following_hints(&cond_st, ctx, target) {
-                                return Some(true);
-                            }
-                            rem_b = rem_b.saturating_sub(solver.nodes());
-                            if !solver.aborted() && !solver.last_hint_restricted() {
-                                return Some(false);
-                            }
+            let pre_idx = if is_two_sided {
+                initial
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, st)| {
+                        let fl: u32 = st.floating.iter().map(|m| m.count_ones()).sum();
+                        (fl, st.valid_shapes.iter_ones().count())
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            } else {
+                initial
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|&(_, st)| {
+                        let fl: u32 = st.floating.iter().map(|m| m.count_ones()).sum();
+                        (fl, std::cmp::Reverse(st.valid_shapes.iter_ones().count()))
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            };
+            let mrv_cap = (node_budget / 4).min(rem_b);
+            if mrv_cap >= 10_000 {
+                let pre_tx = solver.begin_hint_tx();
+                solver.reset_search_limits(Some(mrv_cap));
+                let (mrv_ok, _) = solver.can_make(&initial[pre_idx], ctx, target);
+                let mrv_ab = solver.aborted();
+                rem_b = rem_b.saturating_sub(solver.nodes());
+                if !mrv_ab && !mrv_ok {
+                    solver.finish_hint_tx(pre_tx, false);
+                    return Some(false);
+                }
+                if !mrv_ab && mrv_ok {
+                    let ext_cap = (node_budget / 6).min(rem_b);
+                    if ext_cap >= 8_000 {
+                        solver.reset_search_limits(Some(ext_cap));
+                        if solver.can_make_following_hints(&cond_st, ctx, target) {
+                            solver.finish_hint_tx(pre_tx, true);
+                            return Some(true);
                         }
-                    } else {
-                        solver.finish_hint_tx(pre_tx, false);
+                        rem_b = rem_b.saturating_sub(solver.nodes());
+                        if !solver.aborted() && !solver.last_hint_restricted() {
+                            solver.finish_hint_tx(pre_tx, false);
+                            return Some(false);
+                        }
                     }
                 }
+                solver.finish_hint_tx(pre_tx, false);
             }
         }
         if rem_b == 0 {

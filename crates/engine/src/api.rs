@@ -1352,10 +1352,12 @@ pub fn solve_max_prob(
                         // Partner's card on the SAME trick — only annotate in brackets if interesting!
                         let is_discard = mv.suit() != led_suit && Some(mv.suit()) != ctx.trump;
                         let is_ruff = mv.suit() != led_suit && Some(mv.suit()) == ctx.trump;
-                        let is_overtake =
-                            mv.suit() == first_c.suit() && mv.rank() > first_c.rank() && mv.rank() >= 8;
+                        let is_high_live = cur.higher_live_count(mv.suit_idx(), mv.rank()) <= 4;
+                        let is_overtake = mv.suit() == first_c.suit()
+                            && mv.rank() > first_c.rank()
+                            && is_high_live;
                         if let Some(last) = out.last_mut() {
-                            if is_discard && mv.rank() >= 8 {
+                            if is_discard && is_high_live {
                                 *last = format!("{} (discarding {})", last, format_card_pretty(mv));
                             } else if is_ruff {
                                 *last = format!("{} (ruffing {})", last, format_card_pretty(mv));
