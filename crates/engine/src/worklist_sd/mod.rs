@@ -1232,8 +1232,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 if let Some(bi) = self.best_line_idx() {
                     let l = &self.lines[bi];
                     if l.steps_taken >= 6
-                        || (l.steps_taken >= 3
-                            && (l.combo.states.len() >= 2 || !l.queued_2pins.is_empty()))
+                        || (l.steps_taken >= 3 && l.combo.states.len() >= 2)
+                        || (l.steps_taken >= 1 && !l.queued_2pins.is_empty())
                     {
                         let prev = l.lb();
                         self.try_resweep_line_active_pin(bi, false);

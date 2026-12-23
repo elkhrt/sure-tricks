@@ -651,13 +651,22 @@ fn can_make_union_tx(
                 solver.reset_search_limits(Some(mrv_cap));
                 let (mrv_ok, _) = solver.can_make(&initial[pre_idx], ctx, target);
                 let mrv_ab = solver.aborted();
-                rem_b = rem_b.saturating_sub(solver.nodes());
+                let mrv_used = solver.nodes();
+                rem_b = rem_b.saturating_sub(mrv_used);
                 if !mrv_ab && !mrv_ok {
                     solver.finish_hint_tx(pre_tx, false);
                     return Some(false);
                 }
                 if !mrv_ab && mrv_ok {
-                    let ext_cap = (node_budget / 6).min(rem_b);
+                    // When the constrained branch solved almost instantly (`<= budget/16`, e.g. a
+                    // 1-pin finesse locking the entry/finesse order), invest up to `budget/3`
+                    // certifying the looser sibling branch's offside continuation under those hints.
+                    let ext_raw = if mrv_used <= node_budget / 16 {
+                        node_budget / 2
+                    } else {
+                        node_budget / 3
+                    };
+                    let ext_cap = ext_raw.min(rem_b);
                     if ext_cap >= 8_000 {
                         solver.reset_search_limits(Some(ext_cap));
                         if solver.can_make_following_hints(&cond_st, ctx, target) {

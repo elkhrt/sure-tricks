@@ -533,7 +533,7 @@ pub struct Solver {
 impl Solver {
     pub fn new(config: SolveConfig) -> Self {
         let tt = TranspositionTable::new_mb(config.tt_mb);
-        let dd_mb = (config.tt_mb / 2).clamp(1, 16);
+        let dd_mb = (config.tt_mb / 2).max(1);
         let dd_solver = DdSolver::new(dd_mb);
         Self {
             config,
@@ -912,18 +912,19 @@ impl Solver {
     /// Fast sound DD-witness upper-bound check on a symbolic state: extracts one concrete layout
     /// consistent with `state` and checks if declarer cannot even make `target_total_ns` tricks
     /// double-dummy within `node_budget` DD nodes. Returns `(definitely_dead, nodes_used)`.
-    /// Extracts a concrete `(east, west)` witness from `state.cond_shapes` (with `cond_e`/`cond_w`
-    /// pinned to East/West), if `state` is a native conditional union (`!cond_shapes.is_empty()`).
+    /// Extracts a concrete `(east, west)` witness from the second branch of a native two-branch
+    /// conditional union (`state.has_cond()`) with the requested floating-card polarity.
     fn extract_cond_witness(
         state: &State,
         ctx: &RootContext,
+        high_to_east: bool,
     ) -> Option<([u16; 4], [u16; 4])> {
         if !state.has_cond() {
             return None;
         }
         let (_, b2) = state.split_cond_branches(ctx);
         let sidx = b2.valid_shapes.iter_ones().next()?;
-        b2.extract_witness_for_shape(ctx, sidx)
+        b2.extract_witness_for_shape_polarity(ctx, sidx, high_to_east)
     }
 
     /// Fast concrete double-dummy witness refutation: returns `(true, nodes_used)` if a sampled
@@ -940,14 +941,14 @@ impl Solver {
         (dead, used)
     }
 
-    /// Sound concrete-witness refutation check across primary (and optionally opposite-polarity
-    /// high-to-East) plus conditional-branch witnesses. Returns `(true, used, dd_mr)` ONLY when
-    /// `DdSolver` proves without aborting that a valid concrete layout in `state` cannot reach
-    /// `target_total_ns` even double-dummy. On plain single-branch states (`!state.has_cond()`),
-    /// `dd_mr` is a sound Ginsberg partition-relevance witness for `state` because every state in
-    /// the same `PartitionTT` bucket has identical `(valid_shapes, played_e, pe_len, fl_len)` and
-    /// therefore maps all cards `>= dd_mr[s]` to the exact same `(N, S, E, W)` relative owners
-    /// under both `low_to_east` and `high_to_east`.
+    /// Sound concrete-witness refutation check across primary and conditional branches (plus
+    /// opposite-polarity high-to-East witnesses when `dual_polarity` is set). Returns
+    /// `(true, used, dd_mr)` ONLY when `DdSolver` proves without aborting that a valid concrete
+    /// layout in `state` cannot reach `target_total_ns` even double-dummy. `dd_mr` is an exact
+    /// partition-relevance witness on both single-branch and two-branch conditional states because
+    /// every bucket match preserves `(valid_shapes, cond_shapes, played_e)` and exact per-suit
+    /// cardinalities of all 11 owner codes `0..=10`, so `DdSolver`'s rank-permutation invariance
+    /// below `dd_mr[s]` lifts directly to both branches' low-to-East and high-to-East witnesses.
     fn dd_witness_fails_inner(
         &mut self,
         state: &State,
@@ -959,7 +960,6 @@ impl Solver {
         if node_budget < 256 {
             return (false, 0, [0; 4]);
         }
-        let plain = !state.has_cond();
         let mut used_total = 0u64;
         let mut first_pair: Option<([SuitMask; 4], [SuitMask; 4])> = None;
         let first_sidx = state.valid_shapes.iter_ones().next();
@@ -971,7 +971,7 @@ impl Solver {
                 let (ok, _, dd_mr) = self.dd_solver.can_make_full(&dd_state, target_total_ns);
                 used_total = used_total.saturating_add(self.dd_solver.nodes());
                 if !self.dd_solver.aborted() && !ok {
-                    return (true, used_total, if plain { dd_mr } else { [0; 4] });
+                    return (true, used_total, dd_mr);
                 }
             }
         }
@@ -987,28 +987,43 @@ impl Solver {
                             self.dd_solver.can_make_full(&dd_state, target_total_ns);
                         used_total = used_total.saturating_add(self.dd_solver.nodes());
                         if !self.dd_solver.aborted() && !ok {
-                            return (true, used_total, if plain { dd_mr } else { [0; 4] });
+                            return (true, used_total, dd_mr);
                         }
                     }
                 }
             }
         }
-        // If `state` is a native conditional union (`cond_shapes != EMPTY`), also test a concrete
-        // witness from `cond_shapes`! Any move that fails on the conditional branch is pruned
-        // in ~0.3ms instead of burning millions of nodes on `valid_shapes`!
+        // If `state` is a native two-branch conditional union, also test Branch 2 (both polarities
+        // when `dual_polarity` is enabled) so moves failing on either branch are refuted in <0.2ms.
         let rem_b = if dual_polarity {
             node_budget
         } else {
             node_budget.saturating_sub(used_total)
         };
-        if rem_b >= 256 {
-            if let Some((e_hand, w_hand)) = Self::extract_cond_witness(state, ctx) {
+        if rem_b >= 256 && state.has_cond() {
+            let mut cond_first: Option<([SuitMask; 4], [SuitMask; 4])> = None;
+            if let Some((e_hand, w_hand)) = Self::extract_cond_witness(state, ctx, false) {
+                cond_first = Some((e_hand, w_hand));
                 let dd_state = DdState::from_concrete(state, ctx, e_hand, w_hand);
                 self.dd_solver.reset_search_limits(Some(rem_b));
-                let (ok, _, _) = self.dd_solver.can_make_full(&dd_state, target_total_ns);
+                let (ok, _, dd_mr) = self.dd_solver.can_make_full(&dd_state, target_total_ns);
                 used_total = used_total.saturating_add(self.dd_solver.nodes());
                 if !self.dd_solver.aborted() && !ok {
-                    return (true, used_total, [0; 4]);
+                    return (true, used_total, dd_mr);
+                }
+            }
+            if dual_polarity {
+                if let Some((eh, wh)) = Self::extract_cond_witness(state, ctx, true) {
+                    if cond_first != Some((eh, wh)) {
+                        let dd_state = DdState::from_concrete(state, ctx, eh, wh);
+                        self.dd_solver.reset_search_limits(Some(rem_b));
+                        let (ok, _, dd_mr) =
+                            self.dd_solver.can_make_full(&dd_state, target_total_ns);
+                        used_total = used_total.saturating_add(self.dd_solver.nodes());
+                        if !self.dd_solver.aborted() && !ok {
+                            return (true, used_total, dd_mr);
+                        }
+                    }
                 }
             }
         }
@@ -1133,7 +1148,7 @@ impl Solver {
             }
             // Also include a concrete witness from `cond_shapes` when solving a native
             // conditional union, so root moves that fail the conditional branch are pruned!
-            if let Some((ew, ww)) = Self::extract_cond_witness(state, ctx) {
+            if let Some((ew, ww)) = Self::extract_cond_witness(state, ctx, false) {
                 let dd = DdState::from_concrete(state, ctx, ew, ww);
                 self.dd_solver.reset_search_limits(Some(w_cap));
                 let (w_ok, _, _) = self.dd_solver.can_make_full(&dd, target_total_ns);
@@ -2056,11 +2071,10 @@ impl Solver {
                         && use_id
                         && (state.trick_len == 0 || self.nodes == 1)
                         && !self.follow_hints_only
-                        && !state.has_cond()
                         && rem >= 6
                         && ((mi > 0 && (slice == 8_192 || slice == 16_384))
                             || ((mi == 0 || high_slack) && (slice == 32_768 || slice == 65_536)))
-                        && next.floating != [0; 4];
+                        && (next.floating != [0; 4] || next.has_cond());
                     if (cond_dd_now || dual_dd_now) && next.tricks_ns < target_total_ns {
                         let max_dd = if dual_dd_now && high_slack && slice >= 32_768 {
                             32_000
@@ -2094,7 +2108,7 @@ impl Solver {
                                 }
                             }
                             if dead {
-                                if state.trick_len == 0 && !next.has_cond() {
+                                if state.trick_len == 0 {
                                     let (run_last, run_top) = run_bounds[c.0 as usize];
                                     let cs = c.suit_idx();
                                     if run_top > run_last && dd_mr[cs] <= run_top {

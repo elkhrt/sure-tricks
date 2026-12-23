@@ -67,7 +67,7 @@ pub(super) mod parallel_phase_a {
                         .map(|c| c.get())
                         .unwrap_or(4)
                 })
-                .clamp(1, 16);
+                .max(1);
             rayon::ThreadPoolBuilder::new()
                 .num_threads(n)
                 .thread_name(|i| format!("sure-tricks-pa-{}", i))

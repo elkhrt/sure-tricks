@@ -1361,22 +1361,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             // warming runs on the incumbent via `try_resweep_line_active_pin`.
             self.sweep_pin_with_hints(idx, [0; 4], [0; 4], sweep_b, false, false, false);
         }
-        // E<->W defender symmetry: if a freshly spawned 1-pin line `(x in E)` has uncovered
-        // complement `(x in W)` (e.g. two-way suit combination `♥J(W) ⊔ ♥J(E)` or either-side
-        // squeeze `♦K(E) ⊔ ♦K(W)`), immediately try sweeping `(pw, pe)` directly into the line!
+        // E<->W defender symmetry: warm `(pw, pe)` synchronously on low-coverage two-way guesses
+        // (`< 1/6` of layouts, e.g. a two-way jack/queen locate); on high-coverage one-way
+        // finesses, defer warm mirror probing to `try_resweep_line_active_pin` after primary leads
+        // and fallback 1-pins (hint-only harvest already ran when `(pe, pw)` merged).
         if seed_npins == 1
+            && conflict_parent.is_none()
             && count_layouts(&clean_seed, self.ctx) > 1
+            && self.lines[idx].lb().saturating_mul(6) < self.total_layouts
             && !self.lines[idx].swept_pins.contains_key(&(pw, pe))
         {
-            self.sweep_pin_with_hints(
-                idx,
-                pw,
-                pe,
-                sweep_b,
-                false,
-                false,
-                conflict_parent.is_none(),
-            );
+            self.sweep_pin_with_hints(idx, pw, pe, sweep_b, false, false, true);
         }
         if conflict_parent.is_none() && count_layouts(&clean_seed, self.ctx) > 1 {
             let mut peer_pins: Vec<([u16; 4], [u16; 4])> = Vec::new();

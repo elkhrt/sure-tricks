@@ -172,6 +172,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             return false;
         };
         let pre_up = self.lines[idx].lb();
+        // On a broad single-family core (`>= 16` shapes already merged), defer expensive multi-shape
+        // core re-synthesis on microscopic `< lb / (32 * budget_scale)` tail slivers to escalated
+        // re-sweeps so primary disjunctive families expand first without 5s latency spikes.
+        if self.lines[idx].combo.states.len() == 1
+            && self.lines[idx].combo.states[0].valid_shapes.count_ones() >= 16
+        {
+            let tail_scale = 32u128.saturating_mul((budget / 400_000).max(1) as u128);
+            if uw.max(rejected_w).saturating_mul(tail_scale) < pre_up {
+                return false;
+            }
+        }
         if !self.try_monotone_sliver_upgrade(
             idx,
             first_lead,
@@ -1298,12 +1309,33 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         && tot_nodes < tot_cap
                         && w.saturating_mul(160) >= old_lb.max(cert_w)
                     {
-                        ok = try_synth(cand_sh, &mut self.solver, synth_b, &mut cert_nodes);
-                        let rnodes = self.solver.nodes();
-                        resynth_nodes = resynth_nodes.saturating_add(rnodes);
-                        tot_nodes = tot_nodes.saturating_add(rnodes);
-                        if !ok {
-                            fail_nodes = fail_nodes.saturating_add(rnodes);
+                        // Necessary-condition screen: skip full multi-shape `try_synth` if single
+                        // shape `si` is unconditionally unwinnable on its own.
+                        let mut one = ShapeSet::EMPTY;
+                        one.set(si);
+                        let solo_dead = if let Some(st_a) = build_after(one) {
+                            let solo_tx = self.solver.begin_hint_tx();
+                            self.solver.reset_search_limits(Some(one_b));
+                            let (solo_ok, _) = self.solver.can_make(&st_a, self.ctx, self.target);
+                            let dead = !solo_ok && !self.solver.aborted();
+                            let solo_used = self.solver.nodes();
+                            self.solver.finish_hint_tx(solo_tx, false);
+                            tot_nodes = tot_nodes.saturating_add(solo_used);
+                            if dead {
+                                fail_nodes = fail_nodes.saturating_add(solo_used);
+                            }
+                            dead
+                        } else {
+                            true
+                        };
+                        if !solo_dead {
+                            ok = try_synth(cand_sh, &mut self.solver, synth_b, &mut cert_nodes);
+                            let rnodes = self.solver.nodes();
+                            resynth_nodes = resynth_nodes.saturating_add(rnodes);
+                            tot_nodes = tot_nodes.saturating_add(rnodes);
+                            if !ok {
+                                fail_nodes = fail_nodes.saturating_add(rnodes);
+                            }
                         }
                     } else if !ok {
                         fail_nodes = fail_nodes.saturating_add(used);
