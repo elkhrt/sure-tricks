@@ -88,15 +88,17 @@ pub(super) mod parallel_phase_a {
     pub(in super::super) enum PhaseAOutcome {
         DdLoss(([SuitMask; 4], [SuitMask; 4]), u64),
         Win,
-        NonWin(u64),
+        NonWin(u64, u64),
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn run_phase_a(
         to_check: &[(u32, u128, State, State)],
         ctx: &RootContext,
         target: u8,
         phase_a_b: u64,
         full_covering: bool,
+        run_dd: bool,
         active_hints: &[(u64, Card)],
         hint_epoch: u64,
     ) -> Vec<PhaseAOutcome> {
@@ -107,14 +109,14 @@ pub(super) mod parallel_phase_a {
                     WORKER.with(|cell| {
                         let mut borrow = cell.borrow_mut();
                         let w = borrow.get_or_insert_with(PhaseAWorker::new);
-                        w.dd.clear();
+                        if run_dd {
+                            w.dd.clear();
+                        }
                         let mut solver_ready = false;
                         let mut out = Vec::with_capacity(chunk.len());
-                        let dd_abort_cap = 4u32.saturating_add(super::sat_u32(phase_a_b / 200_000));
-                        let mut dd_aborts = 0u32;
-                        let mut dd_kills = 0u32;
                         for &(n_fl, _, _, probe) in chunk {
-                            if dd_kills > 0 || dd_aborts < dd_abort_cap {
+                            let mut dd_ab_nodes = 0u64;
+                            if run_dd {
                                 let (lw, dd_n, ab) = super::phase_a_dd_loss(
                                     &mut w.dd,
                                     &probe,
@@ -125,16 +127,15 @@ pub(super) mod parallel_phase_a {
                                     full_covering,
                                 );
                                 if let Some(lw) = lw {
-                                    dd_kills += 1;
                                     out.push(PhaseAOutcome::DdLoss(lw, dd_n));
                                     continue;
                                 }
                                 if ab {
-                                    dd_aborts += 1;
+                                    dd_ab_nodes = dd_n;
                                 }
                             }
                             if phase_a_b == 0 {
-                                out.push(PhaseAOutcome::NonWin(0));
+                                out.push(PhaseAOutcome::NonWin(0, dd_ab_nodes));
                                 continue;
                             }
                             if !solver_ready {
@@ -147,7 +148,7 @@ pub(super) mod parallel_phase_a {
                             if w.solver.can_make_following_hints(&probe, ctx, target) {
                                 out.push(PhaseAOutcome::Win);
                             } else {
-                                out.push(PhaseAOutcome::NonWin(w.solver.nodes()));
+                                out.push(PhaseAOutcome::NonWin(w.solver.nodes(), dd_ab_nodes));
                             }
                         }
                         out

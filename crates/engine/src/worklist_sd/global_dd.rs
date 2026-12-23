@@ -573,14 +573,20 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         break;
                     }
                     if !ok1 {
-                        let mut diffs: Vec<(u8, usize, u16, bool)> = Vec::new();
+                        let mut diffs: Vec<(u32, usize, u16, bool)> = Vec::new();
                         for s in 0..4 {
+                            let live_s = next_sym.live_cards_in_suit(s);
                             let mut m = (e0[s] ^ e1[s]) & state.floating[s] & next_sym.floating[s];
                             while m != 0 {
                                 let r = 15 - m.leading_zeros() as u8;
                                 let bit = 1u16 << r;
                                 m ^= bit;
-                                diffs.push((r, s, bit, (e0[s] & bit) != 0));
+                                diffs.push((
+                                    (live_s & (bit - 1)).count_ones(),
+                                    s,
+                                    bit,
+                                    (e0[s] & bit) != 0,
+                                ));
                             }
                         }
                         diffs.sort_unstable_by(|a, b| b.0.cmp(&a.0));

@@ -647,7 +647,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             //      DD pre-filter + hint-guided search in parallel, applying the exact same anytime
             //      `phase_a_fail_cap` and blame-free cold-suit-length dampening as sequential mode
             //      while propagating wave-1 hint discoveries into wave 2+ with zero clobbering.
+            let dd_abort_cap = 4u32.saturating_add(sat_u32(budget / 1_600_000));
             let mut pa_fail_nodes = 0u64;
+            let mut dd_aborts = 0u32;
+            let mut dd_kills = 0u32;
             let mut any_pa_win = false;
             let mut sl_wins = [[0u16; 14]; 4];
             let mut sl_fails = [[0u16; 14]; 4];
@@ -723,12 +726,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         win_weight = win_weight.saturating_add(uncov);
                         continue;
                     }
-                    let eff_pa_cap = if any_pa_win {
+                    let eff_pa_cap = if any_pa_win || phase_a_b == 0 {
                         phase_a_fail_cap
                     } else {
                         phase_a_cold_cap
                     };
-                    if phase_a_b > 0 && pa_fail_nodes >= eff_pa_cap {
+                    if pa_fail_nodes >= eff_pa_cap {
                         non_winners.push((n_fl, uncov, sh_st, probe));
                         continue;
                     }
@@ -757,12 +760,20 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     hint_epoch = parallel_phase_a::next_hint_epoch();
                     hints_dirty = false;
                 }
+                let run_dd = dd_kills > 0 || dd_aborts < dd_abort_cap;
+                if phase_a_b == 0 && !run_dd {
+                    for &item in &wave {
+                        non_winners.push(item);
+                    }
+                    continue;
+                }
                 let outcomes = parallel_phase_a::run_phase_a(
                     &wave,
                     self.ctx,
                     self.target,
                     phase_a_b,
                     swept_n_pins <= 1,
+                    run_dd,
                     &active_hints,
                     hint_epoch,
                 );
@@ -771,6 +782,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     let sh = self.ctx.shapes[sidx];
                     match outcome {
                         parallel_phase_a::PhaseAOutcome::DdLoss(lw, dd_n) => {
+                            dd_kills += 1;
                             pa_fail_nodes = pa_fail_nodes.saturating_add(dd_n / 4);
                             self.record_dd_loss_witness(first_lead, sidx, lw);
                             if swept_n_pins <= 1 {
@@ -786,7 +798,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             winners.push(sh_st);
                             win_weight = win_weight.saturating_add(uncov);
                         }
-                        parallel_phase_a::PhaseAOutcome::NonWin(used) => {
+                        parallel_phase_a::PhaseAOutcome::NonWin(used, dd_ab_n) => {
+                            if dd_ab_n > 0 {
+                                dd_aborts += 1;
+                                pa_fail_nodes = pa_fail_nodes.saturating_add(dd_ab_n / 2);
+                            }
                             pa_fail_nodes = pa_fail_nodes.saturating_add(used);
                             if phase_a_b > 0 {
                                 let mut non_hot_cnt = 0u8;
@@ -2714,7 +2730,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 if p_gain.saturating_mul(32) >= pre_lb.max(1)
                     && !self.lines[idx].swept_pins.contains_key(&(p_pw, p_pe))
                 {
-                    let warm_mir = self.lines[idx].lb().saturating_mul(6) < self.total_layouts;
+                    let warm_mir = sync_sweeps < max_sync_sweeps
+                        && self.lines[idx].lb().saturating_mul(6) < self.total_layouts;
+                    if warm_mir {
+                        sync_sweeps += 1;
+                    }
                     let mir_b = self.stepped_pin_sweep_budget(idx, p_pw, p_pe, sweep_b, false);
                     self.sweep_pin_with_hints(idx, p_pw, p_pe, mir_b, false, false, warm_mir);
                 }

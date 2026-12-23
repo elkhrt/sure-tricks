@@ -69,19 +69,25 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             && new_npins <= 1
             && self.lines[idx].forbidden.is_empty()
             && old_lb.saturating_mul(10) < self.total_layouts
-            && sh_w.saturating_mul(8) >= old_lb
+            && sh_w.saturating_mul(16) >= old_lb
             && {
-                let hi_w: u128 = self.lines[idx]
-                    .combo
-                    .states
-                    .iter()
-                    .filter(|s| {
-                        let (spe, spw) = explicit_pins_relative_to_root(s, &self.root, self.ctx);
-                        count_pins(&spe, &spw) > new_npins
-                    })
-                    .map(|s| count_layouts(s, self.ctx))
-                    .sum();
-                hi_w.saturating_mul(4) >= old_lb.saturating_mul(3)
+                let mut hi_w = 0u128;
+                let mut repl_w = 0u128;
+                let mut same_shapes = 0u32;
+                for s in &self.lines[idx].combo.states {
+                    let (spe, spw) = explicit_pins_relative_to_root(s, &self.root, self.ctx);
+                    let w = count_layouts(s, self.ctx);
+                    if (spe, spw) == (pe, pw) {
+                        repl_w = repl_w.saturating_add(w);
+                        same_shapes = same_shapes.saturating_add(s.valid_shapes.count_ones());
+                    } else if count_pins(&spe, &spw) > new_npins.max(1) {
+                        hi_w = hi_w.saturating_add(w);
+                        repl_w = repl_w.saturating_add(w);
+                    }
+                }
+                hi_w > 0
+                    && same_shapes <= 8
+                    && repl_w.saturating_mul(4) >= old_lb.saturating_mul(3)
             };
         if sh_w <= old_lb && !family_generalize {
             return false;
@@ -1692,6 +1698,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
 
         self.solver.finish_hint_tx(core_tx, true);
         self.solver.finish_hint_tx(tx, true);
+        // `try_same_family_chunked_core_upgrade` already scanned every live `(pe, pw)` shape at
+        // `synth_b = 2 * warm_b`, so avoid re-sweeping `(pe, pw)` synchronously at `warm_b`
+        // (which wasted 3-4s on already-rejected shapes and re-entered sliver upgrade at `warm_b`);
+        // instead record `warm_b` for anytime `2 * warm_b` re-sweep escalation and, on 1-pin cores,
+        // queue 2-pin/complement refinements (plus a fast hint-only partial-`D` sweep if forbidden).
         self.commit_upgraded_line_combo(
             idx,
             new_combo,
@@ -1699,8 +1710,22 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             returned,
             warm_b,
             old_ub,
-            sweep_after.then_some((pe, pw)),
+            None,
         );
+        if sweep_after {
+            self.lines[idx]
+                .swept_pins
+                .entry((pe, pw))
+                .and_modify(|b| *b = (*b).max(warm_b))
+                .or_insert(warm_b);
+            if !self.lines[idx].forbidden.is_empty() {
+                self.sweep_pin_with_hints(idx, pe, pw, warm_b, false, false, false);
+            }
+            if count_pins(&pe, &pw) == 1 {
+                self.enqueue_1pin_refinements_after_chunked_spawn(idx, first_lead, pe, pw, warm_b);
+                self.enqueue_1pin_complement_fallbacks(idx, first_lead, pe, pw, warm_b);
+            }
+        }
         true
     }
 
