@@ -604,15 +604,21 @@ fn can_make_union_tx(
         {
             return Some(false);
         }
-        // On non-trivial budgets, run a fast MRV single-branch pre-solve ONLY on two-sided
-        // conditional unions (`alt_* != 0`, e.g. `[♥J(W), ♥J(E)]` or `[♣Q(W), ♦K(E)]`), preserving
-        // the full `node_budget` for `Solver::can_make(&cond_st)` on one-sided `[base, pin]` unions!
+        // On non-trivial budgets:
+        // 1. If `hint_tt` is already warm, try `can_make_following_hints(&cond_st)` directly
+        //    (covers both two-sided `[A, B]` and one-sided `[base, pin]` unions in ~1ms).
+        // 2. Otherwise pre-solve one branch natively (MRV on two-sided `[A, B]` such as
+        //    `[W:♦K, W:♦J]` or `[W:♣Q, E:♦K]`; most-general branch on cold one-sided `[base, pin]`
+        //    such as `[3-2♠ unpinned, 4-1♠ E:♥K]` so its strategy cannot rely on the conditional
+        //    pin) — immediately proving `Some(false)` if that branch is unwinnable, or verifying
+        //    `cond_st` in milliseconds via `can_make_following_hints` when the strategy extends!
         let mut rem_b = node_budget;
         let is_two_sided =
             cond_st.has_cond() && (cond_st.alt_e != [0; 4] || cond_st.alt_w != [0; 4]);
-        if is_two_sided && node_budget >= 80_000 && initial.len() == 2 {
-            if !solver.hint_tt_is_empty() {
-                let h_cap = (node_budget / 8).max(20_000);
+        let has_hints = !solver.hint_tt_is_empty();
+        if cond_st.has_cond() && node_budget >= 80_000 && initial.len() == 2 {
+            if has_hints {
+                let h_cap = (node_budget / 8).max(20_000).min(rem_b);
                 solver.reset_search_limits(Some(h_cap));
                 if solver.can_make_following_hints(&cond_st, ctx, target) {
                     return Some(true);
@@ -622,22 +628,55 @@ fn can_make_union_tx(
                     return Some(false);
                 }
             }
-            let mrv_idx = initial
-                .iter()
-                .enumerate()
-                .min_by_key(|&(_, st)| {
-                    let fl: u32 = st.floating.iter().map(|m| m.count_ones()).sum();
-                    (fl, st.valid_shapes.iter_ones().count())
-                })
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            let mrv_cap = (node_budget / 4).min(rem_b);
-            if mrv_cap >= 10_000 {
-                solver.reset_search_limits(Some(mrv_cap));
-                let (mrv_ok, _) = solver.can_make(&initial[mrv_idx], ctx, target);
-                rem_b = rem_b.saturating_sub(solver.nodes());
-                if !solver.aborted() && !mrv_ok {
-                    return Some(false);
+            if is_two_sided || !has_hints {
+                let pre_idx = if is_two_sided {
+                    initial
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|&(_, st)| {
+                            let fl: u32 = st.floating.iter().map(|m| m.count_ones()).sum();
+                            (fl, st.valid_shapes.iter_ones().count())
+                        })
+                        .map(|(i, _)| i)
+                        .unwrap_or(0)
+                } else {
+                    initial
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|&(_, st)| {
+                            let fl: u32 = st.floating.iter().map(|m| m.count_ones()).sum();
+                            (fl, std::cmp::Reverse(st.valid_shapes.iter_ones().count()))
+                        })
+                        .map(|(i, _)| i)
+                        .unwrap_or(0)
+                };
+                let mrv_cap = (node_budget / 4).min(rem_b);
+                if mrv_cap >= 10_000 {
+                    let pre_tx = solver.begin_hint_tx();
+                    solver.reset_search_limits(Some(mrv_cap));
+                    let (mrv_ok, _) = solver.can_make(&initial[pre_idx], ctx, target);
+                    let mrv_ab = solver.aborted();
+                    rem_b = rem_b.saturating_sub(solver.nodes());
+                    if !mrv_ab && !mrv_ok {
+                        solver.finish_hint_tx(pre_tx, false);
+                        return Some(false);
+                    }
+                    if !mrv_ab && mrv_ok {
+                        solver.finish_hint_tx(pre_tx, true);
+                        let ext_cap = (node_budget / 6).min(rem_b);
+                        if ext_cap >= 8_000 {
+                            solver.reset_search_limits(Some(ext_cap));
+                            if solver.can_make_following_hints(&cond_st, ctx, target) {
+                                return Some(true);
+                            }
+                            rem_b = rem_b.saturating_sub(solver.nodes());
+                            if !solver.aborted() && !solver.last_hint_restricted() {
+                                return Some(false);
+                            }
+                        }
+                    } else {
+                        solver.finish_hint_tx(pre_tx, false);
+                    }
                 }
             }
         }
@@ -673,6 +712,32 @@ fn can_make_union_tx(
             nodes = nodes.saturating_add(s_nodes);
             if s_ok {
                 return Some(true);
+            }
+            // Decomposable O(k) locked-domain extension for multi-state (`>= 3`) unions: fills any
+            // fresh unlocked show-out slots one state at a time while freezing all public strategy
+            // keys observed by prior states (exact zero-fusion, orders of magnitude faster than
+            // walking 15-30 states simultaneously in `can_make_union_inner`).
+            if initial.len() >= 3 && solver.use_quick_tricks() && nodes < node_budget {
+                let ext_cap = (node_budget / 6).min(node_budget.saturating_sub(nodes));
+                if ext_cap >= 16_000 {
+                    let fill_cap = (ext_cap / 2).max(8_000);
+                    let mut locked = LockedHintSet::new();
+                    let (e_ok, e_nodes) = extend_strict_hints_with_hull(
+                        &initial,
+                        hull,
+                        &mut locked,
+                        ctx,
+                        target,
+                        solver,
+                        ext_cap,
+                        fill_cap,
+                        2,
+                    );
+                    nodes = nodes.saturating_add(e_nodes);
+                    if e_ok {
+                        return Some(true);
+                    }
+                }
             }
         }
         let root_tricks = initial.first().map_or(0, |s| s.tricks_played);
@@ -770,6 +835,34 @@ fn can_make_union_tx(
                 return Some(false);
             }
             if !solver.aborted() && mrv_ok && nodes < node_budget {
+                if initial.len() >= 3 && solver.use_quick_tricks() {
+                    let ext_cap = (node_budget / 6).min(node_budget.saturating_sub(nodes));
+                    if ext_cap >= 16_000 {
+                        let mut hull = ShapeSet::EMPTY;
+                        for s in &initial {
+                            hull = hull.or(s.valid_shapes);
+                        }
+                        let mut locked = LockedHintSet::new();
+                        let (e_ok, e_nodes) = extend_strict_hints_with_hull(
+                            &initial,
+                            hull,
+                            &mut locked,
+                            ctx,
+                            target,
+                            solver,
+                            ext_cap,
+                            (ext_cap / 2).max(8_000),
+                            2,
+                        );
+                        nodes = nodes.saturating_add(e_nodes);
+                        if e_ok {
+                            return Some(true);
+                        }
+                    }
+                }
+                if nodes >= node_budget {
+                    return None;
+                }
                 let hint_cap2 = (node_budget / 3)
                     .min(node_budget.saturating_sub(nodes))
                     .max(1);
@@ -1847,6 +1940,18 @@ fn union_trick_start_check(
         hull
     };
 
+    if ctx.trump.is_some() && solver.use_quick_tricks() {
+        let need_ew = rem - need_rem + 1;
+        if states
+            .iter()
+            .any(|st| crate::solver::opp_trump_tricks_refute(st, ctx, need_ew).is_some())
+        {
+            if let Some(key) = memo_key {
+                solver.store_union_cache(key.into_owned(), false, None);
+            }
+            return Some(false);
+        }
+    }
     if s0.lead.is_declarer_side() {
         if need_rem == rem && crate::solver::declarer_must_lose_first_trick(s0, ctx).is_some() {
             if let Some(key) = memo_key {
@@ -2168,6 +2273,22 @@ fn can_make_union_inner(
         }
         if !locked_single {
             s0.legal_moves_equiv_buf(ctx, &mut moves);
+            if s0.trick_len > 0
+                && moves.len() >= 2
+                && need_rem.saturating_add(1) >= rem
+                && !follow_hints_only
+                && solver.use_quick_tricks()
+            {
+                crate::solver::prune_zero_slack_declarer_moves_no_runs(
+                    &s0,
+                    ctx,
+                    need_rem == rem,
+                    &mut moves,
+                );
+                if moves.is_empty() {
+                    return Some(false);
+                }
+            }
         }
         if moves.len() > 1 {
             solver.order_moves(&s0, ctx, ply, hint, &mut moves);

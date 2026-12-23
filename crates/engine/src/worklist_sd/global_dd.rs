@@ -1553,15 +1553,21 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         };
         let mut diffs: Vec<(u8, usize, u16, bool)> = Vec::new();
         for s in 0..4 {
-            let mut m = (e_ok[s] ^ e_bad[s]) & r_st.floating[s] & r_after.floating[s];
+            let diff_s = (e_ok[s] ^ e_bad[s]) & r_st.floating[s] & r_after.floating[s];
+            let mut m = r_after.run_top_mask(s, diff_s);
             while m != 0 {
                 let r = 15 - m.leading_zeros() as u8;
                 let bit = 1u16 << r;
                 m ^= bit;
-                diffs.push((r, s, bit, (e_ok[s] & bit) != 0));
+                diffs.push((
+                    r_after.higher_live_count(s, r),
+                    s,
+                    bit,
+                    (e_ok[s] & bit) != 0,
+                ));
             }
         }
-        diffs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        diffs.sort_unstable_by_key(|&(hl, s, _, in_e)| (hl, s, !in_e));
 
         let mut split_choice: Option<(usize, u16, bool)> = None;
         let mut pins: Vec<([u16; 4], [u16; 4])> = Vec::new();

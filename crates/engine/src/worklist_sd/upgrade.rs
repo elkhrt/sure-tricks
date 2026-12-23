@@ -43,6 +43,110 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         }
     }
 
+    /// Exact strictly-monotonic core supersede: when `lines[idx]` seeded on a tiny multi-pin sliver
+    /// (`!has_vc_unmergeable`, `forbidden`-clean on `sh_st`) and a single `<= 1`-pin shape `sh_st`
+    /// alone has strictly more layouts than `lines[idx].lb()` (`sh_w > old_lb`) and is proven
+    /// individually SD-winnable (with an active `solo_tx` containing ONLY `sh_st`'s clean strategy
+    /// on top of a cleared `hint_tt`), atomically replaces `combo` with `{sh_st}` (returning all
+    /// old states to `pending_live` so `UB` is bit-exact invariant) and sweeps `(pe, pw)` to
+    /// harvest the full 0/1-pin family. Commits or rolls back `solo_tx` internally.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_supersede_tiny_combo(
+        &mut self,
+        idx: usize,
+        first_lead: Option<Card>,
+        pe: [u16; 4],
+        pw: [u16; 4],
+        sh_st: State,
+        budget: u64,
+    ) -> bool {
+        if self.lines[idx].has_vc_unmergeable {
+            return false;
+        }
+        let old_lb = self.lines[idx].lb();
+        let sh_w = count_layouts(&sh_st, self.ctx);
+        if sh_w <= old_lb {
+            return false;
+        }
+        if !self.lines[idx].forbidden.is_empty() {
+            let allowed_w: u128 = self
+                .subtract_forbidden(&sh_st, &self.lines[idx].forbidden)
+                .iter()
+                .map(|p| count_layouts(p, self.ctx))
+                .sum();
+            if allowed_w < sh_w {
+                return false;
+            }
+        }
+        let Some(probe) = apply_root_lead(&sh_st, self.ctx, first_lead) else {
+            return false;
+        };
+        let saved_overlay = std::mem::take(&mut self.lines[idx].hint_overlay);
+        self.solver.clear_hint_tt();
+        let solo_tx = self.solver.begin_hint_tx();
+        let probe_b = budget.max(350_000);
+        self.solver.reset_search_limits(Some(probe_b));
+        let (ok, _) = self.solver.can_make(&probe, self.ctx, self.target);
+        if self.solver.aborted() || !ok {
+            self.solver.finish_hint_tx(solo_tx, false);
+            self.lines[idx].hint_overlay = saved_overlay;
+            self.solver
+                .apply_hint_overlay(&self.lines[idx].hint_overlay);
+            return false;
+        }
+        let mut new_combo = SingleDummyCombination {
+            layouts: 0,
+            prob_pct: 0.0,
+            leads: self.lines[idx].combo.leads.clone(),
+            states: Vec::new(),
+            clauses: Vec::new(),
+        };
+        insert_merged_state_into_combo(
+            &self.root,
+            self.ctx,
+            self.total_layouts,
+            &mut new_combo,
+            sh_st,
+        );
+        if new_combo.layouts <= old_lb {
+            self.solver.finish_hint_tx(solo_tx, false);
+            self.lines[idx].hint_overlay = saved_overlay;
+            self.solver
+                .apply_hint_overlay(&self.lines[idx].hint_overlay);
+            return false;
+        }
+        let Some(reconciled_rungs) = self.preview_upgrade_rungs_monotonic(idx, &new_combo) else {
+            self.solver.finish_hint_tx(solo_tx, false);
+            self.lines[idx].hint_overlay = saved_overlay;
+            self.solver
+                .apply_hint_overlay(&self.lines[idx].hint_overlay);
+            return false;
+        };
+        let old_ub = self.lines[idx].ub();
+        let mut returned: Vec<(u128, State)> = Vec::new();
+        for old_st in &self.lines[idx].combo.states {
+            for dst in subtract_combo_from_state(&self.root, self.ctx, old_st, &new_combo) {
+                let dw = count_layouts(&dst, self.ctx);
+                if dw > 0 {
+                    returned.push((dw, dst));
+                }
+            }
+        }
+        self.solver.finish_hint_tx(solo_tx, true);
+        self.lines[idx].core_synth_fail_budget = 0;
+        self.commit_upgraded_line_combo(
+            idx,
+            new_combo,
+            reconciled_rungs,
+            std::slice::from_ref(&sh_st),
+            returned,
+            probe_b,
+            old_ub,
+            Some((pe, pw)),
+        );
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_sweep_sliver_upgrade(
         &mut self,

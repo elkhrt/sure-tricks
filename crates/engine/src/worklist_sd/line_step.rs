@@ -346,6 +346,35 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         probe_spent >= alt_lead_b
     }
 
+    /// Returns `true` when `deferred_spawns` holds an immediately spawnable `<= 1`-pin strategic
+    /// branch off a matured contending line (`steps_taken >= 2 || !has_work()`).
+    pub(super) fn has_ready_primary_conflict_spawn(
+        &self,
+        best_idx: Option<usize>,
+        best_lb: u128,
+    ) -> bool {
+        let best_id = best_idx.map(|i| self.lines[i].id);
+        self.deferred_spawns.iter().any(|&(_, src_id, seed_st, _)| {
+            let Some(src) = self.lines.iter().find(|l| l.id == src_id) else {
+                return false;
+            };
+            if !(src.steps_taken >= 2 || !src.has_work()) {
+                return false;
+            }
+            let contending = src.ub() > best_lb
+                || Some(src.id) == best_id
+                || (src.forbidden.is_empty()
+                    && src.has_vc_unmergeable
+                    && best_idx.is_some_and(|bi| self.lines[bi].root_lead == src.root_lead));
+            if !contending {
+                return false;
+            }
+            let (pe, pw) = explicit_pins_relative_to_root(&seed_st, &self.root, self.ctx);
+            let np: u32 = pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum();
+            np <= 1
+        })
+    }
+
     pub(super) fn pop_deferred_spawn(&mut self, max_pins: Option<u32>) -> bool {
         let best_lb = self.lines.iter().map(|l| l.lb()).max().unwrap_or(0);
         let best_id = self.best_line_idx().map(|i| self.lines[i].id);
@@ -1142,6 +1171,44 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 false,
                 warm_seed_sweep,
             );
+            // Primary 1-pin single-shape shortcut escape: if a newly spawned primary 1-pin line
+            // remained trapped on `<= 2` shapes after its initial sweep (e.g. its seed shape took
+            // a side-suit 3-3 shortcut that fails on every other break while the pin itself wins
+            // across dozens of shapes), synthesize the multi-shape core jointly in one native `State`.
+            if conflict_parent.is_none()
+                && seed_npins == 1
+                && seed_w > 1
+                && seed_w.saturating_mul(256) >= self.total_layouts
+                && !self.lines[idx].has_vc_unmergeable
+                && self.lines[idx].combo.states.len() == 1
+                && self.lines[idx].combo.states[0].valid_shapes.count_ones() <= 2
+            {
+                let esc_b = sweep_b.max(500_000);
+                let saved_overlay = std::mem::take(&mut self.lines[idx].hint_overlay);
+                self.solver.clear_hint_tt();
+                let sp_tx = self.solver.begin_hint_tx();
+                let cur_lb = self.lines[idx].lb();
+                if self.try_same_family_chunked_core_upgrade(
+                    idx,
+                    first_lead,
+                    pe,
+                    pw,
+                    clean_seed.valid_shapes,
+                    &clean_seed,
+                    0,
+                    esc_b,
+                    cur_lb,
+                    false,
+                    sp_tx,
+                ) {
+                    self.lines[idx].swept_pins.insert((pe, pw), esc_b);
+                } else {
+                    self.solver.finish_hint_tx(sp_tx, false);
+                    self.lines[idx].hint_overlay = saved_overlay;
+                    self.solver
+                        .apply_hint_overlay(&self.lines[idx].hint_overlay);
+                }
+            }
         }
         // On a 2-pin conflict branch `a ∧ b` whose parent was narrowed via its anti-cell `¬a ∧ ¬b`,
         // sweep each 1-pin relaxation `a` and `b` directly (warming iff `a ∧ b` already covers a

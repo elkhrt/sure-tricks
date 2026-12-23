@@ -1428,6 +1428,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             let min_charge = (per_probe_b / rej_div).max(20_000);
                             let charge = warm_nodes.clamp(min_charge, per_probe_b);
                             spent = spent.saturating_add(charge);
+                            if swept_n_pins <= 1
+                                && !self.lines[idx].has_vc_unmergeable
+                                && uncov_r > self.lines[idx].lb()
+                            {
+                                if self.try_supersede_tiny_combo(
+                                    idx, first_lead, pe, pw, sh_st, per_probe_b,
+                                ) {
+                                    return;
+                                }
+                                spent = spent.saturating_add(self.solver.nodes() / 2);
+                            }
                             if compat_with_core0 && uncov_r > core0_upgrade_w {
                                 core0_upgrade_seed = Some(sh_st);
                                 core0_upgrade_w = uncov_r;
@@ -1459,6 +1470,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                 for s in 0..4 {
                                     failed_len_mask[s] |= 1u16 << sh[s];
                                 }
+                            }
+                            if swept_n_pins <= 1
+                                && !self.lines[idx].has_vc_unmergeable
+                                && uncov_r > self.lines[idx].lb().saturating_mul(2)
+                            {
+                                if self.try_supersede_tiny_combo(
+                                    idx, first_lead, pe, pw, sh_st, per_probe_b,
+                                ) {
+                                    return;
+                                }
+                                spent = spent.saturating_add(self.solver.nodes() / 2);
                             }
                             if compat_with_core0
                                 && swept_n_pins <= 1

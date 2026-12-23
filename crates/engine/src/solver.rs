@@ -1427,6 +1427,11 @@ impl Solver {
         self.last_hint_restricted
     }
 
+    #[inline]
+    pub(crate) fn use_quick_tricks(&self) -> bool {
+        self.config.use_quick_tricks
+    }
+
     /// Recursive zero-window alpha-beta search with DDS-style winning-ranks propagation.
     ///
     /// Returns `(can_ns_make_target, best_move, min_rank, hint_restricted)` where `min_rank[s]` is
@@ -2891,7 +2896,7 @@ pub(crate) fn declarer_must_lose_first_trick(state: &State, ctx: &RootContext) -
 /// Returns a minimal `PartitionTT`-sound `min_rank` (`[13; 4]` for pure length excess, or the
 /// lowest card of the minimal `Top` prefix needed to place `need_ew` master trumps in one hand).
 #[inline]
-fn opp_trump_tricks_refute(
+pub(crate) fn opp_trump_tricks_refute(
     state: &State,
     ctx: &RootContext,
     need_ew: u8,
@@ -2992,6 +2997,25 @@ fn opp_trump_tricks_refute(
 /// `c_lo` and `c_hi` (coupling `c_hi` where `c_hi`'s winning strategy plays `c_lo` preserves every
 /// trick winner and partner overtake/underplay). Updates `dom_min_rank` for exact `PartitionTT`
 /// soundness whenever a dominated move is pruned.
+#[inline]
+pub(crate) fn prune_zero_slack_declarer_moves_no_runs(
+    state: &State,
+    ctx: &RootContext,
+    zero_slack_now: bool,
+    moves: &mut MoveBuf,
+) {
+    let dummy_runs = [(0u8, 0u8); 52];
+    let mut dummy_mr = [13u8; 4];
+    prune_zero_slack_declarer_moves(
+        state,
+        ctx,
+        zero_slack_now,
+        &dummy_runs,
+        moves,
+        &mut dummy_mr,
+    );
+}
+
 #[inline]
 fn prune_zero_slack_declarer_moves(
     state: &State,

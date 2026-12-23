@@ -1059,7 +1059,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 if !skip[WorkClass::Challenger as usize] && challenger_idx.is_some() { 5 } else { 0 },
                 if !skip[WorkClass::GlobalDd as usize] && global_ready { 2 } else { 0 },
                 if !skip[WorkClass::ConflictSpawn as usize] && !self.deferred_spawns.is_empty() {
-                    1
+                    // Ready contending `<= 1`-pin strategic forks (e.g. a primary finesse line
+                    // proven incompatible with an initial unpinned drop line) get prompt turns so
+                    // 40-60% alternatives spawn early instead of waiting behind deep tail splits;
+                    // multi-pin sub-branches stay at low background weight.
+                    if self.has_ready_primary_conflict_spawn(best_idx, best_lb) {
+                        4
+                    } else {
+                        1
+                    }
                 } else {
                     0
                 },
