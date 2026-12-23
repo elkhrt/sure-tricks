@@ -482,7 +482,13 @@ pub(super) fn covering_witnesses_for(st: &State, ctx: &RootContext) -> Vec<([Sui
     if it.next().is_some() {
         return extract_up_to_two_witnesses(st, ctx);
     }
-    const PATTERNS: [[bool; 4]; 8] = [
+    // Complete 16-vertex 4-suit polarity hypercube ordered hierarchically:
+    // 1. Antipodal strength-1 pair (`0xF, 0x0`).
+    // 2. Balanced strength-2 even-parity `RM(1,3)` slice (exposes all 2-suit disjunctions).
+    // 3. Odd-parity single-suit-isolated coset (exposes all 3-suit and 4-suit disjunctions
+    //    such as `A(W) ∨ B(E) ∨ C(E)` whose unique losing corner has odd parity; callers
+    //    short-circuit on the first DD loss so 1/2-suit splits pay zero extra checks).
+    const PATTERNS: [[bool; 4]; 16] = [
         [true, true, true, true],
         [false, false, false, false],
         [true, false, true, false],
@@ -491,8 +497,16 @@ pub(super) fn covering_witnesses_for(st: &State, ctx: &RootContext) -> Vec<([Sui
         [false, false, true, true],
         [true, false, false, true],
         [false, true, true, false],
+        [true, false, false, false],
+        [false, true, false, false],
+        [false, false, true, false],
+        [false, false, false, true],
+        [false, true, true, true],
+        [true, false, true, true],
+        [true, true, false, true],
+        [true, true, true, false],
     ];
-    let mut out = Vec::with_capacity(8);
+    let mut out = Vec::with_capacity(16);
     for pat in PATTERNS {
         if let Some(w) = extreme_witness_for_pattern(st, ctx, sidx, pat) {
             if !out.contains(&w) {

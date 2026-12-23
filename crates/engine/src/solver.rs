@@ -2768,6 +2768,14 @@ impl Solver {
         fn rel_rank(live_s: u16, r: u8) -> i32 {
             12 - (live_s & !(((1u16 << r) << 1) - 1)).count_ones() as i32
         }
+        #[inline(always)]
+        fn def_may_hold(state: &State, p: Player, s: usize) -> u16 {
+            if p == Player::East {
+                state.pinned_e[s] | state.floating[s] | state.alt_e[s] | state.cond_e[s]
+            } else {
+                state.pinned_w[s] | state.floating[s] | state.alt_w[s] | state.cond_w[s]
+            }
+        }
         // When declarer ruffs in 2nd/3rd hand, only prefer ruffing high if a yet-to-play defender
         // can also show out in `led_suit` (potential overruff); otherwise preserve high trumps.
         let decl_overruff_risk = if let Some((led_suit, _, _)) = trick_info {
@@ -2824,9 +2832,39 @@ impl Solver {
                         } else {
                             500 - rr
                         }
+                    } else if state.trick_len == 2 && partner_winning {
+                        // 3rd hand with partner already winning: never crash a higher card onto
+                        // partner's winner unless on offense partner led a bare card (potential
+                        // unblock) or 4th hand can still beat `best_card` in `led_suit` and `c`
+                        // outranks 4th hand.
+                        let avoid_overtake = !is_decl || {
+                            let rho_s = def_may_hold(state, player.next(), s);
+                            state.ns_cards[1 - player.ns_index()][s] != 0
+                                && !(beats && best_card.bit() < rho_s && c.bit() > rho_s)
+                        };
+                        if avoid_overtake {
+                            if beats { 450 - rr } else { 1_000 - rr }
+                        } else if beats {
+                            2_000 - rr
+                        } else {
+                            500 - rr
+                        }
                     } else if beats {
                         if state.trick_len == 2 && !partner_winning {
                             2_000 + rr
+                        } else if state.trick_len == 1 && is_decl {
+                            // 2nd-hand-low on offense: rise in 2nd hand when `c` outranks every
+                            // card 3rd hand can hold in `led_suit` or directly covers a touching
+                            // led card (promoting lower NS cards 2-for-1); otherwise play low so
+                            // 3rd hand must commit ahead of 4th hand.
+                            let rho_s = def_may_hold(state, player.next(), s);
+                            let between =
+                                (c.bit() - 1) & !(((1u16 << best_card.rank()) << 1) - 1);
+                            if c.bit() > rho_s || (live[s] & between) == 0 {
+                                2_000 - rr
+                            } else {
+                                450 - rr
+                            }
                         } else {
                             2_000 - rr
                         }
@@ -2834,7 +2872,42 @@ impl Solver {
                         500 - rr
                     }
                 } else if beats {
-                    if state.trick_len == 3 || (is_decl && !decl_overruff_risk) {
+                    // Void ruff (`c.suit() == trump != led_suit`): never trump partner's already-
+                    // winning trick in 4th hand, or in 3rd hand when 4th hand cannot beat
+                    // `best_card` in `led_suit` and cannot ruff/overruff.
+                    let wastes_partner_win = partner_winning
+                        && (state.trick_len == 3
+                            || (state.trick_len == 2 && {
+                                let p4 = player.next();
+                                let ls = led_suit.index();
+                                if is_decl {
+                                    let rho_ls = def_may_hold(state, p4, ls);
+                                    let rho_beats_ls =
+                                        best_card.suit() == led_suit && rho_ls > best_card.bit();
+                                    let p4_pin = if p4 == Player::East {
+                                        state.pinned_e[ls]
+                                    } else {
+                                        state.pinned_w[ls]
+                                    };
+                                    let rho_ruffs =
+                                        p4_pin == 0 && state.defender_can_show_out(ctx, p4, ls);
+                                    !rho_beats_ls && !rho_ruffs
+                                } else {
+                                    let ns4 = p4.ns_index();
+                                    let d4_ls = state.ns_cards[ns4][ls];
+                                    if d4_ls != 0 {
+                                        !(best_card.suit() == led_suit && d4_ls > best_card.bit())
+                                    } else {
+                                        let d4_t = state.ns_cards[ns4][s];
+                                        d4_t == 0
+                                            || (best_card.suit() == c.suit()
+                                                && d4_t < best_card.bit())
+                                    }
+                                }
+                            }));
+                    if wastes_partner_win {
+                        -100 - rr
+                    } else if state.trick_len == 3 || (is_decl && !decl_overruff_risk) {
                         3_000 - rr
                     } else {
                         3_000 + rr
