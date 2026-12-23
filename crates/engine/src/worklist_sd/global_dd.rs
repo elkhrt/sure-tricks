@@ -1102,7 +1102,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             .cfg
                             .initial_dd_win_budget
                             .max(self.cfg.initial_leaf_budget.saturating_mul(5));
-                        if pre_b < esc_b && self.cfg.initial_dd_win_budget >= 250_000 {
+                        if pre_b < esc_b {
                             let (spe, spw) =
                                 explicit_pins_relative_to_root(&st, &self.root, self.ctx);
                             let sp_npins: u32 =

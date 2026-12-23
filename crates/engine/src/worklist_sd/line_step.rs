@@ -1340,6 +1340,81 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
             };
 
+        // Fast top-down honor-first relaxation for deeply-pinned drill-down seeds (`orig_pins >= 3`):
+        // instead of peeling 10-20 pins one by one (which can stall on `floating[s] == 0` or
+        // intermediate 300K aborts), test DD-passing 0-pin, 1-pin, and 2-pin subsets of the seed's
+        // pinned honors (`T..A`) directly so 15-pin slivers snap straight to clean 1/2-pin seeds!
+        if orig_pins >= 3 {
+            let mut h_pins: Vec<(u8, usize, u16, bool)> = Vec::new();
+            for s in 0..4 {
+                for (is_e, mask) in [(true, pe[s]), (false, pw[s])] {
+                    let mut m = mask & !((1u16 << 8) - 1);
+                    while m != 0 {
+                        let r = 15 - m.leading_zeros() as u8;
+                        let bit = 1u16 << r;
+                        m ^= bit;
+                        h_pins.push((r, s, bit, is_e));
+                    }
+                }
+            }
+            h_pins.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| b.3.cmp(&a.3))
+            });
+            h_pins.truncate(6);
+
+            if try_multi_relax(self, &mut st, [0; 4], [0; 4]) {
+                return st;
+            }
+            let mut sym_1p = 0u8;
+            for &(_, s, bit, is_e) in &h_pins {
+                if sym_1p >= 4 {
+                    break;
+                }
+                let (mut pe1, mut pw1) = ([0u16; 4], [0u16; 4]);
+                if is_e {
+                    pe1[s] = bit;
+                } else {
+                    pw1[s] = bit;
+                }
+                if try_multi_relax(self, &mut st, pe1, pw1) {
+                    return st;
+                }
+                sym_1p += 1;
+            }
+            if orig_pins >= 4 && h_pins.len() >= 2 {
+                let mut pairs: Vec<(usize, usize)> = Vec::new();
+                for i in 0..h_pins.len() {
+                    for j in (i + 1)..h_pins.len() {
+                        if h_pins[i].1 != h_pins[j].1 {
+                            pairs.push((i, j));
+                        }
+                    }
+                }
+                for i in 0..h_pins.len() {
+                    for j in (i + 1)..h_pins.len() {
+                        if h_pins[i].1 == h_pins[j].1 {
+                            pairs.push((i, j));
+                        }
+                    }
+                }
+                for (i, j) in pairs.into_iter().take(6) {
+                    let (mut pe2, mut pw2) = ([0u16; 4], [0u16; 4]);
+                    for &(_, s, bit, is_e) in &[h_pins[i], h_pins[j]] {
+                        if is_e {
+                            pe2[s] |= bit;
+                        } else {
+                            pw2[s] |= bit;
+                        }
+                    }
+                    if try_multi_relax(self, &mut st, pe2, pw2) {
+                        return st;
+                    }
+                }
+            }
+        }
+
         for s in 0..4 {
             let union_s = pe[s] | pw[s];
             if union_s.count_ones() < 3 || (st.floating[s] != 0 && orig_pins < 5) {
