@@ -1032,3 +1032,122 @@
         }
         assert_eq!(s_hi.is_done(), s_lo.is_done());
     }
+
+    #[test]
+    fn test_mid_trick_root_lead_ordering_unblock_and_cegar2_zero_fusion() {
+        // 1. Mid-trick under-winner: N holds ♠Q93 under West's ♠A (S holds ♠62, not longer) ->
+        //    ♠Q and ♠9 prefer ♠3, while exact `done` still retains full convergence.
+        let p_under = DealProblem {
+            north: parse_hand("Q93.A2..").unwrap(),
+            south: parse_hand("62.K43..").unwrap(),
+            opp_cards: parse_hand("AKJ87.QJT98..").unwrap(),
+            lead: Player::West,
+            trump: None,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx_u, r_u) = RootContext::build(&p_under).unwrap();
+        let after_sa = r_u.apply_move(&ctx_u, Card::new(Suit::Spades, 12)).unwrap();
+        let wl_u =
+            WorklistSymbolicSuitPlay::new(&after_sa, &ctx_u, 3, AnytimeSuitPlayConfig::default());
+        assert_eq!(
+            wl_u.preferred_lower_mid_trick_root_play(Card::new(Suit::Spades, 10)),
+            Some(Card::new(Suit::Spades, 1))
+        );
+        assert_eq!(
+            wl_u.preferred_lower_mid_trick_root_play(Card::new(Suit::Spades, 7)),
+            Some(Card::new(Suit::Spades, 1))
+        );
+        assert_eq!(
+            wl_u.preferred_lower_mid_trick_root_play(Card::new(Suit::Spades, 1)),
+            None
+        );
+
+        // 2. Genuine doubleton unblock (N holds ♠K2 under West's ♠A facing S's ♠QJT53) stays primary.
+        let p_unb = DealProblem {
+            north: parse_hand("K2.6543..").unwrap(),
+            south: parse_hand("QJT53.A..").unwrap(),
+            opp_cards: parse_hand("A9874.KQJT987..").unwrap(),
+            lead: Player::West,
+            trump: None,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx_b, r_b) = RootContext::build(&p_unb).unwrap();
+        let after_b = r_b.apply_move(&ctx_b, Card::new(Suit::Spades, 12)).unwrap();
+        let mut wl_b =
+            WorklistSymbolicSuitPlay::new(&after_b, &ctx_b, 5, AnytimeSuitPlayConfig::default());
+        assert_eq!(
+            wl_b.preferred_lower_mid_trick_root_play(Card::new(Suit::Spades, 11)),
+            None
+        );
+        while wl_b.step() {}
+        assert!(wl_b.is_done());
+        assert_eq!(
+            wl_b.snapshot().best_combination.leads.first().copied(),
+            Some(Card::new(Suit::Spades, 11))
+        );
+
+        // 3. CEGAR-2 overlapping 3-state union soundness & zero-fusion check (`[s33, W:♥K, W:♥J]`).
+        let p_df = DealProblem {
+            north: parse_hand("AK4.AQ3..").unwrap(),
+            south: parse_hand("32.T92.A.").unwrap(),
+            opp_cards: parse_hand("QJT987.KJ8765..").unwrap(),
+            lead: Player::South,
+            trump: None,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx_d, r_d) = RootContext::build(&p_df).unwrap();
+        let a_d = r_d.apply_move(&ctx_d, Card::new(Suit::Diamonds, 12)).unwrap();
+        let si_33 = ctx_d.shapes.binary_search(&[3, 3, 0, 0]).unwrap();
+        let si_42 = ctx_d.shapes.binary_search(&[4, 2, 0, 0]).unwrap();
+        let mut sh33 = ShapeSet::EMPTY;
+        sh33.set(si_33);
+        let mut sh42 = ShapeSet::EMPTY;
+        sh42.set(si_42);
+        let mut s33 = a_d;
+        s33.valid_shapes = sh33;
+        let mut w_hk = a_d;
+        w_hk.valid_shapes = sh42;
+        w_hk.pinned_w[1] |= 1 << 11;
+        w_hk.floating[1] &= !(1 << 11);
+        let mut w_hj = a_d;
+        w_hj.valid_shapes = sh42;
+        w_hj.pinned_w[1] |= 1 << 9;
+        w_hj.floating[1] &= !(1 << 9);
+        let mut sv = Solver::new(SolveConfig::default());
+        let mut sv_raw = Solver::new(SolveConfig {
+            use_quick_tricks: false,
+            ..SolveConfig::default()
+        });
+        for tgt in 3..=6u8 {
+            sv.clear();
+            sv.clear_hint_tt();
+            let rf = can_make_union(&[s33, w_hk, w_hj], &ctx_d, tgt, &mut sv, 500_000);
+            sv_raw.clear();
+            sv_raw.clear_hint_tt();
+            let rr = can_make_union(&[s33, w_hk, w_hj], &ctx_d, tgt, &mut sv_raw, 500_000);
+            if let (Some(a), Some(b)) = (rf, rr) {
+                assert_eq!(a, b, "CEGAR-2 union mismatch at target={tgt}");
+            }
+            if rf == Some(true) {
+                let hull = sh33.or(sh42);
+                assert!(
+                    crate::exact_sd::can_make_union_strict_hints_with_hull(
+                        &[s33, w_hk, w_hj],
+                        hull,
+                        &ctx_d,
+                        tgt,
+                        &sv,
+                        200_000,
+                    )
+                    .0,
+                    "CEGAR-2 certified hints must pass strict zero-fusion check at target={tgt}"
+                );
+            }
+        }
+    }

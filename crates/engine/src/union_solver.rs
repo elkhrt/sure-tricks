@@ -604,22 +604,18 @@ fn can_make_union_tx(
         {
             return Some(false);
         }
-        // On non-trivial 2-state conditional unions:
-        // - Two-sided `[A, B]` (`alt_* != 0`): try warm `can_make_following_hints`, then MRV
-        //   single-branch pre-solve + `can_make_following_hints` extension.
-        // - Cold one-sided `[base, pin]` (`!has_hints`): pre-solve the most-general branch `base`
-        //   and test `can_make_following_hints(&cond_st)` (never on warm one-sided probes, which
-        //   already missed Phase A hints and benefit from full `node_budget` joint `can_make`).
+        // On non-trivial 2-state conditional unions (`[A, B]` or `[base, pin]`):
+        // - Two-sided `[A, B]` (`alt_* != 0`): try warm `can_make_following_hints` first.
+        // - Pre-solve the more-constrained (`min floating`) branch alone in a rollback-safe
+        //   hint transaction: immediately proves `Some(false)` if that branch is unwinnable, or
+        //   synthesizes its required tempo/finesse line (e.g. `W:♦K` alongside an unpinned `3-3`
+        //   break) and verifies `&cond_st` via `can_make_following_hints` in milliseconds.
         // Single-branch hints roll back cleanly whenever they fail to certify `cond_st`.
         let mut rem_b = node_budget;
         let is_two_sided =
             cond_st.has_cond() && (cond_st.alt_e != [0; 4] || cond_st.alt_w != [0; 4]);
         let has_hints = !solver.hint_tt_is_empty();
-        if cond_st.has_cond()
-            && (is_two_sided || !has_hints)
-            && node_budget >= 80_000
-            && initial.len() == 2
-        {
+        if cond_st.has_cond() && node_budget >= 80_000 && initial.len() == 2 {
             if is_two_sided && has_hints {
                 let h_cap = (node_budget / 8).max(20_000).min(rem_b);
                 solver.reset_search_limits(Some(h_cap));
@@ -631,7 +627,13 @@ fn can_make_union_tx(
                     return Some(false);
                 }
             }
-            let pre_idx = if is_two_sided {
+            let fl0: u32 = initial[0].floating.iter().map(|m| m.count_ones()).sum();
+            let fl1: u32 = initial[1].floating.iter().map(|m| m.count_ones()).sum();
+            let has_unpinned = initial
+                .iter()
+                .any(|st| st.pinned_e == [0; 4] && st.pinned_w == [0; 4]);
+            let run_mrv = is_two_sided || !has_hints || (has_unpinned && fl0 != fl1);
+            let pre_idx = if run_mrv {
                 initial
                     .iter()
                     .enumerate()
@@ -640,20 +642,11 @@ fn can_make_union_tx(
                         (fl, st.valid_shapes.iter_ones().count())
                     })
                     .map(|(i, _)| i)
-                    .unwrap_or(0)
             } else {
-                initial
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|&(_, st)| {
-                        let fl: u32 = st.floating.iter().map(|m| m.count_ones()).sum();
-                        (fl, std::cmp::Reverse(st.valid_shapes.iter_ones().count()))
-                    })
-                    .map(|(i, _)| i)
-                    .unwrap_or(0)
+                None
             };
-            let mrv_cap = (node_budget / 4).min(rem_b);
-            if mrv_cap >= 10_000 {
+            let mrv_cap = (node_budget / 5).min(rem_b);
+            if let Some(pre_idx) = pre_idx.filter(|_| mrv_cap >= 10_000) {
                 let pre_tx = solver.begin_hint_tx();
                 solver.reset_search_limits(Some(mrv_cap));
                 let (mrv_ok, _) = solver.can_make(&initial[pre_idx], ctx, target);
@@ -721,22 +714,17 @@ fn can_make_union_tx(
             if initial.len() >= 3 && solver.use_quick_tricks() && nodes < node_budget {
                 let ext_cap = (node_budget / 6).min(node_budget.saturating_sub(nodes));
                 if ext_cap >= 16_000 {
-                    let fill_cap = (ext_cap / 2).max(8_000);
-                    let mut locked = LockedHintSet::new();
-                    let (e_ok, e_nodes) = extend_strict_hints_with_hull(
+                    match extend_strict_hints_mrv_order(
                         &initial,
                         hull,
-                        &mut locked,
+                        &[],
                         ctx,
                         target,
                         solver,
                         ext_cap,
-                        fill_cap,
-                        2,
-                    );
-                    nodes = nodes.saturating_add(e_nodes);
-                    if e_ok {
-                        return Some(true);
+                    ) {
+                        Ok(_) => return Some(true),
+                        Err((_, e_nodes)) => nodes = nodes.saturating_add(e_nodes),
                     }
                 }
             }
@@ -826,42 +814,107 @@ fn can_make_union_tx(
                 })
                 .map(|(i, _)| i)
                 .unwrap_or(0);
-            let mrv_cap = (node_budget / 3)
+            let mrv_cap = (node_budget / 4)
                 .min(node_budget.saturating_sub(nodes))
                 .max(1);
+            let mrv_tx = solver.begin_hint_tx();
             solver.reset_search_limits(Some(mrv_cap));
             let (mrv_ok, _) = solver.can_make(&initial[mrv_idx], ctx, target);
+            let mrv_ab = solver.aborted();
             nodes = nodes.saturating_add(solver.nodes());
-            if !solver.aborted() && !mrv_ok {
+            if !mrv_ab && !mrv_ok {
+                solver.finish_hint_tx(mrv_tx, false);
                 return Some(false);
             }
-            if !solver.aborted() && mrv_ok && nodes < node_budget {
+            if !mrv_ab && mrv_ok && nodes < node_budget {
+                let mut cegar_conflict: Option<usize> = None;
+                let mut hull = ShapeSet::EMPTY;
                 if initial.len() >= 3 && solver.use_quick_tricks() {
-                    let ext_cap = (node_budget / 6).min(node_budget.saturating_sub(nodes));
+                    for s in &initial {
+                        hull = hull.or(s.valid_shapes);
+                    }
+                    let ext_cap = (node_budget / 5).min(node_budget.saturating_sub(nodes));
                     if ext_cap >= 16_000 {
-                        let mut hull = ShapeSet::EMPTY;
-                        for s in &initial {
-                            hull = hull.or(s.valid_shapes);
-                        }
-                        let mut locked = LockedHintSet::new();
-                        let (e_ok, e_nodes) = extend_strict_hints_with_hull(
+                        match extend_strict_hints_mrv_order(
                             &initial,
                             hull,
-                            &mut locked,
+                            &[mrv_idx],
                             ctx,
                             target,
                             solver,
                             ext_cap,
-                            (ext_cap / 2).max(8_000),
-                            2,
-                        );
-                        nodes = nodes.saturating_add(e_nodes);
-                        if e_ok {
-                            return Some(true);
+                        ) {
+                            Ok(_) => {
+                                solver.finish_hint_tx(mrv_tx, true);
+                                return Some(true);
+                            }
+                            Err((cidx, e_nodes)) => {
+                                nodes = nodes.saturating_add(e_nodes);
+                                if cidx != mrv_idx {
+                                    cegar_conflict = Some(cidx);
+                                }
+                            }
+                        }
+                    }
+                }
+                // Counterexample-guided 2-branch conditional synthesis (CEGAR-2): when `mrv_idx`'s
+                // single-branch strategy collided on `cidx`, solve the exact 2-branch union
+                // `initial[mrv_idx] ∪ initial[cidx]` natively (with PartitionTT + witness-rank
+                // pruning). Either proves `Some(false)` immediately (sound subset refutation) or
+                // synthesizes the joint entry/tempo line so MRV-ordered locked-domain extension
+                // certifies all `k` states (including overlapping double finesses) in O(k).
+                let mut active_tx = mrv_tx;
+                if let Some(cidx) = cegar_conflict {
+                    let rem_now = node_budget.saturating_sub(nodes);
+                    let pair_cap = (node_budget / 2).min(rem_now);
+                    if pair_cap >= 24_000 {
+                        if let Some(pair_cond) = State::with_two_branch_union(
+                            &initial[mrv_idx],
+                            &initial[cidx],
+                            ctx,
+                        ) {
+                            solver.finish_hint_tx(active_tx, false);
+                            let pair_tx = solver.begin_hint_tx();
+                            solver.reset_search_limits(Some(pair_cap));
+                            let (pair_ok, _) = solver.can_make(&pair_cond, ctx, target);
+                            let pair_ab = solver.aborted();
+                            nodes = nodes.saturating_add(solver.nodes());
+                            if !pair_ab && !pair_ok {
+                                solver.finish_hint_tx(pair_tx, false);
+                                return Some(false);
+                            }
+                            if !pair_ab && pair_ok {
+                                let ext2_cap =
+                                    (node_budget / 4).min(node_budget.saturating_sub(nodes));
+                                if ext2_cap >= 16_000 {
+                                    match extend_strict_hints_mrv_order(
+                                        &initial,
+                                        hull,
+                                        &[mrv_idx, cidx],
+                                        ctx,
+                                        target,
+                                        solver,
+                                        ext2_cap,
+                                    ) {
+                                        Ok(_) => {
+                                            solver.finish_hint_tx(pair_tx, true);
+                                            return Some(true);
+                                        }
+                                        Err((_, e2_nodes)) => {
+                                            nodes = nodes.saturating_add(e2_nodes);
+                                        }
+                                    }
+                                }
+                                active_tx = pair_tx;
+                            } else {
+                                solver.finish_hint_tx(pair_tx, false);
+                                active_tx = solver.begin_hint_tx();
+                            }
                         }
                     }
                 }
                 if nodes >= node_budget {
+                    solver.finish_hint_tx(active_tx, false);
                     return None;
                 }
                 let hint_cap2 = (node_budget / 3)
@@ -893,9 +946,13 @@ fn can_make_union_tx(
                     for (k, c) in h2_pending {
                         solver.record_strategy_hint_key(k, c);
                     }
+                    solver.finish_hint_tx(active_tx, true);
                     return Some(true);
                 }
                 nodes = nodes.saturating_add(h2_nodes);
+                solver.finish_hint_tx(active_tx, true);
+            } else {
+                solver.finish_hint_tx(mrv_tx, false);
             }
         }
     }
@@ -1655,6 +1712,81 @@ pub(crate) fn extend_strict_hints_with_hull(
     (ok, nodes)
 }
 
+/// Runs `ExtendLocked` over `states` ordered with `prefer_first` first and remaining states sorted
+/// most-constrained-first (`floating` ascending, distinct pinned suits descending), so sequential
+/// fallback chances (e.g. `W:♦K -> W:♦J -> E:♣K -> 3-3`) lock their disjoint continuation keys
+/// before unpinned cashouts can collide with them. On failure, rolls back cleanly and returns
+/// `Err((first_failing_state_idx, nodes_used))` to drive CEGAR-2 pair synthesis.
+fn extend_strict_hints_mrv_order(
+    states: &[State],
+    union_shapes: ShapeSet,
+    prefer_first: &[usize],
+    ctx: &RootContext,
+    target: u8,
+    solver: &mut Solver,
+    node_budget: u64,
+) -> Result<u64, (usize, u64)> {
+    let mut order: Vec<usize> = Vec::with_capacity(states.len());
+    for &pi in prefer_first {
+        if pi < states.len() && !order.contains(&pi) {
+            order.push(pi);
+        }
+    }
+    let mut rest: Vec<usize> = (0..states.len()).filter(|i| !order.contains(i)).collect();
+    rest.sort_by_key(|&i| {
+        let st = &states[i];
+        let fl: u32 = st.floating.iter().map(|m| m.count_ones()).sum();
+        let ps: u32 = (0..4)
+            .filter(|&s| (st.pinned_e[s] | st.pinned_w[s]) != 0)
+            .count() as u32;
+        (fl, std::cmp::Reverse(ps), st.valid_shapes.count_ones(), i)
+    });
+    order.extend(rest);
+
+    let per_fill_cap = (node_budget / 2).max(8_000);
+    let mut locked = LockedHintSet::new();
+    let tx = solver.begin_hint_tx();
+    let mut nodes = 0u64;
+    let mut failed_idx: Option<usize> = None;
+    {
+        let repairs_left =
+            2usize.saturating_add(usize::try_from(node_budget / 1_000_000).unwrap_or(usize::MAX));
+        let mut policy = ExtendLocked {
+            solver,
+            locked: &mut locked,
+            per_fill_cap,
+            repairs_left,
+            memo_limit: union_memo_limit(node_budget),
+            memo: FastHashMap::default(),
+            memo_undo: Vec::new(),
+        };
+        for idx in order {
+            if !walk_strict_state(
+                &mut policy,
+                &states[idx],
+                ctx,
+                target,
+                union_shapes,
+                node_budget,
+                &mut nodes,
+            ) {
+                failed_idx = Some(idx);
+                break;
+            }
+        }
+    }
+    match failed_idx {
+        None => {
+            solver.finish_hint_tx(tx, true);
+            Ok(nodes)
+        }
+        Some(fi) => {
+            solver.finish_hint_tx(tx, false);
+            Err((fi, nodes))
+        }
+    }
+}
+
 /// Fast 100%-sound fixed-strategy union verifier: restricts declarer to the proven winning move
 /// in `solver.hint_tt` whenever legal (branching factor = 1), falling back to full declarer
 /// search only when no hint exists. Never writes negative bounds to `solver.tt`.
@@ -1733,6 +1865,23 @@ fn can_make_union_following_hints_impl(
         nodes = nodes.saturating_add(s_nodes);
         if s_ok {
             return (true, nodes);
+        }
+        if initial.len() >= 3 && solver.use_quick_tricks() && nodes < node_budget {
+            let ext_cap = (node_budget / 3).min(node_budget.saturating_sub(nodes));
+            if ext_cap >= 16_000 {
+                match extend_strict_hints_mrv_order(
+                    &initial,
+                    hull,
+                    &[],
+                    ctx,
+                    target,
+                    solver,
+                    ext_cap,
+                ) {
+                    Ok(e_nodes) => return (true, nodes.saturating_add(e_nodes)),
+                    Err((_, e_nodes)) => nodes = nodes.saturating_add(e_nodes),
+                }
+            }
         }
     }
     let mut memo: FastHashMap<UnionMemoKey<'static>, bool> = FastHashMap::default();

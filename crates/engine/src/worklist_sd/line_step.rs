@@ -172,12 +172,32 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
     ///   leads (e.g. `♥K` vs `♣A` on `4♠` T2) are never masked by move ordering!
     /// - Promotes any uncovered residual of `seed_st` onto the best existing line at `tier = 2`.
     pub(super) fn route_global_live_block(&mut self, seed_st: State, leads: Vec<Card>) {
-        let seed_root_lead = self.canonical_root_lead(&leads);
+        let mut seed_root_lead = self.canonical_root_lead(&leads);
         if let Some(lead0) = seed_root_lead {
-            if !self.is_root_lead_active_or_retired(lead0) {
+            // If a mid-trick seed happened to solve with a non-unblocking higher same-outcome card
+            // (e.g. `♠Q` under `♠A` or 4th-seat `♥Q` ruff), prefer its strictly lower canonical
+            // counterpart `c_lo` whenever `c_lo` also certifies `seed_st`.
+            let mut chosen = lead0;
+            if let Some(c_lo) = self.preferred_lower_mid_trick_root_play(lead0) {
+                if !self.is_root_lead_active_or_retired(c_lo) {
+                    if let Some(lo_after) = seed_st.apply_move(self.ctx, c_lo) {
+                        let lo_b = self.cfg.initial_leaf_budget.max(400_000);
+                        let lo_tx = self.solver.begin_hint_tx();
+                        self.solver.reset_search_limits(Some(lo_b));
+                        let (lo_ok, _) = self.solver.can_make(&lo_after, self.ctx, self.target);
+                        let won = !self.solver.aborted() && lo_ok;
+                        self.solver.finish_hint_tx(lo_tx, won);
+                        if won {
+                            chosen = c_lo;
+                            seed_root_lead = Some(c_lo);
+                        }
+                    }
+                }
+            }
+            if !self.is_root_lead_active_or_retired(chosen) {
                 let mut canon_leads = leads.clone();
                 if let Some(first) = canon_leads.first_mut() {
-                    *first = lead0;
+                    *first = chosen;
                 }
                 self.spawn_line(seed_st, canon_leads);
             }
@@ -195,7 +215,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 let mut by_suit: [Vec<Card>; 4] = Default::default();
                 for c in root_plays {
                     let c = self.root.canonicalize_touching_card(c);
-                    if self.is_root_lead_active_or_retired(c) {
+                    if self.is_root_lead_active_or_retired(c)
+                        || self.preferred_lower_mid_trick_root_play(c).is_some()
+                    {
                         continue;
                     }
                     by_suit[c.suit_idx()].push(c);

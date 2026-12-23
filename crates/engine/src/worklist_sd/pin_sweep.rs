@@ -214,6 +214,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // states, any 2-pin honor family (tier 1, strictly after `bi`'s own 1-pin sweeps) —
         // already proven on any peer line that `bi` has not yet swept.
         let allow_peer_2pin = self.lines[bi].combo.states.len() >= 3;
+        let bi_lb = self.lines[bi].lb();
         let bi_pinned_suits = self.pinned_1pin_suit_mask(bi);
         for (oi, other) in self.lines.iter().enumerate() {
             if oi == bi {
@@ -222,7 +223,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             for st in &other.combo.states {
                 let (pe, pw) = explicit_pins_relative_to_root(st, &self.root, self.ctx);
                 let n_pins: u32 = pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum();
-                if n_pins == 0 || n_pins > if allow_peer_2pin { 2 } else { 1 } {
+                if n_pins == 0 || n_pins > 2 {
                     continue;
                 }
                 if self.lines[bi].swept_pins.contains_key(&(pe, pw)) {
@@ -230,7 +231,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
                 let uncov =
                     uncovered_weight_vs_combo(&self.root, self.ctx, st, &self.lines[bi].combo);
-                if uncov == 0 {
+                if uncov == 0
+                    || (n_pins == 2 && !allow_peer_2pin && uncov.saturating_mul(8) < bi_lb.max(1))
+                {
                     continue;
                 }
                 if n_pins == 1 {
@@ -2622,7 +2625,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             return;
         }
         let mut promoted_merged: Vec<([u16; 4], [u16; 4])> = Vec::new();
-        let max_sync_sweeps = 3usize.saturating_add(sat_usize(eff_cap_b / 800_000));
+        let max_sync_sweeps = 2usize.saturating_add(sat_usize(eff_cap_b / 800_000));
         let mut sync_sweeps = 0usize;
         for (p_pe, p_pw) in pins {
             let p_npins: u32 = p_pe.iter().chain(p_pw.iter()).map(|m| m.count_ones()).sum();
@@ -2642,10 +2645,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 continue;
             }
             // Keep per-step latency crisp when a split yields many candidate pins: defer overflow
-            // 2-pins into `queued_2pins` (and overflow 1-pins at `swept_pins = 0`) for immediate
-            // priority promotion on subsequent re-sweep ticks; `max_sync_sweeps` scales unboundedly.
+            // 1/2-pins into `queued_2pins` for immediate priority promotion (1-pins at `prev_b = 0`,
+            // 2-pins at `prev_b = 1`) on subsequent expansion ticks; `max_sync_sweeps` scales -> ∞.
             if sync_sweeps >= max_sync_sweeps {
-                if p_npins == 2 && !self.lines[idx].swept_pins.contains_key(&(p_pe, p_pw)) {
+                if p_npins <= 2 && !self.lines[idx].swept_pins.contains_key(&(p_pe, p_pw)) {
                     let live = self.root.valid_shapes.and_not(self.dead_shapes);
                     let w2 = build_state_with_explicit_pins(&self.root, self.ctx, live, &p_pe, &p_pw)
                         .map_or(0, |s2| {
@@ -2719,6 +2722,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 *e = (*e).max(w2);
             }
         };
+        // Pick the heaviest live shape to DD-screen the 3 sibling truth-table cells (~0.3ms total)
+        // so DD-dead anti-cells `¬x ∧ ¬y` do not queue ahead of live cells like `x ∧ ¬y`.
+        let cell_dd_b = (budget / 12).max(60_000);
         for mask in 0..4u8 {
             let mut ce = [0u16; 4];
             let mut cw = [0u16; 4];
@@ -2727,6 +2733,35 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     ce[sk] |= bk;
                 } else {
                     cw[sk] |= bk;
+                }
+            }
+            if (ce, cw) == (pe, pw) || self.lines[idx].swept_pins.contains_key(&(ce, cw)) {
+                continue;
+            }
+            let top_cell = live_shapes
+                .iter_ones()
+                .filter_map(|si| {
+                    let mut one = ShapeSet::EMPTY;
+                    one.set(si);
+                    let cst = build_state_with_explicit_pins(&self.root, self.ctx, one, &ce, &cw)?;
+                    Some((count_layouts(&cst, self.ctx), cst))
+                })
+                .max_by_key(|&(w, _)| w);
+            if let Some((_, cst)) = top_cell {
+                if let Some(ca) = apply_root_lead(&cst, self.ctx, first_lead) {
+                    let sh = SharedState::from_state(&ca, self.ctx);
+                    let ws = extract_up_to_two_witnesses(&ca, self.ctx);
+                    let all_dd_dead = !ws.is_empty()
+                        && ws.iter().all(|&(ew, ww)| {
+                            self.dd_concrete.reset_search_limits(Some(cell_dd_b));
+                            let (ok, _) = self
+                                .dd_concrete
+                                .can_make(&sh.to_dd_state(ew, ww), self.target);
+                            !self.dd_concrete.aborted() && !ok
+                        });
+                    if all_dd_dead {
+                        continue;
+                    }
                 }
             }
             enqueue(self, ce, cw);

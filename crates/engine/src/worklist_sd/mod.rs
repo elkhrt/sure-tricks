@@ -747,6 +747,78 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             || self.lines.iter().any(|l| l.root_lead == Some(c))
     }
 
+    /// When declarer acts mid-trick at `root` (`trick_len > 0`) and `c` is a non-unblocking higher
+    /// card with the exact same immediate trick outcome as a strictly lower legal card `c_lo` in
+    /// the same suit (either `!beats`, e.g. playing a high card under an opponent's winner, or
+    /// `trick_len == 3 && beats`, e.g. over-ruffing/winning unnecessarily high in 4th seat),
+    /// returns `Some(c_lo)` so `c_lo` is prioritized first while `c` remains eligible for anytime
+    /// exploration after primary root plays (never pruned and strictly rank-relabeling invariant).
+    pub(super) fn preferred_lower_mid_trick_root_play(&self, c: Card) -> Option<Card> {
+        let player = self.root.current_player();
+        if !player.is_declarer_side() || self.root.trick_len == 0 {
+            return None;
+        }
+        let c = self.root.canonicalize_touching_card(c);
+        let led_suit = self.root.trick_cards[0].suit();
+        let mut best_card = self.root.trick_cards[0];
+        for i in 1..(self.root.trick_len as usize) {
+            let tc = self.root.trick_cards[i];
+            if crate::solver::card_beats(tc, best_card, led_suit, self.ctx.trump) {
+                best_card = tc;
+            }
+        }
+        let beats = crate::solver::card_beats(c, best_card, led_suit, self.ctx.trump);
+        if beats && self.root.trick_len < 3 {
+            return None;
+        }
+        let cs = c.suit_idx();
+        let cr = c.rank();
+        let hand_s = self.root.ns_cards[player.ns_index()][cs];
+        let same_cat_mask = if !beats {
+            hand_s
+        } else if cs == best_card.suit_idx() {
+            hand_s & !(((1u16 << best_card.rank()) << 1) - 1)
+        } else {
+            hand_s
+        };
+        if same_cat_mask == 0 {
+            return None;
+        }
+        let r_lo = same_cat_mask.trailing_zeros() as u8;
+        let c_lo = self
+            .root
+            .canonicalize_touching_card(Card::new(c.suit(), r_lo));
+        if c_lo.rank() >= cr {
+            return None;
+        }
+        // Keep genuine short-suit unblocks (top of singleton/doubleton facing partner's strictly
+        // longer suit with cards below `c`) as primary root candidates.
+        let ph_s = self.root.ns_cards[1 - player.ns_index()][cs];
+        let p_len = hand_s.count_ones();
+        let is_short_unblock = p_len <= 2
+            && ph_s.count_ones() > p_len
+            && (ph_s & ((1u16 << cr) - 1)) != 0
+            && (hand_s & !(((1u16 << cr) << 1) - 1)) == 0;
+        (!is_short_unblock).then_some(c_lo)
+    }
+
+    /// Returns `true` if any primary (non-deprioritized) legal root play is neither active/retired
+    /// nor yet probed by `try_seed_unspawned_root_play` (e.g. a ducking lead that lost on the first
+    /// seed's specific pins and still awaits its own seed discovery).
+    fn has_unprobed_primary_root_play(&self) -> bool {
+        if !self.root.current_player().is_declarer_side() || self.lines.is_empty() {
+            return false;
+        }
+        let mut root_plays: Vec<Card> = Vec::new();
+        self.root.legal_moves_equiv(self.ctx, &mut root_plays);
+        root_plays.into_iter().any(|c| {
+            let c = self.root.canonicalize_touching_card(c);
+            !self.is_root_lead_active_or_retired(c)
+                && !self.unspawned_lead_budgets.contains_key(&c)
+                && self.preferred_lower_mid_trick_root_play(c).is_none()
+        })
+    }
+
     fn concrete_root_state(
         &self,
         r_after: &State,
@@ -1093,12 +1165,26 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
     /// Runs event-driven strict-dominance pruning, scheduled unspawned-lead discovery, and the
     /// two-step pin-family expansion rotation.
     fn run_post_step_maintenance(&mut self) {
-        // 1. Unspawned legal root-play scan (accelerated when incumbent covers < 1/16 of layouts).
+        // 1. Unspawned legal root-play scan: prompt when a primary root play has never been probed
+        //    yet or when incumbent coverage is < 1/16, then steady anytime cadence across all plays.
         if self.pending_alt_leads.is_empty() {
+            let unprobed_primary = self.has_unprobed_primary_root_play();
             let low_cov = self.best_layouts().saturating_mul(16) < self.total_layouts;
-            let period = if low_cov { 8u64 } else { 24u64 };
-            let first_due = if low_cov { 10u64 } else { 24u64 };
-            let due = self.sched.next_unspawned_scan_step.max(first_due);
+            let (period, first_due) = if unprobed_primary {
+                (6u64, 6u64)
+            } else if low_cov {
+                (8u64, 10u64)
+            } else {
+                (24u64, 24u64)
+            };
+            let due = if unprobed_primary {
+                self.sched
+                    .next_unspawned_scan_step
+                    .min(self.step_count.saturating_add(period))
+                    .max(first_due)
+            } else {
+                self.sched.next_unspawned_scan_step.max(first_due)
+            };
             if self.step_count >= due {
                 self.sched.next_unspawned_scan_step = self.step_count.saturating_add(period);
                 self.try_seed_unspawned_root_play();

@@ -1160,18 +1160,19 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         }
         let mut root_plays: Vec<Card> = Vec::new();
         self.root.legal_moves_equiv(self.ctx, &mut root_plays);
-        let mut chosen: Option<(Card, u64)> = None;
+        let mut chosen: Option<(Card, bool, u64)> = None;
         for c in root_plays {
             let c = self.root.canonicalize_touching_card(c);
             if self.is_root_lead_active_or_retired(c) {
                 continue;
             }
+            let deprio = self.preferred_lower_mid_trick_root_play(c).is_some();
             let prev = self.unspawned_lead_budgets.get(&c).copied().unwrap_or(0);
-            if chosen.is_none_or(|(_, best_p)| prev < best_p) {
-                chosen = Some((c, prev));
+            if chosen.is_none_or(|(_, best_d, best_p)| (deprio, prev) < (best_d, best_p)) {
+                chosen = Some((c, deprio, prev));
             }
         }
-        let Some((lead, prev_b)) = chosen else {
+        let Some((lead, _, prev_b)) = chosen else {
             return false;
         };
         let base_b = self.cfg.initial_leaf_budget.max(300_000);

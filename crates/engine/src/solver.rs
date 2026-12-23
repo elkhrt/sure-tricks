@@ -2927,7 +2927,7 @@ fn first_legal_move(state: &State, ctx: &RootContext) -> Option<Card> {
 }
 
 #[inline]
-fn card_beats(c: Card, best: Card, led_suit: Suit, trump: Option<Suit>) -> bool {
+pub(crate) fn card_beats(c: Card, best: Card, led_suit: Suit, trump: Option<Suit>) -> bool {
     if Some(c.suit()) == trump {
         if Some(best.suit()) == trump {
             c.rank() > best.rank()
