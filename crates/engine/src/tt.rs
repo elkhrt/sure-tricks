@@ -635,8 +635,32 @@ impl TranspositionTable {
         best_move: Option<Card>,
         rem_tricks: u8,
     ) {
+        let _ = self.store_with_undo(
+            bucket_key,
+            cur_rel_owners,
+            rel_k,
+            lower,
+            upper,
+            best_move,
+            rem_tricks,
+        );
+    }
+
+    /// Like `store`, returning the overwritten `(slot_index, prev_entry)` for transactional undo.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn store_with_undo(
+        &mut self,
+        bucket_key: u64,
+        cur_rel_owners: &[u64; 4],
+        rel_k: [u8; 4],
+        lower: u8,
+        upper: u8,
+        best_move: Option<Card>,
+        rem_tricks: u8,
+    ) -> Option<(usize, TTEntry)> {
         if bucket_key == 0 {
-            return;
+            return None;
         }
 
         let base = (bucket_key as usize) & self.mask;
@@ -663,12 +687,13 @@ impl TranspositionTable {
                 if slot.rel_k == rel_k
                     && rel_owners_match(cur_rel_owners, &slot.rel_owners, &rel_k)
                 {
+                    let prev = *slot;
                     slot.bounds = TTEntry::pack_bounds(s_lo.max(lower), s_hi.min(upper));
                     if let Some(c) = best_move {
                         slot.best_move = c.0;
                     }
                     slot.rem_tricks = slot.rem_tricks.max(rem_tricks);
-                    return;
+                    return Some((idx, prev));
                 }
                 // Generality-aware subsumption: if our new entry is at least as general
                 // (rel_k <= slot.rel_k in every suit), agrees on our rel_k, and subsumes
@@ -681,6 +706,7 @@ impl TranspositionTable {
                     && upper <= s_hi
                     && rel_owners_match(cur_rel_owners, &slot.rel_owners, &rel_k)
                 {
+                    let prev = *slot;
                     *slot = TTEntry {
                         bucket_key,
                         rel_owners: *cur_rel_owners,
@@ -690,7 +716,7 @@ impl TranspositionTable {
                         rem_tricks,
                         epoch,
                     };
-                    return;
+                    return Some((idx, prev));
                 }
             }
             if slot.rem_tricks < victim_rem {
@@ -709,11 +735,15 @@ impl TranspositionTable {
             epoch,
         };
 
-        if let Some(idx) = empty_slot {
-            self.entries[idx] = new_entry;
-        } else {
-            self.entries[victim_slot] = new_entry;
-        }
+        let idx = empty_slot.unwrap_or(victim_slot);
+        let prev = self.entries[idx];
+        self.entries[idx] = new_entry;
+        Some((idx, prev))
+    }
+
+    #[inline]
+    pub(crate) fn restore_slot(&mut self, idx: usize, prev: TTEntry) {
+        self.entries[idx] = prev;
     }
 }
 

@@ -38,7 +38,7 @@ use crate::types::{Card, ShapeSet, SuitMask};
 
 mod global_dd;
 mod line_step;
-mod parallel;
+pub(crate) mod parallel;
 mod pin_sweep;
 mod upgrade;
 #[cfg(test)]

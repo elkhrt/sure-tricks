@@ -43,5 +43,7 @@ pub use spec::{
 };
 pub use state::{RootContext, State};
 pub use types::{parse_hand, Card, DealProblem, Player, Suit};
-pub use union_solver::can_make_union;
+#[cfg(not(target_arch = "wasm32"))]
+pub use union_solver::certify_following_hints_profile;
+pub use union_solver::{can_make_union, can_make_union_following_hints};
 pub use worklist_sd::WorklistSymbolicSuitPlay;

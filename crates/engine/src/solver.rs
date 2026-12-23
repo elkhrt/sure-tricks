@@ -8,7 +8,7 @@ use crate::quick_tricks;
 use crate::state::{MoveBuf, RootContext, State};
 use crate::tt::{
     compute_bucket_hash, encode_rel_owners_with_cond, hash_cond_state, min_rank_to_rel_k,
-    rel_k_to_min_rank, TranspositionTable,
+    rel_k_to_min_rank, TTEntry, TranspositionTable,
 };
 use crate::types::{top_rank, Card, Player, Suit, SuitMask};
 
@@ -35,6 +35,822 @@ impl Default for SolveConfig {
             use_dd_upper_bound: true,
         }
     }
+}
+
+#[inline]
+fn pack_hand64(h: &[SuitMask; 4]) -> u64 {
+    (h[0] as u64) | ((h[1] as u64) << 16) | ((h[2] as u64) << 32) | ((h[3] as u64) << 48)
+}
+
+/// 14-bit public signature of `(tricks_ns, tricks_ew, lead, trick_len, ns_cards)` embedded in bits
+/// `50..63` of `public_strategy_key` (full 56-bit uniform entropy preserved; enables O(1) zero-
+/// false-negative Bloom checks over deterministic `σ_QT` cashout trajectories).
+#[inline]
+fn ns_state_sig14(tns: u8, tew: u8, lead_tl: u8, ns: &[[SuitMask; 4]; 2]) -> u16 {
+    let mut x = ((tns as u64) | ((tew as u64) << 4) | ((lead_tl as u64) << 8))
+        .wrapping_add(0x9E37_79B9_7F4A_7C15)
+        .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ pack_hand64(&ns[0])).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x = (x ^ pack_hand64(&ns[1])).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 29;
+    ((x >> 50) & 0x3FFF) as u16
+}
+
+#[inline]
+fn pack_lead_tl(lead: Player, trick_len: u8) -> u8 {
+    ((lead.index() as u8) << 2) | (trick_len & 3)
+}
+
+#[inline]
+fn ns_index_player(li: usize) -> Player {
+    if li == 0 {
+        Player::North
+    } else {
+        Player::South
+    }
+}
+
+#[inline]
+fn pop_top_card(hand: &mut [SuitMask; 4], s: usize) -> Card {
+    let r = 15 - hand[s].leading_zeros() as u8;
+    hand[s] &= !(1u16 << r);
+    Card::new(Suit::from_usize(s), r)
+}
+
+#[inline]
+fn pop_low_card(hand: &mut [SuitMask; 4], s: usize) -> Card {
+    let r = hand[s].trailing_zeros() as u8;
+    hand[s] &= !(1u16 << r);
+    Card::new(Suit::from_usize(s), r)
+}
+
+#[inline]
+fn count_strict_top(my: SuitMask, other: SuitMask) -> u8 {
+    if my == 0 {
+        return 0;
+    }
+    if other == 0 {
+        return my.count_ones() as u8;
+    }
+    let top_o = 15 - other.leading_zeros() as u8;
+    let above = my & !(((1u16 << top_o) << 1) - 1);
+    above.count_ones() as u8
+}
+
+/// Appends deterministic leader-only top/length-winner cashout pairs `(leader_card, partner_card)`
+/// starting from `li` (0 = North, 1 = South). Partner's card depends strictly on `ns` (never on
+/// defender plays), and every trick is unconditionally won by `li` on every layout in `hull`.
+fn append_leader_only_qt_plan(
+    ns: &mut [[SuitMask; 4]; 2],
+    li: usize,
+    opp: &[SuitMask; 4],
+    mut safe: [u8; 4],
+    mut max_opp: [u8; 4],
+    trump: Option<Suit>,
+    out: &mut [(Card, Card); 13],
+    len: &mut usize,
+) {
+    let pi = 1 - li;
+    let pop_partner_follow_or_discard = |ns: &mut [[SuitMask; 4]; 2], ls: usize| -> Card {
+        if ns[pi][ls] != 0 {
+            return pop_low_card(&mut ns[pi], ls);
+        }
+        // Void in `ls`: discard lowest card from first non-trump suit (else trump, only reached
+        // when `ls != tr` and partner holds only trumps — forbidden below so partner never ruffs!).
+        for ds in 0..4 {
+            if Some(Suit::from_usize(ds)) != trump && ns[pi][ds] != 0 {
+                return pop_low_card(&mut ns[pi], ds);
+            }
+        }
+        pop_low_card(&mut ns[pi], ls)
+    };
+    let partner_can_avoid_overruff = |ns: &[[SuitMask; 4]; 2], ls: usize| -> bool {
+        let Some(tr) = trump.map(Suit::index) else {
+            return true;
+        };
+        if ls == tr || ns[pi][ls] != 0 {
+            return true;
+        }
+        (0..4).any(|ds| ds != tr && ns[pi][ds] != 0)
+    };
+
+    // 1. In trump contracts, draw top master trumps first; if all opponent trumps fall, every
+    //    side suit becomes unruffable (`safe = [13; 4]`).
+    if let Some(tr) = trump.map(Suit::index) {
+        let top_tr = count_strict_top(ns[li][tr], ns[pi][tr] | opp[tr]);
+        let mut cashed = 0u8;
+        for _ in 0..top_tr {
+            if *len >= 13 || ns[li][tr] == 0 {
+                break;
+            }
+            let lc = pop_top_card(&mut ns[li], tr);
+            let pc = pop_partner_follow_or_discard(ns, tr);
+            out[*len] = (lc, pc);
+            *len += 1;
+            cashed += 1;
+        }
+        let was_max = max_opp[tr];
+        max_opp[tr] = max_opp[tr].saturating_sub(cashed);
+        if cashed >= was_max {
+            safe = [13; 4];
+            // Also cash remaining leader trumps once opps are void and leader beats partner.
+            while *len < 13 && ns[li][tr] != 0 && (ns[pi][tr] == 0 || ns[li][tr] > ns[pi][tr]) {
+                let lc = pop_top_card(&mut ns[li], tr);
+                let pc = pop_partner_follow_or_discard(ns, tr);
+                out[*len] = (lc, pc);
+                *len += 1;
+            }
+        }
+    }
+
+    // 2. Cash unruffable side-suit (or NT) top winners and established length winners in suit order.
+    let opp_no_trump = trump.is_none_or(|t| max_opp[t.index()] == 0);
+    for s in 0..4 {
+        if Some(Suit::from_usize(s)) == trump {
+            continue;
+        }
+        let n_top = count_strict_top(ns[li][s], ns[pi][s] | opp[s]).min(safe[s]);
+        let mut cashed = 0u8;
+        for _ in 0..n_top {
+            if *len >= 13 || ns[li][s] == 0 || !partner_can_avoid_overruff(ns, s) {
+                break;
+            }
+            let lc = pop_top_card(&mut ns[li], s);
+            let pc = pop_partner_follow_or_discard(ns, s);
+            out[*len] = (lc, pc);
+            *len += 1;
+            cashed += 1;
+        }
+        if opp_no_trump && cashed >= max_opp[s] {
+            while *len < 13
+                && ns[li][s] != 0
+                && partner_can_avoid_overruff(ns, s)
+                && (ns[pi][s] == 0 || ns[li][s] > ns[pi][s])
+            {
+                let lc = pop_top_card(&mut ns[li], s);
+                let pc = pop_partner_follow_or_discard(ns, s);
+                out[*len] = (lc, pc);
+                *len += 1;
+            }
+        }
+    }
+}
+
+/// Appends a deterministic multi-entry cashout plan starting from `li` with up to `switches_left`
+/// safe crossings (`L -> P -> L`), maximizing total consecutive NS tricks across `hull`.
+#[allow(clippy::too_many_arguments)]
+fn build_qt_plan_rec(
+    init_ns: &[[SuitMask; 4]; 2],
+    li: usize,
+    opp: &[SuitMask; 4],
+    safe: [u8; 4],
+    max_opp: [u8; 4],
+    trump: Option<Suit>,
+    rem: usize,
+    switches_left: u8,
+    base_plan: [(Card, Card); 13],
+    base_len: usize,
+) -> (usize, [(Card, Card); 13]) {
+    let mut best_plan = base_plan;
+    let mut best_len = base_len;
+    {
+        let mut ns0 = *init_ns;
+        append_leader_only_qt_plan(
+            &mut ns0,
+            li,
+            opp,
+            safe,
+            max_opp,
+            trump,
+            &mut best_plan,
+            &mut best_len,
+        );
+    }
+    if switches_left == 0 || best_len >= rem {
+        return (best_len.min(rem), best_plan);
+    }
+
+    let pi = 1 - li;
+    let tr_idx = trump.map(Suit::index);
+    // Helper: pop partner's follow in `ls`, or when void (and `opp_no_trump`), discard lowest card
+    // from a non-entry, non-trump suit that is NOT a strict master in partner's hand.
+    let pop_pre_partner = |ns: &mut [[SuitMask; 4]; 2],
+                           ls: usize,
+                           entry: usize,
+                           allow_void_discard: bool|
+     -> Option<Card> {
+        if ns[pi][ls] != 0 {
+            return Some(pop_low_card(&mut ns[pi], ls));
+        }
+        if !allow_void_discard {
+            return None;
+        }
+        // Prefer discarding a non-master card from a non-entry, non-trump suit.
+        for ds in 0..4 {
+            if ds == entry || Some(ds) == tr_idx || ns[pi][ds] == 0 {
+                continue;
+            }
+            let lo = ns[pi][ds].trailing_zeros() as u8;
+            let other = ns[li][ds] | opp[ds];
+            if other != 0 && (1u16 << lo) < other {
+                return Some(pop_low_card(&mut ns[pi], ds));
+            }
+        }
+        // Fallback: any card from a non-entry, non-trump suit with no solo winners.
+        for ds in 0..4 {
+            if ds == entry || Some(ds) == tr_idx || ns[pi][ds] == 0 {
+                continue;
+            }
+            if count_strict_top(ns[pi][ds], ns[li][ds] | opp[ds]) < ns[pi][ds].count_ones() as u8 {
+                return Some(pop_low_card(&mut ns[pi], ds));
+            }
+        }
+        None
+    };
+
+    for e in 0..4 {
+        if init_ns[li][e] == 0 || init_ns[pi][e] == 0 {
+            continue;
+        }
+        let mut ns = *init_ns;
+        let mut sf = safe;
+        let mut mo = max_opp;
+        let mut plan = base_plan;
+        let mut len = base_len;
+
+        // Draw leader's top trumps first (keeping >= 1 in each hand if `e == tr`).
+        if let Some(tr) = tr_idx {
+            let l_top = count_strict_top(ns[li][tr], ns[pi][tr] | opp[tr]);
+            let k_tr = if e == tr {
+                l_top
+                    .min(ns[li][tr].count_ones().saturating_sub(1) as u8)
+                    .min(ns[pi][tr].count_ones().saturating_sub(1) as u8)
+            } else {
+                l_top
+            };
+            let mut drawn = 0u8;
+            for _ in 0..k_tr {
+                if len >= rem || ns[li][tr] == 0 {
+                    break;
+                }
+                let Some(pc) = pop_pre_partner(&mut ns, tr, e, true) else {
+                    break;
+                };
+                let lc = pop_top_card(&mut ns[li], tr);
+                plan[len] = (lc, pc);
+                len += 1;
+                drawn += 1;
+            }
+            let was = mo[tr];
+            mo[tr] = mo[tr].saturating_sub(drawn);
+            if drawn >= was {
+                sf = [13; 4];
+            }
+        }
+        if sf[e] == 0 || ns[li][e] == 0 || ns[pi][e] == 0 {
+            continue;
+        }
+        let opp_no_trump = tr_idx.is_none_or(|t| mo[t] == 0);
+        // Pre-cash safe non-entry, non-trump winners (including established length winners when
+        // `opp_no_trump`, discarding only dead non-entry, non-trump losers from partner).
+        for s in 0..4 {
+            if s == e || Some(s) == tr_idx {
+                continue;
+            }
+            let k_s = count_strict_top(ns[li][s], ns[pi][s] | opp[s]).min(sf[s]);
+            let mut cashed = 0u8;
+            for _ in 0..k_s {
+                if len >= rem || ns[li][s] == 0 {
+                    break;
+                }
+                let Some(pc) = pop_pre_partner(&mut ns, s, e, opp_no_trump) else {
+                    break;
+                };
+                let lc = pop_top_card(&mut ns[li], s);
+                plan[len] = (lc, pc);
+                len += 1;
+                cashed += 1;
+            }
+            let was_s = mo[s];
+            sf[s] = sf[s].saturating_sub(cashed);
+            mo[s] = mo[s].saturating_sub(cashed);
+            if opp_no_trump && cashed >= was_s {
+                while len < rem && ns[li][s] != 0 && (ns[pi][s] == 0 || ns[li][s] > ns[pi][s]) {
+                    // Check `ns[li][s] > ns[pi][s]` BEFORE popping `pc`!
+                    let Some(pc) = pop_pre_partner(&mut ns, s, e, true) else {
+                        break;
+                    };
+                    let lc = pop_top_card(&mut ns[li], s);
+                    plan[len] = (lc, pc);
+                    len += 1;
+                }
+            }
+        }
+        // Unblock leader's top winners in `e` while keeping 1 card each & 1 safe round to cross.
+        if Some(e) != tr_idx {
+            let k_e = count_strict_top(ns[li][e], ns[pi][e] | opp[e])
+                .min(ns[li][e].count_ones().saturating_sub(1) as u8)
+                .min(ns[pi][e].count_ones().saturating_sub(1) as u8)
+                .min(sf[e].saturating_sub(1));
+            for _ in 0..k_e {
+                if len >= rem {
+                    break;
+                }
+                let lc = pop_top_card(&mut ns[li], e);
+                let pc = pop_low_card(&mut ns[pi], e);
+                plan[len] = (lc, pc);
+                len += 1;
+            }
+            sf[e] = sf[e].saturating_sub(k_e);
+            mo[e] = mo[e].saturating_sub(k_e);
+        }
+        if len >= rem || sf[e] == 0 || ns[li][e] == 0 || ns[pi][e] == 0 {
+            continue;
+        }
+        let l_lo = ns[li][e].trailing_zeros() as u8;
+        let p_hi = 15 - ns[pi][e].leading_zeros() as u8;
+        if p_hi <= l_lo || (opp[e] != 0 && p_hi <= (15 - opp[e].leading_zeros() as u8)) {
+            continue;
+        }
+        let lc = pop_low_card(&mut ns[li], e);
+        let pc = pop_top_card(&mut ns[pi], e);
+        plan[len] = (lc, pc);
+        len += 1;
+        sf[e] = sf[e].saturating_sub(1);
+        let was_e = mo[e];
+        mo[e] = mo[e].saturating_sub(1);
+        if Some(e) == tr_idx && was_e <= 1 {
+            sf = [13; 4];
+        }
+        let (tot_len, tot_plan) = build_qt_plan_rec(
+            &ns,
+            pi,
+            opp,
+            sf,
+            mo,
+            trump,
+            rem,
+            switches_left - 1,
+            plan,
+            len,
+        );
+        if tot_len > best_len {
+            best_len = tot_len;
+            best_plan = tot_plan;
+            if best_len >= rem {
+                return (rem, best_plan);
+            }
+        }
+    }
+    (best_len.min(rem), best_plan)
+}
+
+/// Canonical, 100% public-information quick-tricks cashout plan across `hull` (filtered strictly
+/// by `state.played_e`/`state.played_w`, independent of `state.valid_shapes` and `need_rem`).
+/// Returns `(q, plan)` guaranteeing `q` consecutive NS tricks from `state` on every concrete
+/// layout in `hull`, with defender-independent `(leader_card, partner_card)` pairs `plan[0..q]`.
+pub(crate) fn canonical_hull_qt_plan(
+    state: &State,
+    hull: crate::types::ShapeSet,
+    ctx: &RootContext,
+) -> (usize, [(Card, Card); 13]) {
+    let empty = [(Card(0), Card(0)); 13];
+    if state.trick_len != 0 || !state.lead.is_declarer_side() {
+        return (0, empty);
+    }
+    let rem = state.remaining_tricks_ctx(ctx) as usize;
+    if rem == 0 {
+        return (0, empty);
+    }
+    let mut shapes = hull;
+    let mut opp = [0u16; 4];
+    for s in 0..4 {
+        let pe = state.played_e[s] as usize;
+        let max_e = ctx.opp_counts[s].saturating_sub(state.played_w[s]) as usize;
+        if pe > 13 || pe > max_e {
+            return (0, empty);
+        }
+        shapes = shapes.and(ctx.mask_ge[s][pe]).and(ctx.mask_le[s][max_e]);
+        opp[s] = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
+    }
+    if shapes.is_empty() {
+        return (0, empty);
+    }
+    let li = state.lead.ns_index();
+    let pi = 1 - li;
+    if !(0..4).any(|s| {
+        state.ns_cards[li][s] != 0
+            && (opp[s] == 0 || (state.ns_cards[li][s] | state.ns_cards[pi][s]) > opp[s])
+    }) {
+        return (0, empty);
+    }
+
+    // Exact per-suit `min_opp` and `max_opp` remaining lengths across `shapes` via `mask_eq`.
+    let mut min_opp = [13u8; 4];
+    let mut max_opp = [0u8; 4];
+    for s in 0..4 {
+        let opp_rem = opp[s].count_ones() as u8;
+        if opp_rem == 0 {
+            min_opp[s] = 0;
+            continue;
+        }
+        let pe = state.played_e[s];
+        let pw = state.played_w[s];
+        let hi_e = ctx.opp_counts[s].saturating_sub(pw);
+        // Lowest and highest valid East original lengths give the extreme E/W remaining lengths.
+        let mut lo_rem_e = opp_rem;
+        let mut hi_rem_e = 0u8;
+        for orig_e in pe..=hi_e {
+            if !shapes.and(ctx.mask_eq[s][orig_e as usize]).is_empty() {
+                lo_rem_e = orig_e - pe;
+                break;
+            }
+        }
+        for orig_e in (pe..=hi_e).rev() {
+            if !shapes.and(ctx.mask_eq[s][orig_e as usize]).is_empty() {
+                hi_rem_e = orig_e - pe;
+                break;
+            }
+        }
+        let lo_rem_w = opp_rem.saturating_sub(hi_rem_e);
+        let hi_rem_w = opp_rem.saturating_sub(lo_rem_e);
+        min_opp[s] = lo_rem_e.min(lo_rem_w);
+        max_opp[s] = hi_rem_e.max(hi_rem_w);
+    }
+    let mut safe = [13u8; 4];
+    if let Some(tr) = ctx.trump.map(Suit::index) {
+        if max_opp[tr] > 0 {
+            for s in 0..4 {
+                if s != tr {
+                    safe[s] = min_opp[s];
+                }
+            }
+        }
+    }
+
+    let total_rem = state.tricks_ns as usize + rem;
+    let _ = total_rem;
+    build_qt_plan_rec(
+        &state.ns_cards,
+        li,
+        &opp,
+        safe,
+        max_opp,
+        ctx.trump,
+        rem,
+        2,
+        empty,
+        0,
+    )
+}
+
+type NsTuple = (u8, u8, u8, u64, u64);
+
+/// Transactional zero-false-negative 16,384-bit `(tns, tew, ns_cards)` Bloom filter & exact
+/// cashout-trajectory lock for `strict_follow_no_pos_shortcuts`.
+///
+/// Exploits the 14-bit `ns_state_sig14` in bits `50..63` of `public_strategy_key` and the
+/// defender-independent `ns_cards` trajectory of `canonical_hull_qt_plan`:
+/// - `sig_bloom` has bit `s` set for every active hint with `ns_state_sig14 == s` (zero false
+///   negatives). If `plan[0..q_free]` touches zero set bits (both before `leader_card` and before
+///   `partner_card`) and zero prior `qt_root_ns` states, mathematically zero pre-existing hints can
+///   fire anywhere along those `q_free` consecutive NS tricks across ALL defender responses!
+/// - `qt_locked_ns` locks those exact `2 * q_free` `(tns, tew, ns[0], ns[1])` tuples so no later
+///   unhinted OR-node can ever insert a conflicting hint on any state along the committed cashout.
+/// A single committed `canonical_hull_qt_plan` cashout trigger recorded during a read-only
+/// parallel strict-profile probe, validated & merged deterministically into the master guard.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct QtCommitRecord {
+    pk: u64,
+    q_free: u8,
+    need_rem: u8,
+    root: NsTuple,
+    /// Pairs `(before_lead_tup, before_partner_tup)` for `j = 0..q_free`.
+    steps: Vec<(NsTuple, NsTuple)>,
+}
+
+pub(crate) struct StrictProfileGuard {
+    pub(crate) hull: crate::types::ShapeSet,
+    read_only: bool,
+    sig_bloom: [u64; 256],
+    bloom_undo: Vec<u16>,
+    qt_locked_ns: FastHashSet<NsTuple>,
+    qt_locked_undo: Vec<NsTuple>,
+    qt_root_ns: FastHashSet<NsTuple>,
+    qt_root_undo: Vec<NsTuple>,
+    pub(crate) qt_exact: FastHashMap<u64, u8>,
+    qt_exact_undo: Vec<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    ro_log: Vec<QtCommitRecord>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct StrictGuardSnapshot {
+    hull: crate::types::ShapeSet,
+    sig_bloom: [u64; 256],
+    qt_root_ns: FastHashSet<NsTuple>,
+    qt_exact: FastHashMap<u64, u8>,
+}
+
+impl StrictProfileGuard {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn new(hull: crate::types::ShapeSet) -> Self {
+        Self {
+            hull,
+            read_only: false,
+            sig_bloom: [0u64; 256],
+            bloom_undo: Vec::new(),
+            qt_locked_ns: FastHashSet::default(),
+            qt_locked_undo: Vec::new(),
+            qt_root_ns: FastHashSet::default(),
+            qt_root_undo: Vec::new(),
+            qt_exact: FastHashMap::default(),
+            qt_exact_undo: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            ro_log: Vec::new(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn snapshot(&self) -> StrictGuardSnapshot {
+        StrictGuardSnapshot {
+            hull: self.hull,
+            sig_bloom: self.sig_bloom,
+            qt_root_ns: self.qt_root_ns.clone(),
+            qt_exact: self.qt_exact.clone(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_read_only_snapshot(snap: &StrictGuardSnapshot) -> Self {
+        Self {
+            hull: snap.hull,
+            read_only: true,
+            sig_bloom: snap.sig_bloom,
+            bloom_undo: Vec::new(),
+            qt_locked_ns: FastHashSet::default(),
+            qt_locked_undo: Vec::new(),
+            qt_root_ns: snap.qt_root_ns.clone(),
+            qt_root_undo: Vec::new(),
+            qt_exact: snap.qt_exact.clone(),
+            qt_exact_undo: Vec::new(),
+            ro_log: Vec::new(),
+        }
+    }
+
+    /// Deterministically validates & merges read-only cashout records into the master guard.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_merge_ro_records(&mut self, recs: &[QtCommitRecord]) -> bool {
+        for r in recs {
+            if let Some(&pq) = self.qt_exact.get(&r.pk) {
+                if pq < r.need_rem {
+                    return false;
+                }
+                continue;
+            }
+            if r.steps[1..]
+                .iter()
+                .any(|&(t0, _)| self.qt_root_ns.contains(&t0))
+            {
+                return false;
+            }
+        }
+        for r in recs {
+            if self.qt_exact.contains_key(&r.pk) {
+                continue;
+            }
+            self.qt_root_ns.insert(r.root);
+            for &(t0, t1) in &r.steps {
+                self.qt_locked_ns.insert(t0);
+                self.qt_locked_ns.insert(t1);
+            }
+            self.qt_exact.insert(r.pk, r.q_free);
+        }
+        true
+    }
+
+    #[inline]
+    fn marks(&self) -> (usize, usize, usize, usize) {
+        (
+            self.bloom_undo.len(),
+            self.qt_locked_undo.len(),
+            self.qt_root_undo.len(),
+            self.qt_exact_undo.len(),
+        )
+    }
+
+    #[inline]
+    fn finish(&mut self, m: (usize, usize, usize, usize), commit: bool, top_level: bool) {
+        if commit {
+            if top_level {
+                self.bloom_undo.truncate(m.0);
+                self.qt_locked_undo.truncate(m.1);
+                self.qt_root_undo.truncate(m.2);
+                self.qt_exact_undo.truncate(m.3);
+            }
+        } else {
+            while self.bloom_undo.len() > m.0 {
+                if let Some(sig) = self.bloom_undo.pop() {
+                    self.sig_bloom[(sig >> 6) as usize] &= !(1u64 << (sig & 63));
+                }
+            }
+            while self.qt_locked_undo.len() > m.1 {
+                if let Some(t) = self.qt_locked_undo.pop() {
+                    self.qt_locked_ns.remove(&t);
+                }
+            }
+            while self.qt_root_undo.len() > m.2 {
+                if let Some(t) = self.qt_root_undo.pop() {
+                    self.qt_root_ns.remove(&t);
+                }
+            }
+            while self.qt_exact_undo.len() > m.3 {
+                if let Some(k) = self.qt_exact_undo.pop() {
+                    self.qt_exact.remove(&k);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn record_hint(&mut self, key: u64, log_undo: bool) {
+        let sig = ((key >> 50) & 0x3FFF) as u16;
+        let w = (sig >> 6) as usize;
+        let bit = 1u64 << (sig & 63);
+        if (self.sig_bloom[w] & bit) == 0 {
+            if log_undo {
+                self.bloom_undo.push(sig);
+            }
+            self.sig_bloom[w] |= bit;
+        }
+    }
+
+    #[inline]
+    fn bloom_has(&self, sig: u16) -> bool {
+        (self.sig_bloom[(sig >> 6) as usize] & (1u64 << (sig & 63))) != 0
+    }
+
+    #[inline]
+    fn is_qt_locked(&self, tns: u8, tew: u8, lead_tl: u8, ns: &[[SuitMask; 4]; 2]) -> bool {
+        !self.qt_locked_ns.is_empty()
+            && self.qt_locked_ns.contains(&(
+                tns,
+                tew,
+                lead_tl,
+                pack_hand64(&ns[0]),
+                pack_hand64(&ns[1]),
+            ))
+    }
+
+    /// Tries to certify `>= need_rem` consecutive hint-free NS cashout tricks from `state`.
+    /// Returns the committed trick count `q_free >= need_rem` on success, or `0`.
+    fn try_commit_qt_cashout(&mut self, state: &State, ctx: &RootContext, need_rem: u8) -> u8 {
+        // Fast O(1) master-suit ceiling: skip on losing branches in ~2ns.
+        let li0 = state.lead.ns_index();
+        let lh = state.ns_cards[li0];
+        let ph = state.ns_cards[1 - li0];
+        let mut any_m = false;
+        let mut ceil = 0u8;
+        for s in 0..4 {
+            let o = state.pinned_e[s] | state.pinned_w[s] | state.floating[s];
+            if (lh[s] | ph[s]) > o {
+                any_m |= lh[s] != 0;
+                ceil += (lh[s].count_ones() as u8).max(ph[s].count_ones() as u8);
+            }
+        }
+        if !any_m || ceil < need_rem {
+            return 0;
+        }
+        let pk = public_strategy_key(state, ctx.trump);
+        if let Some(&prev_q) = self.qt_exact.get(&pk) {
+            return if prev_q >= need_rem { prev_q } else { 0 };
+        }
+        let tns = state.tricks_ns;
+        let tew = state.tricks_played.saturating_sub(tns);
+        let (q_max, plan) = canonical_hull_qt_plan(state, self.hull, ctx);
+        if q_max < need_rem as usize {
+            return 0;
+        }
+        // Compute longest hint-free, prior-root-free prefix `plan[0..q_free]`.
+        let mut ns = state.ns_cards;
+        let mut li = state.lead.ns_index();
+        let mut q_free = 0usize;
+        for (j, &(lc, pc)) in plan[..q_max].iter().enumerate() {
+            let tj = tns + j as u8;
+            let lead_p = ns_index_player(li);
+            let ltl0 = pack_lead_tl(lead_p, 0);
+            let ltl2 = pack_lead_tl(lead_p, 2);
+            if j > 0 {
+                if self.bloom_has(ns_state_sig14(tj, tew, ltl0, &ns)) {
+                    break;
+                }
+                if !self.qt_root_ns.is_empty()
+                    && self.qt_root_ns.contains(&(
+                        tj,
+                        tew,
+                        ltl0,
+                        pack_hand64(&ns[0]),
+                        pack_hand64(&ns[1]),
+                    ))
+                {
+                    break;
+                }
+            }
+            let mut ns_mid = ns;
+            ns_mid[li][lc.suit_idx()] &= !lc.bit();
+            if self.bloom_has(ns_state_sig14(tj, tew, ltl2, &ns_mid)) {
+                break;
+            }
+            let pi = 1 - li;
+            ns_mid[pi][pc.suit_idx()] &= !pc.bit();
+            if pc.suit_idx() == lc.suit_idx() && pc.rank() > lc.rank() {
+                li = pi;
+            }
+            ns = ns_mid;
+            q_free = j + 1;
+        }
+        if q_free < need_rem as usize {
+            return 0;
+        }
+        // Lock the exact `2 * q_free` `(tj, tew, lead_tl, ns)` tuples and record `pk -> q_free`.
+        let mut ns = state.ns_cards;
+        let mut li = state.lead.ns_index();
+        let root_ltl = pack_lead_tl(state.lead, 0);
+        let root_tup = (tns, tew, root_ltl, pack_hand64(&ns[0]), pack_hand64(&ns[1]));
+        if self.qt_root_ns.insert(root_tup) {
+            self.qt_root_undo.push(root_tup);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut ro_steps = if self.read_only {
+            Vec::with_capacity(q_free)
+        } else {
+            Vec::new()
+        };
+        for (j, &(lc, pc)) in plan[..q_free].iter().enumerate() {
+            let tj = tns + j as u8;
+            let lead_p = ns_index_player(li);
+            let t0 = (
+                tj,
+                tew,
+                pack_lead_tl(lead_p, 0),
+                pack_hand64(&ns[0]),
+                pack_hand64(&ns[1]),
+            );
+            if !self.read_only && self.qt_locked_ns.insert(t0) {
+                self.qt_locked_undo.push(t0);
+            }
+            ns[li][lc.suit_idx()] &= !lc.bit();
+            let t1 = (
+                tj,
+                tew,
+                pack_lead_tl(lead_p, 2),
+                pack_hand64(&ns[0]),
+                pack_hand64(&ns[1]),
+            );
+            if !self.read_only && self.qt_locked_ns.insert(t1) {
+                self.qt_locked_undo.push(t1);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.read_only {
+                ro_steps.push((t0, t1));
+            }
+            let pi = 1 - li;
+            ns[pi][pc.suit_idx()] &= !pc.bit();
+            if pc.suit_idx() == lc.suit_idx() && pc.rank() > lc.rank() {
+                li = pi;
+            }
+        }
+        let q_u8 = q_free as u8;
+        self.qt_exact.insert(pk, q_u8);
+        self.qt_exact_undo.push(pk);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.read_only {
+            self.ro_log.push(QtCommitRecord {
+                pk,
+                q_free: q_u8,
+                need_rem,
+                root: root_tup,
+                steps: ro_steps,
+            });
+        }
+        q_u8
+    }
+}
+
+/// Clamps `min_rank` for positive `PartitionTT` entries under `strict_follow_no_pos_shortcuts`
+/// so rank generalization applies only across defender cards strictly below all remaining N/S
+/// cards in each suit (preserving identical `public_strategy_key` trajectories everywhere).
+#[inline]
+fn strict_pos_rel_k(state: &State, min_rank: &[u8; 4], live: &[SuitMask; 4]) -> [u8; 4] {
+    let mut clamped = *min_rank;
+    for s in 0..4 {
+        let ns_s = state.ns_cards[0][s] | state.ns_cards[1][s];
+        if ns_s != 0 {
+            clamped[s] = clamped[s].min(ns_s.trailing_zeros() as u8);
+        }
+    }
+    min_rank_to_rel_k(&clamped, live)
 }
 
 /// Final result of solving a position for exact Sure Tricks.
@@ -257,6 +1073,57 @@ impl HintTable {
     #[inline]
     fn tx_mutated(&self, cp: (usize, usize)) -> bool {
         self.undo_log.len() > cp.1
+    }
+
+    /// Returns `true` iff any write since `cp.1` replaced a live entry with a different card.
+    fn overwrote_existing_since(&self, cp: (usize, usize)) -> bool {
+        for u in &self.undo_log[cp.1..] {
+            match *u {
+                HintUndo::Slot(idx, prev) if prev != 0 => {
+                    let cur = self.slots[idx as usize];
+                    if (prev & HINT_TAG_MASK) == (cur & HINT_TAG_MASK) && cur != prev {
+                        return true;
+                    }
+                }
+                HintUndo::Overflow(k, Some(prev_c)) => {
+                    if self.overflow.get(&k).is_some_and(|&c| c != prev_c) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Transactionally removes every active hint entry not freshly written as `Some(_)` since `cp.0`.
+    /// Restored atomically on outer-tx rollback and propagated as removals by `drain_writes_into`.
+    fn retain_only_writes_since(&mut self, cp: (usize, usize)) {
+        let mut keep = FastHashSet::default();
+        for &(key, card) in &self.write_log[cp.0..] {
+            if card.is_some() {
+                keep.insert(key);
+            }
+        }
+        let mut stale = Vec::new();
+        for &idx in &self.dirty_slots {
+            let e = self.slots[idx as usize];
+            if e != 0 {
+                let k = e & HINT_TAG_MASK;
+                if !keep.contains(&k) {
+                    stale.push(k);
+                }
+            }
+        }
+        for &k in self.overflow.keys() {
+            if !keep.contains(&k) {
+                stale.push(k);
+            }
+        }
+        stale.sort_unstable();
+        for k in stale {
+            self.remove(k);
+        }
     }
 
     #[inline]
@@ -488,7 +1355,15 @@ pub(crate) fn public_strategy_key(state: &State, trump: Option<Suit>) -> u64 {
     h ^= h >> 27;
     h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
     h ^= h >> 31;
-    let tag = h & HINT_TAG_MASK;
+    // Embed 14-bit uniform signature of `(tricks_ns, tricks_ew, ns_cards)` in bits `50..63`
+    // (preserves full 56-bit uniform entropy while enabling O(1) cashout-trajectory Bloom checks).
+    let sig14 = ns_state_sig14(
+        state.tricks_ns,
+        state.tricks_played.saturating_sub(state.tricks_ns),
+        pack_lead_tl(state.lead, state.trick_len),
+        &state.ns_cards,
+    ) as u64;
+    let tag = (h & 0x0003_FFFF_FFFF_FF00) | (sig14 << 50);
     if tag == 0 {
         0x100
     } else {
@@ -525,6 +1400,15 @@ pub struct Solver {
     /// verified joint union leaf succeeds (keeping per-line `hint_overlay` total without ever
     /// overwriting existing hints or leaking unverified single-shape Phase A probes).
     commit_empty_follow_hints: bool,
+    /// Strict fixed-strategy profiling mode (`follow_hints_only`): disables pre-hint positive
+    /// shortcuts (`floating == [0;4]` DD handoff, `quick_tricks_ns_makes`, `ns_stop_cashout`),
+    /// keys `PartitionTT` by exact `public_strategy_key`, commits unhinted declarer choices
+    /// transactionally inside `hints` (preventing intra-call transposition fusion), and logs every
+    /// positive `PartitionTT` write in `strict_tt_undo` (with below-NS-only rank generalization)
+    /// so rolled-back branches leave zero stale positive TT entries while keeping full DAG speed.
+    strict_follow_no_pos_shortcuts: bool,
+    strict_tt_undo: Vec<(usize, TTEntry)>,
+    strict_guard: Option<Box<StrictProfileGuard>>,
     /// Persistent cross-call exact transposition cache for overlapping multi-state unions
     /// (`can_make_union_inner`), eliminating redundant sub-tree re-solves across warm/Phase-B calls.
     union_cache: UnionCache,
@@ -549,6 +1433,9 @@ impl Solver {
             follow_hints_only: false,
             last_hint_restricted: false,
             commit_empty_follow_hints: false,
+            strict_follow_no_pos_shortcuts: false,
+            strict_tt_undo: Vec::new(),
+            strict_guard: None,
             union_cache: UnionCache::default(),
         }
     }
@@ -697,6 +1584,54 @@ impl Solver {
         self.hints.is_empty()
     }
 
+    #[inline]
+    fn rollback_strict_tt_to(&mut self, mark: usize) {
+        while self.strict_tt_undo.len() > mark {
+            if let Some((idx, prev)) = self.strict_tt_undo.pop() {
+                self.tt.restore_slot(idx, prev);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn store_pos_tt(
+        &mut self,
+        strict_follow: bool,
+        state: &State,
+        key: u64,
+        rel_owners: &[u64; 4],
+        live: &[SuitMask; 4],
+        min_rank: &[u8; 4],
+        need_rem: u8,
+        rem: u8,
+        best: Option<Card>,
+    ) {
+        if strict_follow {
+            let rel_k = strict_pos_rel_k(state, min_rank, live);
+            if let Some(u) =
+                self.tt
+                    .store_with_undo(key, rel_owners, rel_k, need_rem, rem, best, rem)
+            {
+                self.strict_tt_undo.push(u);
+            }
+        } else {
+            let rel_k = min_rank_to_rel_k(min_rank, live);
+            self.tt
+                .store(key, rel_owners, rel_k, need_rem, rem, best, rem);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn overwrote_hint_since(&self, cp: (usize, usize)) -> bool {
+        self.hints.overwrote_existing_since(cp)
+    }
+
+    #[inline]
+    pub(crate) fn retain_only_hint_writes_since(&mut self, cp: (usize, usize)) {
+        self.hints.retain_only_writes_since(cp);
+    }
+
     pub fn clear_hint_write_log(&mut self) {
         self.hints.clear_write_log();
     }
@@ -747,8 +1682,18 @@ impl Solver {
         self.hints.clear();
     }
 
-    pub(crate) fn apply_hint_overlay(&mut self, overlay: &FastHashMap<u64, Card>) {
+    /// Replaces this solver's strategy hints with `overlay` (clearing prior hints in O(|dirtied|)).
+    pub fn apply_hint_overlay(&mut self, overlay: &FastHashMap<u64, Card>) {
         self.hints.apply_overlay(overlay);
+    }
+
+    /// Replaces this solver's strategy hints with `(public_strategy_key, card)` entries.
+    pub fn apply_hint_slice(&mut self, hints: &[(u64, Card)]) {
+        self.hints.clear();
+        for &(key, card) in hints {
+            self.write_hint_slot(key, card);
+        }
+        self.hints.clear_write_log();
     }
 
     #[inline]
@@ -1296,8 +2241,21 @@ impl Solver {
             return (ok, legal_mv);
         }
         self.pending_hints.clear();
+        let strict_tt_mark = self.strict_tt_undo.len();
+        let strict_g_mark = self.strict_guard.as_ref().map(|g| g.marks());
         let (ok, mv, _, restr) = self.can_make_inner(state, ctx, target_total_ns);
         self.last_hint_restricted = restr;
+        if self.follow_hints_only && self.strict_follow_no_pos_shortcuts {
+            let won = !self.aborted && ok;
+            if won {
+                self.strict_tt_undo.truncate(strict_tt_mark);
+            } else {
+                self.rollback_strict_tt_to(strict_tt_mark);
+            }
+            if let (Some(g), Some(gm)) = (self.strict_guard.as_mut(), strict_g_mark) {
+                g.finish(gm, won, true);
+            }
+        }
         if !self.aborted && ok {
             if !self.follow_hints_only {
                 for i in 0..self.pending_hints.len() {
@@ -1442,6 +2400,74 @@ impl Solver {
         self.last_hint_restricted
     }
 
+    /// Enables strict zero-fusion multi-rung profiling over public shape hull `hull` with initial
+    /// locked strategy `hints`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn enable_strict_profile(
+        &mut self,
+        hull: crate::types::ShapeSet,
+        hints: &[(u64, Card)],
+    ) {
+        self.strict_follow_no_pos_shortcuts = true;
+        self.commit_empty_follow_hints = true;
+        self.apply_hint_slice(hints);
+        let mut guard = StrictProfileGuard::new(hull);
+        for &(k, _) in hints {
+            guard.record_hint(k, false);
+        }
+        self.strict_guard = Some(Box::new(guard));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn snapshot_strict_profile(&self) -> Option<(Vec<(u64, Card)>, StrictGuardSnapshot)> {
+        let g = self.strict_guard.as_deref()?;
+        Some((self.hints.active_entries(), g.snapshot()))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn load_read_only_strict_profile(
+        &mut self,
+        hints: &[(u64, Card)],
+        snap: &StrictGuardSnapshot,
+    ) {
+        self.strict_follow_no_pos_shortcuts = true;
+        self.commit_empty_follow_hints = false;
+        self.hints.load_entries(hints);
+        self.strict_guard = Some(Box::new(StrictProfileGuard::from_read_only_snapshot(snap)));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reset_read_only_strict_guard(&mut self, snap: &StrictGuardSnapshot) {
+        if let Some(g) = self.strict_guard.as_mut() {
+            g.ro_log.clear();
+            if g.qt_exact.len() != snap.qt_exact.len() {
+                g.qt_exact.clone_from(&snap.qt_exact);
+                g.qt_root_ns.clone_from(&snap.qt_root_ns);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_read_only_qt_log(&mut self) -> Vec<QtCommitRecord> {
+        self.strict_guard
+            .as_mut()
+            .map_or_else(Vec::new, |g| std::mem::take(&mut g.ro_log))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn merge_read_only_qt_log(&mut self, recs: &[QtCommitRecord]) -> bool {
+        self.strict_guard
+            .as_mut()
+            .is_some_and(|g| g.try_merge_ro_records(recs))
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn strict_profile_qt_exact(
+        &self,
+    ) -> Option<(&FastHashMap<u64, u8>, crate::types::ShapeSet)> {
+        self.strict_guard.as_deref().map(|g| (&g.qt_exact, g.hull))
+    }
+
     #[inline]
     pub(crate) fn use_quick_tricks(&self) -> bool {
         self.config.use_quick_tricks
@@ -1488,9 +2514,12 @@ impl Solver {
             return (ok, mv, mr, false);
         }
 
+        let strict_follow = self.follow_hints_only && self.strict_follow_no_pos_shortcuts;
+
         // Fast concrete-leaf handoff: when `state.floating == [0; 4]`, there is a unique
         // concrete layout `(state.pinned_e, state.pinned_w)`, so Sure Tricks == Double-Dummy.
         // Delegate directly to `DdSolver` (zero-alloc, Haglund Partition TT, 50x faster).
+        // Under `strict_follow`, only exact DD refutations (`!ok`) may cut off.
         if self.config.use_quick_tricks && state.floating == [0; 4] && !state.has_cond() {
             let dd = DdState::from_concrete(state, ctx, state.pinned_e, state.pinned_w);
             let rem_budget = self
@@ -1504,11 +2533,13 @@ impl Solver {
                 self.aborted = true;
                 return (false, None, [0; 4], true);
             }
-            return (ok, mv, mr, false);
+            if !strict_follow || !ok {
+                return (ok, mv, mr, false);
+            }
         }
 
         let need_rem = target_total_ns - state.tricks_ns;
-        let mut tt_info: Option<(u64, [u64; 4], [u16; 4])> = None;
+        let mut tt_info: Option<(u64, u64, [u64; 4], [u16; 4])> = None;
         let mut tt_best: Option<Card> = None;
 
         if state.trick_len == 0 {
@@ -1585,6 +2616,13 @@ impl Solver {
                         key = 1;
                     }
                 }
+                let neg_key = key;
+                if strict_follow {
+                    key = key.rotate_left(17) ^ public_strategy_key(state, ctx.trump);
+                    if key == 0 {
+                        key = 1;
+                    }
+                }
                 let (rel_owners, live) = encode_rel_owners_with_cond(
                     &state.ns_cards,
                     &state.pinned_e,
@@ -1597,9 +2635,16 @@ impl Solver {
                     &state.cond_w,
                 );
 
+                // Under `strict_follow`, unconditional (`!restr`) negative entries live under the
+                // rank-isomorphic `neg_key` (full cross-history `PartitionTT` reuse!), while
+                // strategy-bound positive entries live under public-key-tagged `key`.
+                if strict_follow && self.tt.probe_proven_loss(neg_key, &rel_owners, need_rem) {
+                    return (false, None, [0; 4], false);
+                }
                 let probe = self.tt.probe(key, &rel_owners, need_rem);
                 if let Some((can, best, hit_rel_k)) = probe.cutoff {
                     if can
+                        && !strict_follow
                         && state.lead.is_declarer_side()
                         && (!self.follow_hints_only || self.commit_empty_follow_hints)
                     {
@@ -1617,24 +2662,49 @@ impl Solver {
                     return (can, best, hit_min_rank, false);
                 }
                 tt_best = probe.best_move;
-                tt_info = Some((key, rel_owners, live));
+                tt_info = Some((key, neg_key, rel_owners, live));
             }
 
             if self.config.use_quick_tricks && rem >= 2 {
                 if state.lead.is_declarer_side() {
-                    if let Some(mr) =
-                        quick_tricks::quick_tricks_ns_makes(state, ctx, need_rem)
+                    if !strict_follow {
+                        if let Some(mr) =
+                            quick_tricks::quick_tricks_ns_makes(state, ctx, need_rem)
+                        {
+                            return (true, None, mr, false);
+                        }
+                    } else if self.strict_guard.is_some()
+                        && self.probe_strategy_hint(state, ctx.trump).is_none()
                     {
-                        return (true, None, mr, false);
+                        let q_win = self
+                            .strict_guard
+                            .as_mut()
+                            .map_or(0, |g| g.try_commit_qt_cashout(state, ctx, need_rem));
+                        if q_win >= need_rem {
+                            if let Some((key, _, rel_owners, live)) = tt_info {
+                                self.store_pos_tt(
+                                    true,
+                                    state,
+                                    key,
+                                    &rel_owners,
+                                    &live,
+                                    &[0; 4],
+                                    q_win.min(rem),
+                                    rem,
+                                    None,
+                                );
+                            }
+                            return (true, None, [0; 4], false);
+                        }
                     }
                     if rem >= 3 && need_rem < rem {
                         if let Some(mr) =
                             quick_tricks::ew_stop_cashout_with_ranks(state, ctx, need_rem)
                         {
-                            if let Some((key, rel_owners, live)) = tt_info {
+                            if let Some((_, neg_key, rel_owners, live)) = tt_info {
                                 let rel_k = min_rank_to_rel_k(&mr, &live);
                                 self.tt
-                                    .store(key, &rel_owners, rel_k, 0, need_rem - 1, None, rem);
+                                    .store(neg_key, &rel_owners, rel_k, 0, need_rem - 1, None, rem);
                             }
                             return (false, None, mr, false);
                         }
@@ -1646,11 +2716,11 @@ impl Solver {
                     {
                         return (false, None, mr, false);
                     }
-                    if rem >= 3 {
+                    if rem >= 3 && !strict_follow {
                         if let Some(mr) =
                             quick_tricks::ns_stop_cashout_with_ranks(state, ctx, need_rem)
                         {
-                            if let Some((key, rel_owners, live)) = tt_info {
+                            if let Some((key, _, rel_owners, live)) = tt_info {
                                 let rel_k = min_rank_to_rel_k(&mr, &live);
                                 self.tt
                                     .store(key, &rel_owners, rel_k, need_rem, rem, None, rem);
@@ -1765,10 +2835,10 @@ impl Solver {
                             if dead {
                                 let restr = legal_cnt > 1;
                                 if !restr {
-                                    if let Some((key, rel_owners, live)) = tt_info {
+                                    if let Some((_, neg_key, rel_owners, live)) = tt_info {
                                         let rel_k = min_rank_to_rel_k(&[0; 4], &live);
                                         self.tt.store(
-                                            key,
+                                            neg_key,
                                             &rel_owners,
                                             rel_k,
                                             0,
@@ -1794,20 +2864,28 @@ impl Solver {
                     }
                     if ok {
                         self.record_killer(ply, player.index(), h);
-                        if let Some((key, rel_owners, live)) = tt_info {
-                            let rel_k = min_rank_to_rel_k(&child_mr, &live);
-                            self.tt
-                                .store(key, &rel_owners, rel_k, need_rem, rem, Some(h), rem);
+                        if let Some((key, _, rel_owners, live)) = tt_info {
+                            self.store_pos_tt(
+                                strict_follow,
+                                state,
+                                key,
+                                &rel_owners,
+                                &live,
+                                &child_mr,
+                                need_rem,
+                                rem,
+                                Some(h),
+                            );
                         }
                         return (true, Some(h), child_mr, false);
                     }
                     self.pending_hints.truncate(hint_mark);
                     let restr = (legal_cnt > 1) | child_restr;
                     if !restr {
-                        if let Some((key, rel_owners, live)) = tt_info {
+                        if let Some((_, neg_key, rel_owners, live)) = tt_info {
                             let rel_k = min_rank_to_rel_k(&child_mr, &live);
                             self.tt
-                                .store(key, &rel_owners, rel_k, 0, need_rem - 1, None, rem);
+                                .store(neg_key, &rel_owners, rel_k, 0, need_rem - 1, None, rem);
                         }
                     }
                     return (false, None, child_mr, restr);
@@ -1915,6 +2993,34 @@ impl Solver {
         }
 
         if player.is_declarer_side() {
+            if strict_follow {
+                if let Some(g) = self.strict_guard.as_ref() {
+                    // In read-only wave, only unique forced single-card moves (identical across
+                    // all legal strategies, zero new strategy decisions) may proceed; any genuine
+                    // unhinted choice stops immediately at branching factor 0!
+                    if g.read_only {
+                        let hand = state.ns_cards[player.ns_index()];
+                        let n_legal = match state.led_suit() {
+                            Some(ls) if hand[ls.index()] != 0 => hand[ls.index()].count_ones(),
+                            _ => {
+                                hand[0].count_ones()
+                                    + hand[1].count_ones()
+                                    + hand[2].count_ones()
+                                    + hand[3].count_ones()
+                            }
+                        };
+                        if n_legal > 1 {
+                            return (false, None, [0; 4], true);
+                        }
+                    }
+                    let tns = state.tricks_ns;
+                    let tew = state.tricks_played.saturating_sub(tns);
+                    let ltl = pack_lead_tl(state.lead, state.trick_len);
+                    if g.is_qt_locked(tns, tew, ltl, &state.ns_cards) {
+                        return (false, None, [0; 4], true);
+                    }
+                }
+            }
             // OR node: first winning move cuts off.
             let mut acc_min_rank = [13u8; 4];
             if let Some((bs, br)) = eager_best_clamp {
@@ -2129,6 +3235,23 @@ impl Solver {
                             }
                         }
                     }
+                    let sf_tx = if strict_follow
+                        && self.strict_guard.as_ref().is_none_or(|g| !g.read_only)
+                    {
+                        let k = *decl_key
+                            .get_or_insert_with(|| public_strategy_key(state, ctx.trump));
+                        let tx = self.hints.begin_tx();
+                        let gm = self.strict_guard.as_ref().map(|g| g.marks());
+                        if self.hints.probe(k).is_none() {
+                            self.hints.put(k, c, true);
+                            if let Some(g) = self.strict_guard.as_mut() {
+                                g.record_hint(k, true);
+                            }
+                        }
+                        Some((tx, self.strict_tt_undo.len(), gm))
+                    } else {
+                        None
+                    };
                     let hint_mark = self.pending_hints.len();
                     if !final_pass {
                         let rem_now =
@@ -2145,6 +3268,13 @@ impl Solver {
                         self.aborted = false;
                     }
                     if child_ab {
+                        if let Some((tx, tt_m, gm)) = sf_tx {
+                            self.hints.finish_tx(tx, false);
+                            self.rollback_strict_tt_to(tt_m);
+                            if let (Some(g), Some(m)) = (self.strict_guard.as_mut(), gm) {
+                                g.finish(m, false, false);
+                            }
+                        }
                         self.pending_hints.truncate(hint_mark);
                         if !final_pass {
                             any_aborted_pass = true;
@@ -2157,18 +3287,41 @@ impl Solver {
                         update_trick_min_rank(state.lead, &next, &mut child_min_rank);
                     }
                     if ok {
+                        if let Some((tx, _, gm)) = sf_tx {
+                            self.hints.finish_tx(tx, true);
+                            if let (Some(g), Some(m)) = (self.strict_guard.as_mut(), gm) {
+                                g.finish(m, true, false);
+                            }
+                        }
                         self.record_killer(ply, player.index(), c);
-                        if !self.follow_hints_only || self.commit_empty_follow_hints {
+                        if !strict_follow
+                            && (!self.follow_hints_only || self.commit_empty_follow_hints)
+                        {
                             let k = *decl_key
                                 .get_or_insert_with(|| public_strategy_key(state, ctx.trump));
                             self.pending_hints.push((k, c));
                         }
-                        if let Some((key, rel_owners, live)) = tt_info {
-                            let rel_k = min_rank_to_rel_k(&child_min_rank, &live);
-                            self.tt
-                                .store(key, &rel_owners, rel_k, need_rem, rem, Some(c), rem);
+                        if let Some((key, _, rel_owners, live)) = tt_info {
+                            self.store_pos_tt(
+                                strict_follow,
+                                state,
+                                key,
+                                &rel_owners,
+                                &live,
+                                &child_min_rank,
+                                need_rem,
+                                rem,
+                                Some(c),
+                            );
                         }
                         return (true, Some(c), child_min_rank, false);
+                    }
+                    if let Some((tx, tt_m, gm)) = sf_tx {
+                        self.hints.finish_tx(tx, false);
+                        self.rollback_strict_tt_to(tt_m);
+                        if let (Some(g), Some(m)) = (self.strict_guard.as_mut(), gm) {
+                            g.finish(m, false, false);
+                        }
                     }
                     if use_id {
                         survived[mi] = false;
@@ -2208,10 +3361,10 @@ impl Solver {
                 slice = slice.saturating_mul(4);
             }
             if !any_restricted {
-                if let Some((key, rel_owners, live)) = tt_info {
+                if let Some((_, neg_key, rel_owners, live)) = tt_info {
                     let rel_k = min_rank_to_rel_k(&acc_min_rank, &live);
                     self.tt
-                        .store(key, &rel_owners, rel_k, 0, need_rem - 1, None, rem);
+                        .store(neg_key, &rel_owners, rel_k, 0, need_rem - 1, None, rem);
                 }
             }
             (false, None, acc_min_rank, any_restricted)
@@ -2295,10 +3448,10 @@ impl Solver {
                 if !ok {
                     self.record_killer(ply, player.index(), c);
                     if !child_restr {
-                        if let Some((key, rel_owners, live)) = tt_info {
+                        if let Some((_, neg_key, rel_owners, live)) = tt_info {
                             let rel_k = min_rank_to_rel_k(&child_min_rank, &live);
                             self.tt
-                                .store(key, &rel_owners, rel_k, 0, need_rem - 1, Some(c), rem);
+                                .store(neg_key, &rel_owners, rel_k, 0, need_rem - 1, Some(c), rem);
                         }
                     }
                     return (false, Some(c), child_min_rank, child_restr);
@@ -2322,10 +3475,18 @@ impl Solver {
                     acc_min_rank[s] = acc_min_rank[s].min(child_min_rank[s]);
                 }
             }
-            if let Some((key, rel_owners, live)) = tt_info {
-                let rel_k = min_rank_to_rel_k(&acc_min_rank, &live);
-                self.tt
-                    .store(key, &rel_owners, rel_k, need_rem, rem, None, rem);
+            if let Some((key, _, rel_owners, live)) = tt_info {
+                self.store_pos_tt(
+                    strict_follow,
+                    state,
+                    key,
+                    &rel_owners,
+                    &live,
+                    &acc_min_rank,
+                    need_rem,
+                    rem,
+                    None,
+                );
             }
             (true, None, acc_min_rank, false)
         }

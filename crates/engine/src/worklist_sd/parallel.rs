@@ -3,7 +3,7 @@
 use super::*;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) mod parallel_phase_a {
+pub(crate) mod parallel_phase_a {
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::OnceLock;
@@ -77,7 +77,12 @@ pub(super) mod parallel_phase_a {
     }
 
     #[inline]
-    pub(in super::super) fn is_parallel() -> bool {
+    pub(crate) fn install_in_pool<R: Send>(op: impl FnOnce() -> R + Send) -> R {
+        pool().install(op)
+    }
+
+    #[inline]
+    pub(crate) fn is_parallel() -> bool {
         pool().current_num_threads() > 1
     }
 

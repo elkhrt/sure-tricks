@@ -23,11 +23,13 @@ pub(crate) use crate::region_algebra::{
     generalize_merged_state, insert_merged_state_into_combo, insert_merged_states_into_combo,
     subtract_state_from_region, uncovered_weight_vs_combo,
 };
-pub use crate::union_solver::can_make_union;
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::union_solver::certify_following_hints_profile;
+pub use crate::union_solver::{can_make_union, can_make_union_following_hints};
 pub(crate) use crate::union_solver::{
-    can_make_union_following_hints, can_make_union_following_hints_no_strict,
-    can_make_union_following_hints_nodes, can_make_union_strict_hints_with_hull,
-    compress_union_states, extend_strict_hints_with_hull, LockedHintSet,
+    can_make_union_following_hints_no_strict, can_make_union_following_hints_nodes,
+    can_make_union_strict_hints_with_hull, compress_union_states, extend_strict_hints_with_hull,
+    LockedHintSet,
 };
 
 /// A proven zero-fusion single-dummy line: a collection of pairwise-disjoint symbolic `State`s

@@ -1151,3 +1151,605 @@
             }
         }
     }
+
+    /// Simulates the exact worst-case NS tricks achieved from concrete layout `st` (`floating == 0`)
+    /// by ONE single universal public declarer strategy `(solver.hints, qt_exact, hull)` against
+    /// omniscient minimax defense checking ALL legal defender moves (no equivalence collapsing).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sim_universal_public_strategy(
+        st: &State,
+        ctx: &RootContext,
+        solver: &Solver,
+        qt_exact: &FastHashMap<u64, u8>,
+        hull: ShapeSet,
+        mut active_plan: Option<([(Card, Card); 13], usize, usize)>,
+    ) -> u8 {
+        if st.remaining_tricks_ctx(ctx) == 0 {
+            return st.tricks_ns;
+        }
+        let p = st.current_player();
+        if p.is_declarer_side() {
+            // Check active `σ_QT` cashout trigger / continuation first.
+            let pk = crate::solver::public_strategy_key(st, ctx.trump);
+            let h = solver.probe_strategy_hint_key(pk);
+            if let Some((plan, idx, end)) = active_plan {
+                // Invariant: NO hint in `solver.hints` may EVER fire inside a committed `σ_QT` plan!
+                assert!(
+                    h.is_none(),
+                    "zero-fusion violation: hint fired inside committed σ_QT cashout at idx={idx}/{end}"
+                );
+                let c = if st.trick_len == 0 {
+                    plan[idx].0
+                } else {
+                    assert_eq!(st.trick_len, 2);
+                    active_plan = if idx + 1 < end {
+                        Some((plan, idx + 1, end))
+                    } else {
+                        None
+                    };
+                    plan[idx].1
+                };
+                let next = st
+                    .apply_move(ctx, c)
+                    .expect("canonical_hull_qt_plan card must always be legal");
+                return sim_universal_public_strategy(&next, ctx, solver, qt_exact, hull, active_plan);
+            }
+            if st.trick_len == 0 {
+                if let Some(&q_free) = qt_exact.get(&pk) {
+                    assert!(
+                        h.is_none(),
+                        "zero-fusion violation: hint present at qt_exact root"
+                    );
+                    // Build `plan` strictly from public information (`pinned = 0, floating = opp`).
+                    let mut pub_st = *st;
+                    for s in 0..4 {
+                        let o = st.pinned_e[s] | st.pinned_w[s] | st.floating[s];
+                        pub_st.pinned_e[s] = 0;
+                        pub_st.pinned_w[s] = 0;
+                        pub_st.floating[s] = o;
+                    }
+                    pub_st.valid_shapes = hull;
+                    let (q_max, plan) = crate::solver::canonical_hull_qt_plan(&pub_st, hull, ctx);
+                    assert!(q_max >= q_free as usize && q_free > 0);
+                    let c = plan[0].0;
+                    let next = st
+                        .apply_move(ctx, c)
+                        .expect("canonical_hull_qt_plan lead must be legal");
+                    return sim_universal_public_strategy(
+                        &next,
+                        ctx,
+                        solver,
+                        qt_exact,
+                        hull,
+                        Some((plan, 0, q_free as usize)),
+                    );
+                }
+            }
+            let mut mvs = Vec::new();
+            st.legal_moves_all(ctx, &mut mvs);
+            let chosen = h
+                .filter(|&c| mvs.contains(&c))
+                .unwrap_or(mvs[0]);
+            let next = st.apply_move(ctx, chosen).unwrap();
+            sim_universal_public_strategy(&next, ctx, solver, qt_exact, hull, None)
+        } else {
+            let mut mvs = Vec::new();
+            st.legal_moves_all(ctx, &mut mvs);
+            let mut worst = 13u8;
+            for c in mvs {
+                let next = st.apply_move(ctx, c).unwrap();
+                worst = worst.min(sim_universal_public_strategy(
+                    &next,
+                    ctx,
+                    solver,
+                    qt_exact,
+                    hull,
+                    active_plan,
+                ));
+            }
+            worst
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn enumerate_concrete_layouts(st: &State, ctx: &RootContext) -> Vec<State> {
+        let mut out = Vec::new();
+        for si in st.valid_shapes.iter_ones() {
+            let shape = ctx.shapes[si];
+            let mut one = ShapeSet::EMPTY;
+            one.set(si);
+            let mut cur = vec![([0u16; 4], [0u16; 4])];
+            let mut ok = true;
+            for s in 0..4 {
+                let pe_cnt = st.played_e[s] + st.pinned_e[s].count_ones() as u8;
+                if shape[s] < pe_cnt {
+                    ok = false;
+                    break;
+                }
+                let need_e = (shape[s] - pe_cnt) as u32;
+                let fl = st.floating[s];
+                if need_e > fl.count_ones() {
+                    ok = false;
+                    break;
+                }
+                let mut fl_bits = Vec::new();
+                let mut m = fl;
+                while m != 0 {
+                    let b = m & m.wrapping_neg();
+                    m ^= b;
+                    fl_bits.push(b);
+                }
+                let total_sub = 1usize << fl_bits.len();
+                let mut next = Vec::new();
+                for mask in 0..total_sub {
+                    if mask.count_ones() != need_e {
+                        continue;
+                    }
+                    let mut add_e = 0u16;
+                    for (bi, &b) in fl_bits.iter().enumerate() {
+                        if (mask & (1 << bi)) != 0 {
+                            add_e |= b;
+                        }
+                    }
+                    let add_w = fl & !add_e;
+                    for &(mut e, mut w) in &cur {
+                        e[s] = st.pinned_e[s] | add_e;
+                        w[s] = st.pinned_w[s] | add_w;
+                        next.push((e, w));
+                    }
+                }
+                cur = next;
+            }
+            if !ok {
+                continue;
+            }
+            for (pe, pw) in cur {
+                let mut c = *st;
+                c.pinned_e = pe;
+                c.pinned_w = pw;
+                c.floating = [0; 4];
+                c.valid_shapes = one;
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_certify_following_hints_profile_adversarial_and_edge_cases() {
+        use crate::union_solver::{
+            certify_following_hints_profile, certify_following_hints_profile_with_solver,
+        };
+        use std::time::{Duration, Instant};
+
+        // 1. Adversarial risky finesse (no fake undertrick quick-tricks credit):
+        //    4-card NT, South on lead:
+        //      N: ♠A Q   ♥3 2
+        //      S: ♠3 2   ♥A 4
+        //      O: ♠K 4   ♥K Q   (fixed shape [1, 1, 0, 0])
+        //    Top cashers (♠A, ♥A) make 2 cold tricks, so `quick_tricks_ns_makes(k=2)` is TRUE!
+        //    But `hints` commits to the T=3 finesse `♠2 -> ♠Q`:
+        //      - When W holds ♠K: makes 3 (♠Q, ♠A, ♥A).
+        //      - When E holds ♠K: E wins ♠K, cashes ♥K/♥Q, and only ♥A + ♠A = 2? Give O `♥K Q J`!
+        //    Use: N: ♠A Q ♥3 2, S: ♠3 2 ♥4 5, O: ♠K 4 ♥A K (shape [1, 1, 0, 0]):
+        //      - Cash ♠A wins 1; finesse `♠2 -> ♠Q` wins 2 if W:♠K, 0 if E:♠K (E wins ♠K, cashes ♥A,K,
+        //        wait N still wins ♠A = 1; give O `♥A K Q`: N: ♠A Q ♥2 ♦2, S: ♠3 ♥3 ♦A 3,
+        //        O: ♠K ♥A K Q, shape [1, 2, 0, 0] + [0, 3, 0, 0]):
+        //        Top cashers `♠A, ♦A` make 2 cold, while `♠3 -> ♠Q` loses to E:♠K who runs ♥A,K,Q = 4
+        //        EW tricks (making ONLY 0 NS tricks!!)! `out[1]` and `out[2]` MUST BE EMPTY!
+        let prob_finesse = DealProblem {
+            north: parse_hand("AQ.2.2.").unwrap(),
+            south: parse_hand("3.3.A3.").unwrap(),
+            opp_cards: parse_hand("K.AKQ4.54.2").unwrap(),
+            trump: None,
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx_f, root_f) = RootContext::build(&prob_finesse).unwrap();
+        let k_s0 = crate::solver::public_strategy_key(&root_f, None);
+        let s3 = Card::parse("S3").unwrap();
+        let sq = Card::parse("SQ").unwrap();
+        // After S3, W follows (either SK or void discard), N finesses SQ!
+        let mut finesse_hints = vec![(k_s0, s3)];
+        let after_s3 = root_f.apply_move(&ctx_f, s3).unwrap();
+        let mut wm = Vec::new();
+        after_s3.legal_moves_all(&ctx_f, &mut wm);
+        for wc in wm {
+            if wc != Card::parse("SK").unwrap() {
+                let n_turn = after_s3.apply_move(&ctx_f, wc).unwrap();
+                finesse_hints.push((crate::solver::public_strategy_key(&n_turn, None), sq));
+            }
+        }
+        finesse_hints.sort_by_key(|x| x.0);
+        finesse_hints.dedup_by_key(|x| x.0);
+
+        let dl = Instant::now() + Duration::from_secs(2);
+        let (out_f, sv_f) =
+            certify_following_hints_profile_with_solver(&root_f, &ctx_f, &finesse_hints, 0, 4, dl);
+        assert_eq!(out_f[0], root_f.valid_shapes);
+        // Any shape where East can hold ♠K + 4 hearts (`sh[0] == 1 && sh[1] == 4`) makes 0 tricks
+        // when East wins ♠K and runs ♥AKQ4; shapes with `sh[0] == 0` force W:♠K and make 3 tricks!
+        let mut saw_zero_shape = false;
+        let mut saw_three_shape = false;
+        for si in root_f.valid_shapes.iter_ones() {
+            let sh = ctx_f.shapes[si];
+            if sh[0] == 1 && sh[1] >= 3 {
+                saw_zero_shape = true;
+                assert!(
+                    !out_f[2].contains(si),
+                    "risky finesse received fake quick-tricks k=2 credit on shape {sh:?}"
+                );
+                if sh[1] == 4 {
+                    assert!(
+                        !out_f[1].contains(si),
+                        "risky finesse received fake k=1 credit on shape {sh:?}"
+                    );
+                }
+            } else if sh[0] == 0 {
+                saw_three_shape = true;
+                assert!(out_f[3].contains(si) && out_f[2].contains(si) && out_f[1].contains(si));
+                if sh[2] != 1 {
+                    // ♦ 2-0 or 0-2 keeps ♦54 guarded over ♦3, holding NS to 3 tricks.
+                    assert!(!out_f[4].contains(si));
+                }
+            }
+        }
+        assert!(saw_zero_shape && saw_three_shape && !out_f[4].is_empty());
+        // Empty hints on the exact same deal DOES cash ♠A + ♦A for cold `>= 2` across ALL shapes!
+        let out_empty = certify_following_hints_profile(&root_f, &ctx_f, &[], 0, 4, dl);
+        assert_eq!(out_empty[2], root_f.valid_shapes, "empty hints must certify cold k=2");
+        let (qte_f, hull_f) = sv_f.strict_profile_qt_exact().unwrap();
+        for c_st in enumerate_concrete_layouts(&root_f, &ctx_f) {
+            let si = c_st.valid_shapes.iter_ones().next().unwrap();
+            let tr = sim_universal_public_strategy(&c_st, &ctx_f, &sv_f, qte_f, hull_f, None);
+            for k in 0..=4u8 {
+                if out_f[k as usize].contains(si) {
+                    assert!(tr >= k);
+                }
+            }
+        }
+
+        // 2. Adversarial safety-duck (no fake overtrick credit) + mid-cashout poisoned hint:
+        //    N: ♠A K Q, S: ♠4 3 2, O: ♥6 5 4 3 2 ♦2 (3-card NT, South leads):
+        //    If S leads `♠2` and N plays `♠A` (t=1), `♠K` (t=2), then poisoned hint ducks/throws on
+        //    a side card: N: ♠A K ♥2, S: ♠3 2 ♥A, O: ♠5 4 ♥4 3 ♦3 2 (all 3 tricks cold by top cash,
+        //    but `hints` plays `♥2` at `t=2, e=0` after `♠A, ♠K` instead of crossing, losing trick 3!).
+        let prob_duck = DealProblem {
+            north: parse_hand("AK.2..").unwrap(),
+            south: parse_hand("32.3..").unwrap(),
+            opp_cards: parse_hand(".54.43.43").unwrap(),
+            trump: None,
+            lead: Player::North,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx_d, root_d) = RootContext::build(&prob_duck).unwrap();
+        // Leave trick 1 (`t = 0`) UNHINTED (so `canonical_hull_qt_plan` is tempted to claim `♠AK` = 2!)
+        // and poison trick 2 (`t = 1, e = 0`) after BOTH `♠A` and `♠K` to lead `♥2` (losing to `♥54`)!
+        let mut duck_hints = Vec::new();
+        for t1_c in ["SA", "SK"] {
+            let n1 = root_d.apply_move(&ctx_d, Card::parse(t1_c).unwrap()).unwrap();
+            let mut em = Vec::new();
+            n1.legal_moves_all(&ctx_d, &mut em);
+            for ec in em {
+                for sc in ["S2", "S3"] {
+                    let s1 = n1
+                        .apply_move(&ctx_d, ec)
+                        .unwrap()
+                        .apply_move(&ctx_d, Card::parse(sc).unwrap())
+                        .unwrap();
+                    let mut wm2 = Vec::new();
+                    s1.legal_moves_all(&ctx_d, &mut wm2);
+                    for wc in wm2 {
+                        let t2 = s1.apply_move(&ctx_d, wc).unwrap();
+                        duck_hints.push((
+                            crate::solver::public_strategy_key(&t2, None),
+                            Card::parse("H2").unwrap(),
+                        ));
+                    }
+                }
+            }
+        }
+        duck_hints.sort_by_key(|x| x.0);
+        duck_hints.dedup_by_key(|x| x.0);
+        let dl2 = Instant::now() + Duration::from_secs(2);
+        let (out_d, sv_d) =
+            certify_following_hints_profile_with_solver(&root_d, &ctx_d, &duck_hints, 1, 3, dl2);
+        assert!(
+            out_d[2].is_empty() && out_d[3].is_empty(),
+            "mid-cashout poisoned hint at trick 2 must never be bypassed by quick-tricks!"
+        );
+        assert_eq!(out_d[1], root_d.valid_shapes, "trick 1 ♠A still guarantees >= 1");
+        for &(k, c) in &duck_hints {
+            assert_eq!(sv_d.probe_strategy_hint_key(k), Some(c));
+        }
+
+        // 3. Edge cases & exact determinism:
+        assert_eq!(
+            certify_following_hints_profile(&root_d, &ctx_d, &duck_hints, 3, 1, dl2),
+            [ShapeSet::EMPTY; 14]
+        );
+        let out_hi = certify_following_hints_profile(&root_d, &ctx_d, &[], 1, 99, dl2);
+        assert_eq!(out_hi[2], root_d.valid_shapes);
+        assert!(out_hi[3].is_empty());
+        let out_hi2 = certify_following_hints_profile(&root_d, &ctx_d, &[], 1, 99, dl2);
+        assert_eq!(out_hi, out_hi2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_certify_following_hints_profile_exhaustive_zero_fusion_random_deals() {
+        use crate::union_solver::{
+            can_make_union_following_hints, certify_following_hints_profile_with_solver,
+        };
+        use std::time::{Duration, Instant};
+
+        // Simple deterministic SplitMix64 PRNG (zero external deps, 100% reproducible).
+        let mut seed = 0xC580_2026_D15C_A11Eu64;
+        let mut next_u64 = || -> u64 {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let mut total_checked_layouts = 0usize;
+        let mut total_nonempty_rungs = 0usize;
+        for case in 0..300usize {
+            let n_cards: usize = match case % 5 {
+                0 => 3,
+                4 => 5,
+                _ => 4,
+            };
+            // Draw `4 * n_cards` random cards from 52 and assign N, S, O (`2 * n_cards`).
+            let mut deck: Vec<u8> = (0..52u8).collect();
+            for i in 0..(4 * n_cards) {
+                let j = i + (next_u64() as usize) % (52 - i);
+                deck.swap(i, j);
+            }
+            let to_hand = |sl: &[u8]| -> [u16; 4] {
+                let mut h = [0u16; 4];
+                for &idx in sl {
+                    h[(idx / 13) as usize] |= 1u16 << (idx % 13);
+                }
+                h
+            };
+            let north = to_hand(&deck[..n_cards]);
+            let south = to_hand(&deck[n_cards..2 * n_cards]);
+            let opp = to_hand(&deck[2 * n_cards..4 * n_cards]);
+            let trump = match case % 5 {
+                0 => None,
+                s => Some(Suit::from_usize(s - 1)),
+            };
+            let lead = match case % 4 {
+                0 => Player::West,
+                1 => Player::South,
+                2 => Player::East,
+                _ => Player::North,
+            };
+            let target = (1 + (next_u64() as usize % n_cards)) as u8;
+            let prob = DealProblem {
+                north,
+                south,
+                opp_cards: opp,
+                trump,
+                lead,
+                pinned_east: [0; 4],
+                pinned_west: [0; 4],
+                allowed_east_shapes: None,
+            };
+            let (ctx, mut cur) = RootContext::build(&prob).unwrap();
+            if cur.current_player().is_defender() {
+                let mut dm = Vec::new();
+                cur.legal_moves_equiv(&ctx, &mut dm);
+                let dc = dm[(next_u64() as usize) % dm.len()];
+                cur = cur.apply_move(&ctx, dc).unwrap();
+            }
+
+            let mut wl = WorklistSymbolicSuitPlay::new(
+                &cur,
+                &ctx,
+                target,
+                AnytimeSuitPlayConfig {
+                    tt_mb: 2,
+                    ..AnytimeSuitPlayConfig::default()
+                },
+            );
+            for _ in 0..10 {
+                if wl.is_done() {
+                    break;
+                }
+                wl.step();
+            }
+            let lines = wl.lines_summary();
+            let (after, hints, combo_after): (State, Vec<(u64, Card)>, Vec<State>) =
+                if let Some(&(id, _, _, _, Some(c0))) = lines.first() {
+                    let ov = wl.line_hint_overlay(id).unwrap();
+                    let mut hv: Vec<(u64, Card)> = ov.iter().map(|(&k, &c)| (k, c)).collect();
+                    hv.sort_by_key(|x| x.0);
+                    let snap = wl.snapshot();
+                    let sts: Vec<State> = snap
+                        .best_combination
+                        .states
+                        .iter()
+                        .filter_map(|s| s.apply_move(&ctx, c0))
+                        .collect();
+                    // Verify `apply_hint_overlay` + `apply_hint_slice` + `can_make_union_following_hints`!
+                    if !sts.is_empty() {
+                        let mut vsv = Solver::new(SolveConfig {
+                            tt_mb: 2,
+                            ..SolveConfig::default()
+                        });
+                        vsv.apply_hint_overlay(ov);
+                        let _ = can_make_union_following_hints(&sts, &ctx, target, &mut vsv, 200_000);
+                        vsv.apply_hint_slice(&hv);
+                        assert!(
+                            can_make_union_following_hints(&sts, &ctx, target, &mut vsv, 500_000),
+                            "case={case}: line_hint_overlay failed self-verification on certified combo!"
+                        );
+                    }
+                    // Also test joint pinned-combo + multi-rung zero-fusion: extending `hv` with
+                    // `combo_after`'s cashout-tail hints (so `combo_after` is total on `dom(hints)`)
+                    // must remain 100% intact across ALL layouts of `combo_after` after profiling!
+                    if !sts.is_empty() {
+                        let mut csv = Solver::new(SolveConfig {
+                            tt_mb: 2,
+                            use_quick_tricks: false,
+                            use_dd_upper_bound: false,
+                            max_nodes: Some(500_000),
+                        });
+                        csv.set_commit_empty_follow_hints(true);
+                        csv.apply_hint_slice(&hv);
+                        let c_tx = csv.begin_hint_tx();
+                        let ok_tot =
+                            can_make_union_following_hints(&sts, &ctx, target, &mut csv, 500_000);
+                        csv.finish_hint_tx(c_tx, ok_tot);
+                        assert!(
+                            ok_tot,
+                            "case={case}: raw no-shortcut verification of line_hint_overlay failed!"
+                        );
+                        let mut full_map: FastHashMap<u64, Card> = hv.iter().copied().collect();
+                        csv.drain_hint_writes_into(&mut full_map);
+                        // Also fill any remaining unhinted `PartitionTT`-cut tail keys on `sts`
+                        // so `full_map` is a 100% total strategy on `sts` (testing strict locked-
+                        // domain preservation jointly across `combo_after` AND all `prof[k]`!).
+                        fn fill_tail(
+                            st: &State,
+                            ctx: &RootContext,
+                            tgt: u8,
+                            map: &mut FastHashMap<u64, Card>,
+                            sv: &mut Solver,
+                        ) {
+                            if st.tricks_ns >= tgt || st.remaining_tricks_ctx(ctx) == 0 {
+                                return;
+                            }
+                            if st.current_player().is_declarer_side() {
+                                let pk = crate::solver::public_strategy_key(st, ctx.trump);
+                                let mut mvs = Vec::new();
+                                st.legal_moves_all(ctx, &mut mvs);
+                                let c = if let Some(&hc) = map.get(&pk).filter(|c| mvs.contains(c)) {
+                                    hc
+                                } else {
+                                    sv.apply_hint_overlay(map);
+                                    let chosen = mvs
+                                        .iter()
+                                        .copied()
+                                        .find(|&mc| {
+                                            let nst = st.apply_move(ctx, mc).unwrap();
+                                            sv.reset_search_limits(Some(200_000));
+                                            sv.can_make_following_hints(&nst, ctx, tgt)
+                                        })
+                                        .unwrap_or(mvs[0]);
+                                    map.insert(pk, chosen);
+                                    chosen
+                                };
+                                fill_tail(&st.apply_move(ctx, c).unwrap(), ctx, tgt, map, sv);
+                            } else {
+                                let mut mvs = Vec::new();
+                                st.legal_moves_equiv(ctx, &mut mvs);
+                                for c in mvs {
+                                    fill_tail(&st.apply_move(ctx, c).unwrap(), ctx, tgt, map, sv);
+                                }
+                            }
+                        }
+                        if case % 2 == 1 {
+                            for pst in &sts {
+                                fill_tail(pst, &ctx, target, &mut full_map, &mut csv);
+                            }
+                            let mut fv: Vec<(u64, Card)> = full_map.into_iter().collect();
+                            fv.sort_by_key(|x| x.0);
+                            (cur.apply_move(&ctx, c0).unwrap(), fv, sts)
+                        } else {
+                            (cur.apply_move(&ctx, c0).unwrap(), hv, Vec::new())
+                        }
+                    } else {
+                        (cur.apply_move(&ctx, c0).unwrap(), hv, Vec::new())
+                    }
+                } else {
+                    let mut mvs = Vec::new();
+                    cur.legal_moves_equiv(&ctx, &mut mvs);
+                    (cur.apply_move(&ctx, mvs[0]).unwrap(), Vec::new(), Vec::new())
+                };
+
+            let dl = Instant::now() + Duration::from_millis(500);
+            let (prof, sv) = certify_following_hints_profile_with_solver(
+                &after,
+                &ctx,
+                &hints,
+                1,
+                n_cards as u8,
+                dl,
+            );
+            // 1. Every input hint must be preserved verbatim (zero mutation of locked domain).
+            for &(k, c) in &hints {
+                assert_eq!(
+                    sv.probe_strategy_hint_key(k),
+                    Some(c),
+                    "case={case}: input hint mutated!"
+                );
+            }
+            // 1b. Every concrete layout of `combo_after` must still achieve `>= target` under `σ*`,
+            //     AND when raw `line_hint_overlay` was passed (`combo_after` empty), `prof[k]` is
+            //     still 100% single-strategy sound across all shapes & rungs simultaneously.
+            // 2. Strict rung monotonicity `prof[k] ⊆ prof[k - 1] ⊆ after.valid_shapes`.
+            for k in 1..=(n_cards as u8) {
+                assert_eq!(
+                    prof[k as usize].and_not(after.valid_shapes),
+                    ShapeSet::EMPTY
+                );
+                if !prof[k as usize].is_empty() {
+                    total_nonempty_rungs += 1;
+                }
+                if k > 1 {
+                    assert_eq!(
+                        prof[k as usize].and_not(prof[(k - 1) as usize]),
+                        ShapeSet::EMPTY,
+                        "case={case}: non-monotone rung {k}"
+                    );
+                }
+            }
+            // 3. Exhaustive concrete-layout simulation under the SINGLE final public strategy `σ*`:
+            //    - Every layout `ω` in `prof[k]` must achieve `tricks(σ*, ω) >= k` across ALL `k`!
+            //    - Every layout `ω` in `combo_after` (the pinned T-target region!) must ALSO achieve
+            //      `tricks(σ*, ω) >= target` under the EXACT SAME `σ*` (zero fusion with `hints`)!
+            let (qt_exact, hull) = sv.strict_profile_qt_exact().unwrap();
+            for c_st in enumerate_concrete_layouts(&after, &ctx) {
+                let si = c_st.valid_shapes.iter_ones().next().unwrap();
+                let mut req = 0u8;
+                for k in (1..=(n_cards as u8)).rev() {
+                    if prof[k as usize].contains(si) {
+                        req = k;
+                        break;
+                    }
+                }
+                if req > 0 {
+                    total_checked_layouts += 1;
+                    let tr =
+                        sim_universal_public_strategy(&c_st, &ctx, &sv, qt_exact, hull, None);
+                    assert!(
+                        tr >= req,
+                        "case={case} (n={n_cards}, trump={trump:?}, target={target}): ZERO-FUSION FAILURE on shape {:?}: certified >={req}, actual tricks(σ*, ω)={tr}!",
+                        ctx.shapes[si]
+                    );
+                }
+            }
+            for pst in &combo_after {
+                for c_st in enumerate_concrete_layouts(pst, &ctx) {
+                    total_checked_layouts += 1;
+                    let tr =
+                        sim_universal_public_strategy(&c_st, &ctx, &sv, qt_exact, hull, None);
+                    assert!(
+                        tr >= target,
+                        "case={case}: ZERO-FUSION FAILURE on pinned combo state: expected >={target}, got {tr}!"
+                    );
+                }
+            }
+        }
+        assert!(total_nonempty_rungs >= 150);
+        assert!(total_checked_layouts >= 2_000);
+    }

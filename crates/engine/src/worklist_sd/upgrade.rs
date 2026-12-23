@@ -80,8 +80,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 old_lb.saturating_mul(10) < self.total_layouts
                     && sh_w.saturating_mul(16) >= old_lb
             } else {
-                self.lines[idx].steps_taken >= 4
-                    && old_lb.saturating_mul(12) < self.total_layouts
+                old_lb.saturating_mul(32) < self.total_layouts
+                    || (self.lines[idx].steps_taken >= 4
+                        && old_lb.saturating_mul(12) < self.total_layouts)
             }
             && {
                 let mut hi_w = 0u128;
@@ -1220,6 +1221,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 let won = ok && !solver.aborted();
                 if won {
                     *out_nodes = solver.nodes();
+                    if solver.overwrote_hint_since(step_tx) {
+                        solver.retain_only_hint_writes_since(step_tx);
+                    }
                 }
                 solver.finish_hint_tx(step_tx, won);
                 won

@@ -477,8 +477,25 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     .saturating_mul(2)
                     .min(u64::MAX / 2)
             };
-            let spawn_2pin =
-                was_queued_2pin && cand_w.saturating_mul(4) >= self.lines[bi].lb().max(1);
+            let spawn_2pin = (was_queued_2pin
+                && cand_w.saturating_mul(4) >= self.lines[bi].lb().max(1))
+                || {
+                    // When an unforbidden low-coverage line (`< 1/16`) already set
+                    // `has_vc_unmergeable` on a `>= 3`-pin bootstrap sliver, in-place supersede is
+                    // disallowed (to keep `UB` strictly monotonic); allow forking a clean `<= 2`-pin
+                    // core branch instead so primary 1/2-pin families are never trapped behind it.
+                    let n_pe = count_pins(&pe, &pw);
+                    let cur_lb = self.lines[bi].lb();
+                    n_pe == 2
+                        && self.lines[bi].has_vc_unmergeable
+                        && self.lines[bi].forbidden.is_empty()
+                        && cur_lb.saturating_mul(16) < self.total_layouts
+                        && cand_w > cur_lb.saturating_mul(2)
+                        && self.lines[bi].combo.states.iter().any(|s| {
+                            let (se, sw) = explicit_pins_relative_to_root(s, &self.root, self.ctx);
+                            count_pins(&se, &sw) > n_pe.max(1)
+                        })
+                };
             self.sweep_pin_with_hints(bi, pe, pw, next_b, false, spawn_2pin, true);
         }
     }
@@ -1538,10 +1555,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                 && (swept_n_pins <= 1
                                     || (swept_n_pins == 2
                                         && total_fails <= 2
-                                        && self.lines[idx].steps_taken >= 4
                                         && self.lines[idx].forbidden.is_empty()
-                                        && self.lines[idx].lb().saturating_mul(12)
-                                            < self.total_layouts))
+                                        && (self.lines[idx].lb().saturating_mul(32)
+                                            < self.total_layouts
+                                            || (self.lines[idx].steps_taken >= 4
+                                                && self.lines[idx].lb().saturating_mul(12)
+                                                    < self.total_layouts))))
                             {
                                 let mut sup_nodes = 0u64;
                                 if self.try_supersede_tiny_combo(
@@ -1593,10 +1612,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                 && (swept_n_pins <= 1
                                     || (swept_n_pins == 2
                                         && total_fails == 1
-                                        && self.lines[idx].steps_taken >= 4
                                         && self.lines[idx].forbidden.is_empty()
-                                        && self.lines[idx].lb().saturating_mul(12)
-                                            < self.total_layouts))
+                                        && (self.lines[idx].lb().saturating_mul(32)
+                                            < self.total_layouts
+                                            || (self.lines[idx].steps_taken >= 4
+                                                && self.lines[idx].lb().saturating_mul(12)
+                                                    < self.total_layouts))))
                             {
                                 let mut sup_nodes = 0u64;
                                 if self.try_supersede_tiny_combo(
@@ -1611,6 +1632,24 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                     return;
                                 }
                                 spent = spent.saturating_add(sup_nodes / 2);
+                            } else if allow_spawn
+                                && incompat_seed.is_none()
+                                && total_fails == 1
+                                && swept_n_pins == 2
+                                && self.lines[idx].has_vc_unmergeable
+                                && self.lines[idx].forbidden.is_empty()
+                                && self.lines[idx].lb().saturating_mul(16) < self.total_layouts
+                            {
+                                let seed_tx = self.solver.begin_hint_tx();
+                                self.solver.reset_search_limits(Some(per_probe_b));
+                                let (ok, _) = self.solver.can_make(&probe, self.ctx, self.target);
+                                spent = spent.saturating_add(self.solver.nodes() / 2);
+                                let solo_ok = !self.solver.aborted() && ok;
+                                self.solver.finish_hint_tx(seed_tx, false);
+                                if solo_ok {
+                                    incompat_seed = Some(sh_st);
+                                    incompat_seed_w = uncov_r;
+                                }
                             }
                             if compat_with_core0
                                 && swept_n_pins <= 1
@@ -2153,6 +2192,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         trial_c.extend_from_slice(&base_c_cached);
                         trial_c.append(&mut chunk_c);
                         compress_union_states(&mut trial_c);
+                        let was_strict_corrupt = base_strict_failed;
+                        let rw_tx = self.solver.begin_hint_tx();
                         let res = can_make_union(
                             &trial_c,
                             self.ctx,
@@ -2160,6 +2201,16 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             &mut self.solver,
                             rem_b,
                         );
+                        // When `base_c_cached`'s overlay already failed strict locking and this
+                        // full-combo rewrite replaced conflicting moves, purge stale pre-rewrite
+                        // entries so the newly synthesized strategy locks and verifies cleanly.
+                        if res == Some(true)
+                            && was_strict_corrupt
+                            && self.solver.overwrote_hint_since(rw_tx)
+                        {
+                            self.solver.retain_only_hint_writes_since(rw_tx);
+                        }
+                        self.solver.finish_hint_tx(rw_tx, res == Some(true));
                         phase_b_spent = phase_b_spent.saturating_add(if res == Some(true) {
                             (rem_b / 4).max(10_000)
                         } else if res == Some(false) {
@@ -2334,7 +2385,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             && (incompat_seed_w > merged_w.saturating_mul(2)
                 || (incompat_seed_w > max_merged_shape_w.saturating_mul(2)
                     && incompat_seed_w.saturating_mul(2) >= merged_w)
-                || (swept_n_pins <= 1
+                || ((swept_n_pins <= 1
+                    || (swept_n_pins == 2
+                        && self.lines[idx].has_vc_unmergeable
+                        && self.lines[idx].lb().saturating_mul(16) < self.total_layouts))
                     && incompat_seed_w > max_merged_shape_w
                     && merged_w.saturating_mul(8) < total_cand_weight))
         {
@@ -2786,19 +2840,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             return;
         }
         let live_shapes = self.root.valid_shapes.and_not(self.dead_shapes);
-        let enqueue = |this: &mut Self, ce: [u16; 4], cw: [u16; 4]| {
-            if (ce, cw) == (pe, pw) || this.lines[idx].swept_pins.contains_key(&(ce, cw)) {
-                return;
-            }
-            let w2 = build_state_with_explicit_pins(&this.root, this.ctx, live_shapes, &ce, &cw)
-                .map_or(0, |st2| {
-                    uncovered_weight_vs_combo(&this.root, this.ctx, &st2, &this.lines[idx].combo)
-                });
-            if w2 > 0 {
-                let e = this.lines[idx].queued_2pins.entry((ce, cw)).or_insert(0);
-                *e = (*e).max(w2);
-            }
-        };
         // Pick the heaviest live shape to DD-screen the 3 sibling truth-table cells (~0.3ms total)
         // so DD-dead anti-cells `¬x ∧ ¬y` do not queue ahead of live cells like `x ∧ ¬y`.
         let cell_dd_b = (budget / 12).max(60_000);
@@ -2828,20 +2869,35 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 if let Some(ca) = apply_root_lead(&cst, self.ctx, first_lead) {
                     let sh = SharedState::from_state(&ca, self.ctx);
                     let ws = extract_up_to_two_witnesses(&ca, self.ctx);
-                    let all_dd_dead = !ws.is_empty()
-                        && ws.iter().all(|&(ew, ww)| {
-                            self.dd_concrete.reset_search_limits(Some(cell_dd_b));
-                            let (ok, _) = self
-                                .dd_concrete
-                                .can_make(&sh.to_dd_state(ew, ww), self.target);
-                            !self.dd_concrete.aborted() && !ok
-                        });
-                    if all_dd_dead {
+                    let mut saw_loss = false;
+                    for &(ew, ww) in &ws {
+                        self.dd_concrete.reset_search_limits(Some(cell_dd_b));
+                        let (ok, _) = self
+                            .dd_concrete
+                            .can_make(&sh.to_dd_state(ew, ww), self.target);
+                        if !self.dd_concrete.aborted() && !ok {
+                            if let Some(si) = cst.valid_shapes.iter_ones().next() {
+                                self.record_dd_loss_witness(first_lead, si, (ew, ww));
+                            }
+                            saw_loss = true;
+                            break;
+                        }
+                    }
+                    if saw_loss {
                         continue;
                     }
                 }
             }
-            enqueue(self, ce, cw);
+            if (ce, cw) != (pe, pw) && !self.lines[idx].swept_pins.contains_key(&(ce, cw)) {
+                let w2 = build_state_with_explicit_pins(&self.root, self.ctx, live_shapes, &ce, &cw)
+                    .map_or(0, |st2| {
+                        uncovered_weight_vs_combo(&self.root, self.ctx, &st2, &self.lines[idx].combo)
+                    });
+                if w2 > 0 {
+                    let e = self.lines[idx].queued_2pins.entry((ce, cw)).or_insert(0);
+                    *e = (*e).max(w2);
+                }
+            }
         }
         if run_pivots {
             self.enqueue_1pin_factor_relaxations_and_pivots(idx, first_lead, pe, pw, budget);
@@ -2988,7 +3044,32 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         1,
                         pivot_dd_b,
                     ) {
-                        enqueue(self, p2e, p2w);
+                        if (p2e, p2w) != (pe, pw)
+                            && !self.lines[idx].swept_pins.contains_key(&(p2e, p2w))
+                        {
+                            let w2 = build_state_with_explicit_pins(
+                                &self.root,
+                                self.ctx,
+                                live_shapes,
+                                &p2e,
+                                &p2w,
+                            )
+                            .map_or(0, |st2| {
+                                uncovered_weight_vs_combo(
+                                    &self.root,
+                                    self.ctx,
+                                    &st2,
+                                    &self.lines[idx].combo,
+                                )
+                            });
+                            if w2 > 0 {
+                                let e = self.lines[idx]
+                                    .queued_2pins
+                                    .entry((p2e, p2w))
+                                    .or_insert(0);
+                                *e = (*e).max(w2);
+                            }
+                        }
                     }
                 }
             } else if !f_wins.is_empty() {
