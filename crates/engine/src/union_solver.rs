@@ -615,6 +615,65 @@ fn can_make_union_tx(
         let is_two_sided =
             cond_st.has_cond() && (cond_st.alt_e != [0; 4] || cond_st.alt_w != [0; 4]);
         let has_hints = !solver.hint_tt_is_empty();
+        if cond_st.has_cond()
+            && has_hints
+            && solver.use_quick_tricks()
+            && node_budget >= 40_000
+            && initial.len() == 2
+            && initial[0]
+                .valid_shapes
+                .count_ones()
+                .max(initial[1].valid_shapes.count_ones())
+                >= 8
+        {
+            // Fast decomposable `O(|A| + |B|)` check when merging a candidate pin `B` onto an
+            // already-hinted multi-shape core `A` (`>= 8` shapes): verifies and locks `A`'s exact
+            // public-key domain via strict hints and solves only `B`'s unlocked disjoint
+            // continuations as a pure 1-branch `State`.
+            let hull = initial[0].valid_shapes.or(initial[1].valid_shapes);
+            let s_cap = (node_budget / 16).clamp(2_048, 32_768).min(rem_b);
+            let (ok0, n0) = can_make_union_strict_hints_with_hull(
+                std::slice::from_ref(&initial[0]),
+                hull,
+                ctx,
+                target,
+                solver,
+                s_cap,
+            );
+            rem_b = rem_b.saturating_sub(n0);
+            let (ok1, n1) = can_make_union_strict_hints_with_hull(
+                std::slice::from_ref(&initial[1]),
+                hull,
+                ctx,
+                target,
+                solver,
+                s_cap.min(rem_b),
+            );
+            rem_b = rem_b.saturating_sub(n1);
+            if ok0 && ok1 {
+                return Some(true);
+            }
+            if ok0 ^ ok1 {
+                let warm_idx = usize::from(ok1);
+                if initial[warm_idx].valid_shapes.count_ones() >= 8 {
+                    let ext_cap = (node_budget / 5).min(rem_b);
+                    if ext_cap >= 12_000 {
+                        match extend_strict_hints_mrv_order(
+                            &initial,
+                            hull,
+                            &[warm_idx],
+                            ctx,
+                            target,
+                            solver,
+                            ext_cap,
+                        ) {
+                            Ok(_) => return Some(true),
+                            Err((_, e_nodes)) => rem_b = rem_b.saturating_sub(e_nodes),
+                        }
+                    }
+                }
+            }
+        }
         if cond_st.has_cond() && node_budget >= 80_000 && initial.len() == 2 {
             if is_two_sided && has_hints {
                 let h_cap = (node_budget / 8).max(20_000).min(rem_b);

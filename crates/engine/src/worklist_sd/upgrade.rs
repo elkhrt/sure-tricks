@@ -65,27 +65,59 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let old_lb = self.lines[idx].lb();
         let sh_w = count_layouts(&sh_st, self.ctx);
         let new_npins = count_pins(&pe, &pw);
+        let has_queued_1pin = new_npins == 2
+            && self.lines[idx].queued_2pins.iter().any(|(&(qpe, qpw), &qw)| {
+                qw > 0
+                    && count_pins(&qpe, &qpw) <= 1
+                    && !self.lines[idx].swept_pins.contains_key(&(qpe, qpw))
+            });
+        let mut min_commit_lb = old_lb;
         let family_generalize = sh_w <= old_lb
-            && new_npins <= 1
+            && new_npins <= 2
+            && !has_queued_1pin
             && self.lines[idx].forbidden.is_empty()
-            && old_lb.saturating_mul(10) < self.total_layouts
-            && sh_w.saturating_mul(16) >= old_lb
+            && if new_npins <= 1 {
+                old_lb.saturating_mul(10) < self.total_layouts
+                    && sh_w.saturating_mul(16) >= old_lb
+            } else {
+                self.lines[idx].steps_taken >= 4
+                    && old_lb.saturating_mul(12) < self.total_layouts
+            }
             && {
                 let mut hi_w = 0u128;
+                let mut peer2_w = 0u128;
+                let mut same_w = 0u128;
                 let mut repl_w = 0u128;
                 let mut same_shapes = 0u32;
+                let hi_thresh = new_npins.max(1);
                 for s in &self.lines[idx].combo.states {
                     let (spe, spw) = explicit_pins_relative_to_root(s, &self.root, self.ctx);
                     let w = count_layouts(s, self.ctx);
                     if (spe, spw) == (pe, pw) {
+                        same_w = same_w.saturating_add(w);
                         repl_w = repl_w.saturating_add(w);
                         same_shapes = same_shapes.saturating_add(s.valid_shapes.count_ones());
-                    } else if count_pins(&spe, &spw) > new_npins.max(1) {
-                        hi_w = hi_w.saturating_add(w);
-                        repl_w = repl_w.saturating_add(w);
+                    } else {
+                        let s_np = count_pins(&spe, &spw);
+                        if s_np > hi_thresh {
+                            hi_w = hi_w.saturating_add(w);
+                            repl_w = repl_w.saturating_add(w);
+                        } else if new_npins == 2
+                            && s_np == 2
+                            && old_lb.saturating_mul(32) < self.total_layouts
+                        {
+                            peer2_w = peer2_w.saturating_add(w);
+                            repl_w = repl_w.saturating_add(w);
+                        }
                     }
                 }
-                hi_w > 0
+                if new_npins == 2 && peer2_w > 0 {
+                    min_commit_lb = old_lb.saturating_mul(2);
+                }
+                let size_ok = new_npins <= 1
+                    || same_w.saturating_add(sh_w.saturating_mul(24)) >= old_lb;
+                size_ok
+                    && (hi_w > 0 || peer2_w > 0)
                     && same_shapes <= 8
                     && repl_w.saturating_mul(4) >= old_lb.saturating_mul(3)
             };
@@ -155,13 +187,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     sibs.push((sw, si, sp));
                 }
             }
-            if max_w > old_lb {
+            if max_w > min_commit_lb {
                 sibs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                 let follow_b = (probe_b / 5)
                     .max(seed_nodes)
                     .min(probe_b / 2)
                     .max(40_000);
-                let fail_cap = probe_b.saturating_mul(2);
+                let fail_cap = if new_npins <= 1 {
+                    probe_b.saturating_mul(2)
+                } else {
+                    probe_b
+                };
                 let zero_cap = 3u16.saturating_add((probe_b / 600_000).min(1_000) as u16);
                 let iso_cap = 2u16.saturating_add((probe_b / 800_000).min(1_000) as u16);
                 let mut sl_wins = [[0u16; 14]; 4];
@@ -252,7 +288,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     this.solver.finish_hint_tx(ctx_tx, cok);
                     cok.then_some(cst)
                 };
-                if cert_w > old_lb {
+                if cert_w > min_commit_lb {
                     if let Some(cst) = certify(cert_sh, false, self) {
                         commit_st = cst;
                     } else {
@@ -263,11 +299,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             pref_sh.set(si);
                             pref_w = pref_w.saturating_add(sw);
                             n_pref += 1;
-                            if pref_w > old_lb {
+                            if pref_w > min_commit_lb {
                                 break;
                             }
                         }
-                        if pref_w > old_lb {
+                        if pref_w > min_commit_lb {
                             if let Some(cst) = certify(pref_sh, false, self)
                                 .or_else(|| certify(pref_sh, true, self))
                             {
@@ -307,7 +343,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             &mut new_combo,
             commit_st,
         );
-        if new_combo.layouts <= old_lb {
+        if new_combo.layouts <= min_commit_lb {
             self.solver.finish_hint_tx(solo_tx, false);
             self.lines[idx].hint_overlay = saved_overlay;
             self.solver
@@ -335,9 +371,18 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             old_ub,
             (!family_generalize || used_prefix_only).then_some((pe, pw)),
         );
-        if family_generalize && !used_prefix_only && new_npins == 1 {
-            self.enqueue_1pin_refinements_after_chunked_spawn(idx, first_lead, pe, pw, probe_b);
-            self.enqueue_1pin_complement_fallbacks(idx, first_lead, pe, pw, probe_b);
+        if family_generalize && !used_prefix_only {
+            self.lines[idx]
+                .swept_pins
+                .entry((pe, pw))
+                .and_modify(|b| *b = (*b).max(probe_b))
+                .or_insert(probe_b);
+            if new_npins == 1 {
+                self.enqueue_1pin_refinements_after_chunked_spawn(idx, first_lead, pe, pw, probe_b);
+                self.enqueue_1pin_complement_fallbacks(idx, first_lead, pe, pw, probe_b);
+            } else if new_npins == 2 {
+                self.enqueue_2pin_completion_and_pivots(idx, first_lead, pe, pw, probe_b, true);
+            }
         }
         true
     }

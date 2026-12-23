@@ -2817,8 +2817,31 @@ impl Solver {
                 // unnecessary high-card dump (non-beating card or 4th-hand over-win) above a
                 // cheaper card in the same category; killers still guide 2nd/3rd-hand winners and
                 // ruffs, and all defender moves.
+                let over_wins_3rd_finesse = is_decl
+                    && state.trick_len == 2
+                    && !decl_overruff_risk
+                    && beats
+                    && c.suit() == led_suit
+                    && best_card.suit() == led_suit
+                    && opp[s] != 0
+                    && {
+                        let rho_s = def_may_hold(state, player.next(), s);
+                        (!partner_winning || best_card.bit() < rho_s) && {
+                            let floor = rho_s.max(best_card.bit());
+                            let above_floor =
+                                !((1u16 << (16 - floor.leading_zeros() as u8)).wrapping_sub(1));
+                            let below_opp_hi = (1u16 << (15 - opp[s].leading_zeros() as u8)) - 1;
+                            (state.ns_cards[player.ns_index()][s]
+                                & (c.bit() - 1)
+                                & above_floor
+                                & below_opp_hi)
+                                != 0
+                        }
+                    };
                 let allow_killer = !is_decl
-                    || (beats && !(state.trick_len == 3 && (partner_winning || c.suit() == led_suit)));
+                    || (beats
+                        && !over_wins_3rd_finesse
+                        && !(state.trick_len == 3 && (partner_winning || c.suit() == led_suit)));
                 if allow_killer && Some(c) == k0 {
                     50_000
                 } else if allow_killer && Some(c) == k1 {
@@ -2851,7 +2874,19 @@ impl Solver {
                         }
                     } else if beats {
                         if state.trick_len == 2 && !partner_winning {
-                            2_000 + rr
+                            // Proven winning 3rd-hand finesse: `c` already outranks every card 4th
+                            // hand can hold in `led_suit` (with no 4th-hand ruff risk) while 2nd
+                            // hand still holds a higher card (`c < opp[s]`), so winning cheaply
+                            // preserves higher cards over 2nd hand's tenace.
+                            if is_decl
+                                && !decl_overruff_risk
+                                && c.bit() < opp[s]
+                                && c.bit() > def_may_hold(state, player.next(), s)
+                            {
+                                2_200 - rr
+                            } else {
+                                2_000 + rr
+                            }
                         } else if state.trick_len == 1 && is_decl {
                             // 2nd-hand-low on offense: rise in 2nd hand when `c` outranks every
                             // card 3rd hand can hold in `led_suit` or directly covers a touching

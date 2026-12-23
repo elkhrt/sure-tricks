@@ -1057,6 +1057,68 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                         }
                                     };
                                     if isolated {
+                                        // Sub-shape anti-pin refinement: when `cur` is a single
+                                        // shape and a card pinned (explicitly or by shape) in
+                                        // `clean_seed` is still floating in `cur` (e.g. a show-out
+                                        // finesse `E:♥K` where `cur` is an unpinned `1-1` shape
+                                        // `{E:♥K, W:♥K}`), test pinning that card to the opposite
+                                        // defender — if `active_reps_after ∪ {opp}` is already
+                                        // `Some(false)`, forbid only `opp` so the compatible
+                                        // `same` sub-cell stays free for the new branch to harvest.
+                                        let (cpe, cpw) = explicit_pins_relative_to_root(
+                                            &cur, &self.root, self.ctx,
+                                        );
+                                        'pin_narrow: for s in 0..4 {
+                                            if extra_nodes >= extra_node_cap {
+                                                break;
+                                            }
+                                            let fl_top = cur.run_top_mask(s, cur.floating[s]);
+                                            let mut m = fl_top
+                                                & (clean_seed.pinned_e[s] | clean_seed.pinned_w[s]);
+                                            while m != 0 {
+                                                let bit = 1u16 << (15 - m.leading_zeros() as u8);
+                                                m ^= bit;
+                                                let (mut npe, mut npw) = (cpe, cpw);
+                                                if (clean_seed.pinned_e[s] & bit) != 0 {
+                                                    npw[s] |= bit;
+                                                } else {
+                                                    npe[s] |= bit;
+                                                }
+                                                let Some(opp_st) = build_state_with_explicit_pins(
+                                                    &self.root,
+                                                    self.ctx,
+                                                    cur.valid_shapes,
+                                                    &npe,
+                                                    &npw,
+                                                ) else {
+                                                    continue;
+                                                };
+                                                if count_layouts(&opp_st, self.ctx) == 0 {
+                                                    continue;
+                                                }
+                                                let Some(opp_after) =
+                                                    apply_root_lead(&opp_st, self.ctx, first_lead)
+                                                else {
+                                                    continue;
+                                                };
+                                                let mut to = active_reps_after.clone();
+                                                to.push(opp_after);
+                                                let po = compress_states_by_pins(&ra, self.ctx, &to);
+                                                let ro = can_make_union(
+                                                    &po,
+                                                    self.ctx,
+                                                    self.target,
+                                                    &mut self.solver,
+                                                    pair_b,
+                                                );
+                                                extra_nodes = extra_nodes
+                                                    .saturating_add(self.solver.nodes());
+                                                if ro == Some(false) {
+                                                    cur = opp_st;
+                                                    break 'pin_narrow;
+                                                }
+                                            }
+                                        }
                                         forbidden_d.push(cur);
                                     }
                                     break;

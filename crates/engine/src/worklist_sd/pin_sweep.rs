@@ -1534,7 +1534,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             let min_charge = (per_probe_b / rej_div).max(20_000);
                             let charge = warm_nodes.clamp(min_charge, per_probe_b);
                             spent = spent.saturating_add(charge);
-                            if swept_n_pins <= 1 && !self.lines[idx].has_vc_unmergeable {
+                            if !self.lines[idx].has_vc_unmergeable
+                                && (swept_n_pins <= 1
+                                    || (swept_n_pins == 2
+                                        && total_fails <= 2
+                                        && self.lines[idx].steps_taken >= 4
+                                        && self.lines[idx].forbidden.is_empty()
+                                        && self.lines[idx].lb().saturating_mul(12)
+                                            < self.total_layouts))
+                            {
                                 let mut sup_nodes = 0u64;
                                 if self.try_supersede_tiny_combo(
                                     idx,
@@ -1581,7 +1589,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                     failed_len_mask[s] |= 1u16 << sh[s];
                                 }
                             }
-                            if swept_n_pins <= 1 && !self.lines[idx].has_vc_unmergeable {
+                            if !self.lines[idx].has_vc_unmergeable
+                                && (swept_n_pins <= 1
+                                    || (swept_n_pins == 2
+                                        && total_fails == 1
+                                        && self.lines[idx].steps_taken >= 4
+                                        && self.lines[idx].forbidden.is_empty()
+                                        && self.lines[idx].lb().saturating_mul(12)
+                                            < self.total_layouts))
+                            {
                                 let mut sup_nodes = 0u64;
                                 if self.try_supersede_tiny_combo(
                                     idx,
@@ -2961,7 +2977,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     budget,
                     false,
                 ) {
-                    if !self.try_promote_deconditioned_1pin(
+                    if !self.try_promote_deconditioned_pin(
                         idx,
                         first_lead,
                         one_sh,
@@ -2969,6 +2985,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         fpw,
                         p2e,
                         p2w,
+                        1,
                         pivot_dd_b,
                     ) {
                         enqueue(self, p2e, p2w);
@@ -2981,12 +2998,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
     }
 
     /// Given a causal pin `(p2e, p2w)` discovered under conditioning `(cond_pe, cond_pw)` on
-    /// single shape `one_sh`, extracts the new pin `y = p2 \ cond`: if `y` is an unswept 1-pin
-    /// that passes dual-polarity concrete DD on `one_sh` without needing `cond`, enqueues the
-    /// standalone 1-pin `y` directly (covering both `cond ∧ y` and `¬cond ∧ y` and enabling clean
-    /// 1-pin supersedes on multi-pin bootstrap lines).
+    /// single shape `one_sh`, extracts the new pin `y = p2 \ cond`: if `y` is an unswept `<= max_np`
+    /// pin that passes dual-polarity concrete DD on `one_sh` without needing `cond`, enqueues the
+    /// standalone `y` directly (covering both `cond ∧ y` and `¬cond ∧ y` and enabling clean 1/2-pin
+    /// fallbacks and core supersedes).
     #[allow(clippy::too_many_arguments)]
-    fn try_promote_deconditioned_1pin(
+    fn try_promote_deconditioned_pin(
         &mut self,
         idx: usize,
         first_lead: Option<Card>,
@@ -2995,6 +3012,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         cond_pw: [u16; 4],
         p2e: [u16; 4],
         p2w: [u16; 4],
+        max_np: u32,
         dd_b: u64,
     ) -> bool {
         let ye = [
@@ -3009,7 +3027,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             p2w[2] & !cond_pw[2],
             p2w[3] & !cond_pw[3],
         ];
-        if count_pins(&ye, &yw) != 1 || self.lines[idx].swept_pins.contains_key(&(ye, yw)) {
+        let y_np = count_pins(&ye, &yw);
+        if y_np == 0 || y_np > max_np || self.lines[idx].swept_pins.contains_key(&(ye, yw)) {
             return false;
         }
         let Some(yst) = build_state_with_explicit_pins(&self.root, self.ctx, one_sh, &ye, &yw)
@@ -3134,27 +3153,70 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             idx, &cst, first_lead, &wins, Some(lw), cpe, cpw, budget, false,
         );
         let one_sh = cst.valid_shapes;
+        let mut drilled_2pin = false;
         for (p2e, p2w) in cands {
-            let promoted_1pin = self.try_promote_deconditioned_1pin(
-                idx, first_lead, one_sh, cpe, cpw, p2e, p2w, dd_b,
+            let promoted_1pin = self.try_promote_deconditioned_pin(
+                idx, first_lead, one_sh, cpe, cpw, p2e, p2w, 1, dd_b,
             );
-            if !promoted_1pin && !self.lines[idx].swept_pins.contains_key(&(p2e, p2w)) {
-                let p2_np: u32 = p2e.iter().chain(p2w.iter()).map(|m| m.count_ones()).sum();
-                if p2_np <= 2 {
-                    let w2 = build_state_with_explicit_pins(
-                        &self.root,
-                        self.ctx,
-                        live_shapes,
-                        &p2e,
-                        &p2w,
-                    )
-                    .map_or(0, |s2| {
-                        uncovered_weight_vs_combo(&self.root, self.ctx, &s2, &self.lines[idx].combo)
-                    });
-                    if w2 > 0 {
-                        let e = self.lines[idx].queued_2pins.entry((p2e, p2w)).or_insert(0);
-                        *e = (*e).max(w2);
+            if promoted_1pin {
+                continue;
+            }
+            if count_pins(&p2e, &p2w) != 2 {
+                continue;
+            }
+            // Check whether `¬x ∧ y` is already DD-clean on `one_sh` or requires one more side-suit
+            // pin `z` (`¬x ∧ y ∧ z`, e.g. a 2-card fallback chance `y ∧ z` when primary 1-pin `x`
+            // fails): if `y ∧ z` holds independently of `¬x`, enqueue clean 2-pin `y ∧ z` directly.
+            let mut p2_loss: Option<([SuitMask; 4], [SuitMask; 4])> = None;
+            let mut p2_wins: Vec<([SuitMask; 4], [SuitMask; 4])> = Vec::new();
+            let mut p2_st_opt: Option<State> = None;
+            if !drilled_2pin {
+                if let Some(s2) =
+                    build_state_with_explicit_pins(&self.root, self.ctx, one_sh, &p2e, &p2w)
+                {
+                    if let Some(s2a) = apply_root_lead(&s2, self.ctx, first_lead) {
+                        let sh2 = SharedState::from_state(&s2a, self.ctx);
+                        for (ew, ww) in extract_up_to_two_witnesses(&s2a, self.ctx) {
+                            self.dd_concrete.reset_search_limits(Some(dd_b));
+                            let (ok, _) = self
+                                .dd_concrete
+                                .can_make(&sh2.to_dd_state(ew, ww), self.target);
+                            if !self.dd_concrete.aborted() {
+                                if ok {
+                                    p2_wins.push((ew, ww));
+                                } else if p2_loss.is_none() {
+                                    p2_loss = Some((ew, ww));
+                                }
+                            }
+                        }
+                        p2_st_opt = Some(s2);
                     }
+                }
+            }
+            if let (Some(s2), Some(lw2)) = (p2_st_opt, p2_loss) {
+                drilled_2pin = true;
+                for (p3e, p3w) in self.discover_causal_pins(
+                    idx, &s2, first_lead, &p2_wins, Some(lw2), p2e, p2w, budget, false,
+                ) {
+                    self.try_promote_deconditioned_pin(
+                        idx, first_lead, one_sh, cpe, cpw, p3e, p3w, 2, dd_b,
+                    );
+                }
+            }
+            if !self.lines[idx].swept_pins.contains_key(&(p2e, p2w)) {
+                let w2 = build_state_with_explicit_pins(
+                    &self.root,
+                    self.ctx,
+                    live_shapes,
+                    &p2e,
+                    &p2w,
+                )
+                .map_or(0, |s2| {
+                    uncovered_weight_vs_combo(&self.root, self.ctx, &s2, &self.lines[idx].combo)
+                });
+                if w2 > 0 {
+                    let e = self.lines[idx].queued_2pins.entry((p2e, p2w)).or_insert(0);
+                    *e = (*e).max(w2);
                 }
             }
         }
