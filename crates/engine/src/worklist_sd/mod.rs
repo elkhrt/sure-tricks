@@ -1065,8 +1065,33 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
     ///
     /// Cheap non-consuming probes (e.g. a fast DD-refuted alt lead or already-subsumed conflict
     /// seed) disable that class for the current step and fall through cleanly to the next ready class.
+    /// Returns `true` when the front queued alt-lead is a first-pass probe of a suit with no
+    /// active or retired root line yet (ensuring all legal suits get one fast initial check before
+    /// multi-second Stage-2 upgrades run on whichever suit happened to solve first).
+    fn has_fresh_unrepresented_suit_alt(&self) -> bool {
+        let base_alt_b = self.cfg.initial_leaf_budget.max(250_000);
+        let Some(&(_, _, c, item_b)) = self.pending_alt_leads.front() else {
+            return false;
+        };
+        if item_b > base_alt_b {
+            return false;
+        }
+        let s = c.suit_idx();
+        !self
+            .lines
+            .iter()
+            .any(|l| l.root_lead.is_some_and(|rl| rl.suit_idx() == s))
+            && !self.retired_root_leads.iter().any(|rl| rl.suit_idx() == s)
+    }
+
     fn dispatch_primary_work(&mut self) -> bool {
         let mut skip = [false; NUM_WORK_CLASSES];
+        if self.has_fresh_unrepresented_suit_alt() {
+            if self.pop_pending_alt_lead() {
+                return true;
+            }
+            skip[WorkClass::AltLead as usize] = true;
+        }
         loop {
             let best_idx = self.best_line_idx();
             let best_lb = best_idx.map_or(0, |i| self.lines[i].lb());
@@ -1091,7 +1116,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     // 40-60% alternatives spawn early instead of waiting behind deep tail splits;
                     // multi-pin sub-branches stay at low background weight.
                     if self.has_ready_primary_conflict_spawn(best_idx, best_lb) {
-                        4
+                        5
                     } else {
                         1
                     }

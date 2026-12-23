@@ -69,11 +69,20 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             && new_npins <= 1
             && self.lines[idx].forbidden.is_empty()
             && old_lb.saturating_mul(10) < self.total_layouts
-            && sh_w.saturating_mul(4) >= old_lb
-            && self.lines[idx].combo.states.iter().all(|s| {
-                let (spe, spw) = explicit_pins_relative_to_root(s, &self.root, self.ctx);
-                count_pins(&spe, &spw) > new_npins
-            });
+            && sh_w.saturating_mul(8) >= old_lb
+            && {
+                let hi_w: u128 = self.lines[idx]
+                    .combo
+                    .states
+                    .iter()
+                    .filter(|s| {
+                        let (spe, spw) = explicit_pins_relative_to_root(s, &self.root, self.ctx);
+                        count_pins(&spe, &spw) > new_npins
+                    })
+                    .map(|s| count_layouts(s, self.ctx))
+                    .sum();
+                hi_w.saturating_mul(4) >= old_lb.saturating_mul(3)
+            };
         if sh_w <= old_lb && !family_generalize {
             return false;
         }
@@ -96,7 +105,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let probe_b = budget.max(350_000);
         self.solver.reset_search_limits(Some(probe_b));
         let (ok, _) = self.solver.can_make(&probe, self.ctx, self.target);
-        *extra_nodes = extra_nodes.saturating_add(self.solver.nodes());
+        let seed_nodes = self.solver.nodes();
+        *extra_nodes = extra_nodes.saturating_add(seed_nodes);
         if self.solver.aborted() || !ok {
             self.solver.finish_hint_tx(solo_tx, false);
             self.lines[idx].hint_overlay = saved_overlay;
@@ -140,13 +150,51 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
             if max_w > old_lb {
                 sibs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                let follow_b = (probe_b / 12).max(25_000);
-                let fail_cap = probe_b.saturating_mul(3) / 2;
+                let follow_b = (probe_b / 5)
+                    .max(seed_nodes)
+                    .min(probe_b / 2)
+                    .max(40_000);
+                let fail_cap = probe_b.saturating_mul(2);
+                let zero_cap = 3u16.saturating_add((probe_b / 600_000).min(1_000) as u16);
+                let iso_cap = 2u16.saturating_add((probe_b / 800_000).min(1_000) as u16);
+                let mut sl_wins = [[0u16; 14]; 4];
+                let mut sl_fails = [[0u16; 14]; 4];
+                let mut sl_iso = [[0u16; 14]; 4];
+                if let Some(s0) = sh_st.valid_shapes.iter_ones().next() {
+                    let sh0 = self.ctx.shapes[s0];
+                    for s in 0..4 {
+                        sl_wins[s][sh0[s] as usize] = 1;
+                    }
+                }
                 let mut fail_nodes = 0u64;
                 let mut ordered_hits: Vec<(u128, usize)> = Vec::new();
                 for (sw, si, sp) in sibs {
                     if fail_nodes >= fail_cap {
                         break;
+                    }
+                    let sh = self.ctx.shapes[si];
+                    if (0..4).any(|s| {
+                        let l = sh[s] as usize;
+                        sl_wins[s][l] == 0
+                            && (sl_fails[s][l] >= zero_cap || sl_iso[s][l] >= iso_cap)
+                    }) {
+                        continue;
+                    }
+                    let n_fl: u32 = sp.floating.iter().map(|m| m.count_ones()).sum();
+                    let (dd_loss, dd_nodes, _) = phase_a_dd_loss(
+                        &mut self.dd_concrete,
+                        &sp,
+                        self.ctx,
+                        self.target,
+                        n_fl,
+                        follow_b,
+                        true,
+                    );
+                    if let Some(lw) = dd_loss {
+                        self.record_dd_loss_witness(first_lead, si, lw);
+                        fail_nodes = fail_nodes.saturating_add(dd_nodes / 4);
+                        *extra_nodes = extra_nodes.saturating_add(dd_nodes / 4);
+                        continue;
                     }
                     let htx = self.solver.begin_hint_tx();
                     self.solver.reset_search_limits(Some(follow_b));
@@ -156,10 +204,22 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     let hused = self.solver.nodes();
                     self.solver.finish_hint_tx(htx, hok);
                     if hok {
+                        for s in 0..4 {
+                            sl_wins[s][sh[s] as usize] =
+                                sl_wins[s][sh[s] as usize].saturating_add(1);
+                        }
                         cert_sh.set(si);
                         cert_w = cert_w.saturating_add(sw);
                         ordered_hits.push((sw, si));
                     } else {
+                        super::pin_sweep::record_suit_len_fail(
+                            sh,
+                            &sl_wins,
+                            &mut sl_fails,
+                            &mut sl_iso,
+                            zero_cap,
+                            iso_cap,
+                        );
                         fail_nodes = fail_nodes.saturating_add(hused);
                         *extra_nodes = extra_nodes.saturating_add(hused / 2);
                     }
@@ -1176,6 +1236,48 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let mut fail_nodes = 0u64;
         let mut tot_nodes = 0u64;
         let mut resynth_nodes = 0u64;
+        // Track winning and resynth-failing suit lengths across `cert_sh` so isolated cold breaks
+        // (0 wins and >= `rs_cold_cap` failed solo/joint syntheses, escalating smoothly with
+        // `warm_b`) skip repeated multi-shape `try_synth` timeouts while still running fast hint
+        // extension on every remaining shape.
+        let rs_cold_cap = 2u16.saturating_add((warm_b / 800_000).min(1_000) as u16);
+        let mut rs_wins = [[0u16; 14]; 4];
+        let mut rs_fails = [[0u16; 14]; 4];
+        for csi in cert_sh.iter_ones() {
+            let csh = self.ctx.shapes[csi];
+            for s in 0..4 {
+                rs_wins[s][csh[s] as usize] = rs_wins[s][csh[s] as usize].saturating_add(1);
+            }
+        }
+        let mark_rs_win = |si: usize, wins: &mut [[u16; 14]; 4]| {
+            let sh = self.ctx.shapes[si];
+            for s in 0..4 {
+                wins[s][sh[s] as usize] = wins[s][sh[s] as usize].saturating_add(1);
+            }
+        };
+        let is_rs_cold = |si: usize, wins: &[[u16; 14]; 4], fails: &[[u16; 14]; 4]| -> bool {
+            let sh = self.ctx.shapes[si];
+            (0..4).any(|s| {
+                let l = sh[s] as usize;
+                wins[s][l] == 0 && fails[s][l] >= rs_cold_cap
+            })
+        };
+        let mark_rs_fail = |si: usize, wins: &[[u16; 14]; 4], fails: &mut [[u16; 14]; 4]| {
+            let sh = self.ctx.shapes[si];
+            let mut only_s: Option<usize> = None;
+            for s in 0..4 {
+                if wins[s][sh[s] as usize] == 0 {
+                    if only_s.is_some() {
+                        return;
+                    }
+                    only_s = Some(s);
+                }
+            }
+            if let Some(s) = only_s {
+                let l = sh[s] as usize;
+                fails[s][l] = fails[s][l].saturating_add(1);
+            }
+        };
 
         let mut core_locked = LockedHintSet::new();
         let mut core_locked_ok = if !rem.is_empty() && !cert_sh.is_empty() {
@@ -1257,6 +1359,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         tot_nodes = tot_nodes.saturating_add(s_nodes);
                         cert_sh.set(si);
                         cert_w = cert_w.saturating_add(w);
+                        mark_rs_win(si, &mut rs_wins);
                         continue;
                     }
                 }
@@ -1294,6 +1397,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 if ok {
                     cert_sh.set(si);
                     cert_w = cert_w.saturating_add(w);
+                    mark_rs_win(si, &mut rs_wins);
                     continue;
                 }
                 if retryable
@@ -1301,6 +1405,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     && fail_nodes < fail_cap
                     && tot_nodes < tot_cap
                     && w.saturating_mul(160) >= old_lb.max(cert_w)
+                    && !is_rs_cold(si, &rs_wins, &rs_fails)
                 {
                     // Necessary-condition screen: if `st_a` alone is unconditionally unwinnable,
                     // `cert_sh | {si}` is impossible — skip multi-shape `try_synth` and preserve
@@ -1313,8 +1418,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     self.solver.finish_hint_tx(solo_tx, false);
                     tot_nodes = tot_nodes.saturating_add(solo_used);
                     if !solo_ok && !solo_ab {
+                        mark_rs_fail(si, &rs_wins, &mut rs_fails);
                         fail_nodes = fail_nodes.saturating_add(solo_used);
                         continue;
+                    }
+                    if solo_ab {
+                        resynth_nodes = resynth_nodes.saturating_add(solo_used);
                     }
                     let mut cand_sh = cert_sh;
                     cand_sh.set(si);
@@ -1325,6 +1434,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     if s_ok {
                         cert_sh = cand_sh;
                         cert_w = cert_w.saturating_add(w);
+                        mark_rs_win(si, &mut rs_wins);
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             strict_dirty = true;
@@ -1351,6 +1461,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             };
                         }
                     } else {
+                        mark_rs_fail(si, &rs_wins, &mut rs_fails);
                         fail_nodes = fail_nodes.saturating_add(rnodes);
                     }
                 } else {
@@ -1375,6 +1486,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 let (ok, used, _) = try_follow(cand_sh, &mut self.solver, chunk_b);
                 tot_nodes = tot_nodes.saturating_add(used);
                 if ok {
+                    for &(_, si) in chunk {
+                        mark_rs_win(si, &mut rs_wins);
+                    }
                     cert_sh = cand_sh;
                     cert_w = cert_w.saturating_add(add_w);
                     rem_left = rem_left.saturating_sub(add_w);
@@ -1399,6 +1513,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     let (ok, used, _) = try_follow(sub_sh, &mut self.solver, chunk_b);
                     tot_nodes = tot_nodes.saturating_add(used);
                     if ok {
+                        for &(_, si) in sub {
+                            mark_rs_win(si, &mut rs_wins);
+                        }
                         cert_sh = sub_sh;
                         cert_w = cert_w.saturating_add(sub_w);
                         rem_left = rem_left.saturating_sub(sub_w);
@@ -1424,6 +1541,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         && fail_nodes < fail_cap
                         && tot_nodes < tot_cap
                         && w.saturating_mul(160) >= old_lb.max(cert_w)
+                        && !is_rs_cold(si, &rs_wins, &rs_fails)
                     {
                         // Necessary-condition screen: skip full multi-shape `try_synth` if single
                         // shape `si` is unconditionally unwinnable on its own.
@@ -1433,12 +1551,16 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             let solo_tx = self.solver.begin_hint_tx();
                             self.solver.reset_search_limits(Some(one_b));
                             let (solo_ok, _) = self.solver.can_make(&st_a, self.ctx, self.target);
-                            let dead = !solo_ok && !self.solver.aborted();
+                            let solo_ab = self.solver.aborted();
+                            let dead = !solo_ok && !solo_ab;
                             let solo_used = self.solver.nodes();
                             self.solver.finish_hint_tx(solo_tx, false);
                             tot_nodes = tot_nodes.saturating_add(solo_used);
                             if dead {
+                                mark_rs_fail(si, &rs_wins, &mut rs_fails);
                                 fail_nodes = fail_nodes.saturating_add(solo_used);
+                            } else if solo_ab {
+                                resynth_nodes = resynth_nodes.saturating_add(solo_used);
                             }
                             dead
                         } else {
@@ -1450,6 +1572,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             resynth_nodes = resynth_nodes.saturating_add(rnodes);
                             tot_nodes = tot_nodes.saturating_add(rnodes);
                             if !ok {
+                                mark_rs_fail(si, &rs_wins, &mut rs_fails);
                                 fail_nodes = fail_nodes.saturating_add(rnodes);
                             }
                         }
@@ -1459,6 +1582,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     if ok {
                         cert_sh = cand_sh;
                         cert_w = cert_w.saturating_add(w);
+                        mark_rs_win(si, &mut rs_wins);
                     }
                 }
             }

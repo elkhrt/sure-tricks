@@ -5,7 +5,7 @@ use super::*;
 /// Blame-free suit-length failure recording (including isolated 1-of-4 deviation counting) once at
 /// least one shape has already won in the current Phase A or warm-harvest scan.
 #[inline]
-fn record_suit_len_fail(
+pub(super) fn record_suit_len_fail(
     sh: [u8; 4],
     wins: &[[u16; 14]; 4],
     fails: &mut [[u16; 14]; 4],

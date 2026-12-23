@@ -222,28 +222,49 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     }
                     by_suit[c.suit_idx()].push(c);
                 }
-                let mut rank_idx = 0usize;
+                let mut suit_seen = [false; 4];
+                for l in &self.lines {
+                    if let Some(rl) = l.root_lead {
+                        suit_seen[rl.suit_idx()] = true;
+                    }
+                }
+                for &rl in &self.retired_root_leads {
+                    suit_seen[rl.suit_idx()] = true;
+                }
+                // Enqueue one representative per unrepresented suit first so every legal suit gets
+                // an initial line before probing secondary cards in an already-spawned suit, then
+                // interleave remaining cards round-robin across suits.
+                let mut cursor = [0usize; 4];
+                let mut enqueue_alt = |c: Card| {
+                    if let Some(existing) = self.pending_alt_leads.iter_mut().find(|e| e.2 == c) {
+                        if seed_w > existing.0 {
+                            *existing = (seed_w, seed_st, c, existing.3.min(init_alt_b));
+                        }
+                    } else {
+                        self.pending_alt_leads
+                            .push_back((seed_w, seed_st, c, init_alt_b));
+                    }
+                };
+                for s in 0..4 {
+                    if !suit_seen[s] {
+                        if let Some(&c) = by_suit[s].first() {
+                            enqueue_alt(c);
+                            cursor[s] = 1;
+                        }
+                    }
+                }
                 loop {
                     let mut any = false;
-                    for sc in &by_suit {
-                        if let Some(&c) = sc.get(rank_idx) {
+                    for s in 0..4 {
+                        if let Some(&c) = by_suit[s].get(cursor[s]) {
                             any = true;
-                            if let Some(existing) =
-                                self.pending_alt_leads.iter_mut().find(|e| e.2 == c)
-                            {
-                                if seed_w > existing.0 {
-                                    *existing = (seed_w, seed_st, c, existing.3.min(init_alt_b));
-                                }
-                            } else {
-                                self.pending_alt_leads
-                                    .push_back((seed_w, seed_st, c, init_alt_b));
-                            }
+                            cursor[s] += 1;
+                            enqueue_alt(c);
                         }
                     }
                     if !any {
                         break;
                     }
-                    rank_idx += 1;
                 }
             }
         }
@@ -1199,6 +1220,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     });
                     if seed_npins == 1 {
                         self.enqueue_1pin_refinements_after_chunked_spawn(
+                            idx, first_lead, pe, pw, sweep_b,
+                        );
+                        self.enqueue_1pin_complement_fallbacks(
                             idx, first_lead, pe, pw, sweep_b,
                         );
                     } else if seed_npins == 2 {

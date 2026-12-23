@@ -1074,17 +1074,70 @@ pub(crate) fn public_hull_quick_tricks_makes(
     }
 }
 
-/// Shared word-packed trick-start memo key for `can_make_union_strict_hints_with_hull`,
-/// `extend_strict_hints_with_hull`, and `strict_hints_with_hull_and_locks` (11 `u64` writes
-/// instead of 25+ byte/u16 writes under `#[derive(Hash)]`).
+/// Bijective per-suit relative-rank owner encoding of remaining E/W cards against remaining N/S
+/// cards: each card of `ns_s | pe_s | pw_s | fl_s` in ascending rank order is packed as a 2-bit
+/// code (`0` = N/S, `1` = `pinned_e`, `2` = `pinned_w`, `3` = `floating`), terminated by sentinel
+/// bit `1 << (2 * n_live)` (`n_live <= 13`, fits in 27 bits). Returns `0` when `opp_s == 0`.
+///
+/// Combined with exact `ns_cards` and `played_e`, two trick-start states with identical encodings
+/// are order-isomorphic via a bijection fixing every N/S card and preserving every E/W card's
+/// owner category and N/S interval, so every descendant state has bit-for-bit identical
+/// `public_strategy_key`, consulted lock set, and strategy outcome.
+#[inline(always)]
+fn encode_suit_rel_owners(
+    ns_s: SuitMask,
+    pe_s: SuitMask,
+    pw_s: SuitMask,
+    fl_s: SuitMask,
+) -> u32 {
+    let opp_s = pe_s | pw_s | fl_s;
+    if opp_s == 0 {
+        return 0;
+    }
+    if fl_s == opp_s {
+        let ko = opp_s.count_ones();
+        if ns_s == 0 {
+            return (2u32 << (2 * ko)) - 1;
+        }
+        let kn = ns_s.count_ones();
+        if opp_s < (ns_s & ns_s.wrapping_neg()) {
+            return ((1u32 << (2 * ko)) - 1) | (1u32 << (2 * (ko + kn)));
+        }
+        if ns_s < (opp_s & opp_s.wrapping_neg()) {
+            return ((2u32 << (2 * ko)) - 1) << (2 * kn);
+        }
+    }
+    let mut m = ns_s | opp_s;
+    let mut acc = 0u32;
+    let mut shift = 0u32;
+    while m != 0 {
+        let low = m & m.wrapping_neg();
+        m ^= low;
+        if (opp_s & low) != 0 {
+            let code = if (fl_s & low) != 0 {
+                3u32
+            } else if (pe_s & low) != 0 {
+                1u32
+            } else {
+                2u32
+            };
+            acc |= code << shift;
+        }
+        shift += 2;
+    }
+    acc | (1u32 << shift)
+}
+
+/// Shared word-packed, strategy-isomorphic relative-rank trick-start memo key for
+/// `can_make_union_strict_hints_with_hull`, `extend_strict_hints_with_hull`, and
+/// `strict_hints_with_hull_and_locks` (collapses played E/W rank gaps while preserving exact
+/// `ns_cards` and every descendant `public_strategy_key`).
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct HintCheckKey {
     lead: Player,
     ns_cards: [[SuitMask; 4]; 2],
     played_e: [u8; 4],
-    pinned_e: [SuitMask; 4],
-    pinned_w: [SuitMask; 4],
-    floating: [SuitMask; 4],
+    opp_rel: [u32; 4],
     valid_shapes: ShapeSet,
     need_rem: u8,
 }
@@ -1092,13 +1145,18 @@ pub(crate) struct HintCheckKey {
 impl HintCheckKey {
     #[inline(always)]
     fn from_state(st: &State, need_rem: u8) -> Self {
+        let ns0 = st.ns_cards[0];
+        let ns1 = st.ns_cards[1];
         Self {
             lead: st.lead,
             ns_cards: st.ns_cards,
             played_e: st.played_e,
-            pinned_e: st.pinned_e,
-            pinned_w: st.pinned_w,
-            floating: st.floating,
+            opp_rel: [
+                encode_suit_rel_owners(ns0[0] | ns1[0], st.pinned_e[0], st.pinned_w[0], st.floating[0]),
+                encode_suit_rel_owners(ns0[1] | ns1[1], st.pinned_e[1], st.pinned_w[1], st.floating[1]),
+                encode_suit_rel_owners(ns0[2] | ns1[2], st.pinned_e[2], st.pinned_w[2], st.floating[2]),
+                encode_suit_rel_owners(ns0[3] | ns1[3], st.pinned_e[3], st.pinned_w[3], st.floating[3]),
+            ],
             valid_shapes: st.valid_shapes,
             need_rem,
         }
@@ -1121,9 +1179,8 @@ impl std::hash::Hash for HintCheckKey {
         state.write_u64(meta);
         state.write_u64(pack4(self.ns_cards[0]));
         state.write_u64(pack4(self.ns_cards[1]));
-        state.write_u64(pack4(self.pinned_e));
-        state.write_u64(pack4(self.pinned_w));
-        state.write_u64(pack4(self.floating));
+        state.write_u64((self.opp_rel[0] as u64) | ((self.opp_rel[1] as u64) << 32));
+        state.write_u64((self.opp_rel[2] as u64) | ((self.opp_rel[3] as u64) << 32));
         for &w in &self.valid_shapes.0 {
             state.write_u64(w);
         }
@@ -1324,7 +1381,9 @@ fn walk_strict_state<P: HintWalkPolicy>(
     };
 
     if let Some(k) = mkey {
-        policy.memo_put(k, res, false);
+        if res || *nodes < node_budget {
+            policy.memo_put(k, res, false);
+        }
     }
     res
 }
@@ -2778,4 +2837,72 @@ fn can_make_union_inner(
         }
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_suit_rel_owners;
+
+    fn ref_encode(ns: u16, pe: u16, pw: u16, fl: u16) -> u32 {
+        let opp = pe | pw | fl;
+        if opp == 0 {
+            return 0;
+        }
+        let mut out = 0u32;
+        let mut shift = 0u32;
+        for r in 0..13u16 {
+            let b = 1u16 << r;
+            if ((ns | opp) & b) != 0 {
+                let c = if (pe & b) != 0 {
+                    1
+                } else if (pw & b) != 0 {
+                    2
+                } else if (fl & b) != 0 {
+                    3
+                } else {
+                    0
+                };
+                out |= c << shift;
+                shift += 2;
+            }
+        }
+        out | (1u32 << shift)
+    }
+
+    #[test]
+    fn test_encode_suit_rel_owners_closed_forms_and_gap_invariance() {
+        let mut z = 0x9e37_79b9_7f4a_7c15u64;
+        assert_eq!(encode_suit_rel_owners(0, 0, 0, 0x1fff), ref_encode(0, 0, 0, 0x1fff));
+        assert_eq!(encode_suit_rel_owners(0x1fff, 0, 0, 0), 0);
+        assert_eq!(encode_suit_rel_owners(0x1000, 0, 0, 0x0fff), ref_encode(0x1000, 0, 0, 0x0fff));
+        assert_eq!(encode_suit_rel_owners(0x0001, 0, 0, 0x1ffe), ref_encode(0x0001, 0, 0, 0x1ffe));
+        for _ in 0..4_000 {
+            let (mut ns, mut pe, mut pw, mut fl) = (0u16, 0u16, 0u16, 0u16);
+            for r in 0..13u16 {
+                z = z.wrapping_mul(6364136223846793005).wrapping_add(1);
+                match (z >> 60) % 5 {
+                    1 => ns |= 1 << r,
+                    2 => pe |= 1 << r,
+                    3 => pw |= 1 << r,
+                    4 => fl |= 1 << r,
+                    _ => {}
+                }
+            }
+            assert_eq!(encode_suit_rel_owners(ns, pe, pw, fl), ref_encode(ns, pe, pw, fl));
+        }
+        let ns = (1 << 12) | 1;
+        assert_eq!(
+            encode_suit_rel_owners(ns, 1 << 10, 1 << 4, 1 << 7),
+            encode_suit_rel_owners(ns, 1 << 11, 1 << 2, 1 << 9),
+        );
+        assert_ne!(
+            encode_suit_rel_owners(ns, 1 << 10, 0, 1 << 7),
+            encode_suit_rel_owners(ns, 1 << 7, 0, 1 << 10),
+        );
+        let ns_mid = (1 << 12) | (1 << 8) | 1;
+        assert_ne!(
+            encode_suit_rel_owners(ns_mid, 0, 0, 1 << 9),
+            encode_suit_rel_owners(ns_mid, 0, 0, 1 << 7),
+        );
+    }
 }
