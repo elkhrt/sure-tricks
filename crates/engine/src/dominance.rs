@@ -2693,8 +2693,8 @@ fn enumerate_concrete_layouts_exact(
 
 /// Counterexample-guided symbolic DD region splitter.
 /// When `sep_pair = Some((w_win_east, w_dead_east))` is provided, prefers a predicate that
-/// strictly separates the winning witness from the losing witness, and never prefers a low
-/// isolated spot card (`rank < 8`) over a touching honor (`rank >= 8`).
+/// strictly separates the winning witness from the losing witness. All card scoring uses strictly
+/// rank-isomorphism-invariant relative suit depth (no absolute honor-rank cutoffs).
 pub(crate) fn split_dd_region_guided(
     state: &State,
     ctx: &RootContext,
@@ -2779,28 +2779,54 @@ pub(crate) fn split_dd_region_guided(
         }
     };
 
+    // Rank-isomorphism-invariant card scoring: `(beats_ns, is_run_top, rel_strength, is_isolated)`.
+    let fl_tops = [
+        state.run_top_mask(0, state.floating[0]),
+        state.run_top_mask(1, state.floating[1]),
+        state.run_top_mask(2, state.floating[2]),
+        state.run_top_mask(3, state.floating[3]),
+    ];
+    let ns_both = [
+        state.ns_cards[0][0] | state.ns_cards[1][0],
+        state.ns_cards[0][1] | state.ns_cards[1][1],
+        state.ns_cards[0][2] | state.ns_cards[1][2],
+        state.ns_cards[0][3] | state.ns_cards[1][3],
+    ];
+    let ns_max_len = [
+        state.ns_cards[0][0].count_ones().max(state.ns_cards[1][0].count_ones()) as u8,
+        state.ns_cards[0][1].count_ones().max(state.ns_cards[1][1].count_ones()) as u8,
+        state.ns_cards[0][2].count_ones().max(state.ns_cards[1][2].count_ones()) as u8,
+        state.ns_cards[0][3].count_ones().max(state.ns_cards[1][3].count_ones()) as u8,
+    ];
+    let score_floating = |s: usize, r: u8| -> ((bool, bool, u8, bool), bool) {
+        let c = Card::new(Suit::from_usize(s), r);
+        let beats_ns = (ns_both[s] & ((1u16 << r) - 1)) != 0;
+        let is_top = (fl_tops[s] & (1u16 << r)) != 0;
+        let hl = state.higher_live_count(s, r);
+        let rel = 13u8.saturating_sub(hl);
+        let iso = is_isolated_floating(state, c);
+        let active_iso = iso && beats_ns && hl < ns_max_len[s];
+        ((beats_ns, is_top, rel, iso), active_iso)
+    };
+
     // 0. Counterexample-guided split when both a DD-win witness and DD-dead witness are known!
     if let Some((w_win_e, w_dead_e)) = sep_pair {
-        // 0a. If `n_shapes <= 24`, prefer the highest-rank isolated floating honor (`rank >= 8`)
-        //     that differs between `w_win_e` and `w_dead_e`.
+        // 0a. If `n_shapes <= 24`, prefer the highest-relative-rank isolated floating stopper
+        //     (within N/S's suit length and outranking an N/S card) separating the two witnesses.
         if n_shapes <= 24 {
-            let mut best_sep_iso: Option<Card> = None;
+            let mut best_sep_iso: Option<(u8, Card)> = None;
             for s in 0..4 {
                 let mut diff = (w_win_e[s] ^ w_dead_e[s]) & state.floating[s];
                 while diff != 0 {
                     let r = top_rank(diff);
                     diff &= !(1u16 << r);
-                    if r >= 8 {
-                        let c = Card::new(Suit::from_usize(s), r);
-                        if is_isolated_floating(state, c)
-                            && best_sep_iso.map_or(true, |b| r > b.rank())
-                        {
-                            best_sep_iso = Some(c);
-                        }
+                    let ((_, _, rel, _), active_iso) = score_floating(s, r);
+                    if active_iso && best_sep_iso.is_none_or(|(br, _)| rel > br) {
+                        best_sep_iso = Some((rel, Card::new(Suit::from_usize(s), r)));
                     }
                 }
             }
-            if let Some(c) = best_sep_iso {
+            if let Some((_, c)) = best_sep_iso {
                 if let (Some(e), Some(w)) = (
                     pin_card_side(state, ctx, c, true),
                     pin_card_side(state, ctx, c, false),
@@ -2835,18 +2861,16 @@ pub(crate) fn split_dd_region_guided(
                 return Some((pred, left, right));
             }
         }
-        // 0c. Otherwise split on the highest-scoring floating card differing between `w_win_e`
-        //     and `w_dead_e` by `(rank >= 8, is_isolated, rank)`.
-        let mut best_sep_card: Option<((bool, bool, u8), Card)> = None;
+        // 0c. Otherwise split on the highest-scoring separating floating card.
+        let mut best_sep_card: Option<((bool, bool, u8, bool), Card)> = None;
         for s in 0..4 {
             let mut diff = (w_win_e[s] ^ w_dead_e[s]) & state.floating[s];
             while diff != 0 {
                 let r = top_rank(diff);
                 diff &= !(1u16 << r);
-                let c = Card::new(Suit::from_usize(s), r);
-                let score = (r >= 8, is_isolated_floating(state, c), r);
-                if best_sep_card.map_or(true, |b| score > b.0) {
-                    best_sep_card = Some((score, c));
+                let (score, _) = score_floating(s, r);
+                if best_sep_card.is_none_or(|b| score > b.0) {
+                    best_sep_card = Some((score, Card::new(Suit::from_usize(s), r)));
                 }
             }
         }
@@ -2871,29 +2895,27 @@ pub(crate) fn split_dd_region_guided(
         }
     }
 
-    // 2. Score all floating cards by `(rank >= 8, is_isolated_floating, rank)` so we NEVER
-    //    prefer a low isolated spot card (`rank < 8`) over a touching honor (`rank >= 8`)!
-    let mut best_iso_honor: Option<Card> = None;
-    let mut best_scored_card: Option<((bool, bool, u8), Card)> = None;
+    // 2. Rank-isomorphism-invariant floating card scoring `(beats_ns, is_run_top, rel, iso)`.
+    let mut best_iso_stopper: Option<(u8, Card)> = None;
+    let mut best_scored_card: Option<((bool, bool, u8, bool), Card)> = None;
     for s in 0..4 {
         let mut fl = state.floating[s];
         while fl != 0 {
             let r = top_rank(fl);
             fl &= !(1u16 << r);
             let c = Card::new(Suit::from_usize(s), r);
-            let iso = is_isolated_floating(state, c);
-            let score = (r >= 8, iso, r);
-            if best_scored_card.map_or(true, |b| score > b.0) {
+            let (score, active_iso) = score_floating(s, r);
+            if best_scored_card.is_none_or(|b| score > b.0) {
                 best_scored_card = Some((score, c));
             }
-            if iso && r >= 8 && best_iso_honor.map_or(true, |b| r > b.rank()) {
-                best_iso_honor = Some(c);
+            if active_iso && best_iso_stopper.is_none_or(|(br, _)| score.2 > br) {
+                best_iso_stopper = Some((score.2, c));
             }
         }
     }
 
     if n_shapes <= 24 {
-        if let Some(c) = best_iso_honor {
+        if let Some((_, c)) = best_iso_stopper {
             if let (Some(e), Some(w)) = (
                 pin_card_side(state, ctx, c, true),
                 pin_card_side(state, ctx, c, false),

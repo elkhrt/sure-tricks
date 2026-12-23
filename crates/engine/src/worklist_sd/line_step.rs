@@ -1282,8 +1282,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // Try unpinning the whole suit first, then keeping only its top 1 (or top 2) pinned honors,
         // and finally unlocking `floating[s] == 0` by dropping the lowest `(East, West)` pair together
         // so the 1-card pass below can peel every remaining non-essential pin.
+        // Returns `(succeeded, symbolic_nodes_spent)`: exact concrete DD witness failures return
+        // `(false, 0)` so only genuine symbolic `can_make` probes charge the relaxation budget.
         let mut try_multi_relax =
-            |this: &mut Self, st_cur: &mut State, pe2: [u16; 4], pw2: [u16; 4]| -> bool {
+            |this: &mut Self, st_cur: &mut State, pe2: [u16; 4], pw2: [u16; 4]| -> (bool, u64) {
                 let Some(cand) = build_state_with_explicit_pins(
                     &this.root,
                     this.ctx,
@@ -1291,15 +1293,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     &pe2,
                     &pw2,
                 ) else {
-                    return false;
+                    return (false, 0);
                 };
                 if cand.floating == st_cur.floating {
-                    return false;
+                    return (false, 0);
                 }
                 let probe = match first_lead {
                     Some(c0) => match cand.apply_move(this.ctx, c0) {
                         Some(ca) => ca,
-                        None => return false,
+                        None => return (false, 0),
                     },
                     None => cand,
                 };
@@ -1316,11 +1318,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         .dd_concrete
                         .can_make(&shared.to_dd_state(ew, ww), this.target);
                     if !this.dd_concrete.aborted() && !wok {
-                        return false;
+                        return (false, 0);
                     }
                 }
                 this.solver.reset_search_limits(Some(budget));
                 let (mut ok, _) = this.solver.can_make(&probe, this.ctx, this.target);
+                let mut used = this.solver.nodes();
                 let mut aborted = this.solver.aborted();
                 if aborted && allow_deep_esc && esc_left > 0 {
                     let cand_np: u32 = pe2.iter().chain(pw2.iter()).map(|m| m.count_ones()).sum();
@@ -1329,47 +1332,45 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         let esc_b = budget.saturating_mul(3).max(1_000_000);
                         this.solver.reset_search_limits(Some(esc_b));
                         ok = this.solver.can_make(&probe, this.ctx, this.target).0;
+                        used = used.saturating_add(this.solver.nodes());
                         aborted = this.solver.aborted();
                     }
                 }
                 if !aborted && ok {
                     *st_cur = cand;
-                    true
+                    (true, used)
                 } else {
-                    false
+                    (false, used)
                 }
             };
 
-        // Fast top-down honor-first relaxation for deeply-pinned drill-down seeds (`orig_pins >= 3`):
-        // instead of peeling 10-20 pins one by one (which can stall on `floating[s] == 0` or
-        // intermediate 300K aborts), test DD-passing 0-pin, 1-pin, and 2-pin subsets of the seed's
-        // pinned honors (`T..A`) directly so 15-pin slivers snap straight to clean 1/2-pin seeds!
+        // Top-down small-subset relaxation for multi-pin drill-down seeds (`orig_pins >= 3`):
+        // tests DD-consistent 0-pin, 1-pin, and 2-pin subsets over ALL contiguous-run-top explicit
+        // pins ordered strictly by relative suit depth (`higher_live_count`, completely invariant
+        // under order-preserving card-rank relabeling — no special treatment of honors) within a
+        // budget-proportional symbolic node allowance before bottom-up peeling.
         if orig_pins >= 3 {
-            let mut h_pins: Vec<(u8, usize, u16, bool)> = Vec::new();
+            let td_cap = budget.saturating_mul(4);
+            let (ok0, mut td_spent) = try_multi_relax(self, &mut st, [0; 4], [0; 4]);
+            if ok0 {
+                return st;
+            }
+            let mut run_pins: Vec<(u8, usize, u16, bool)> = Vec::new();
             for s in 0..4 {
                 for (is_e, mask) in [(true, pe[s]), (false, pw[s])] {
-                    let mut m = mask & !((1u16 << 8) - 1);
+                    let mut m = self.root.run_top_mask(s, mask);
                     while m != 0 {
                         let r = 15 - m.leading_zeros() as u8;
                         let bit = 1u16 << r;
                         m ^= bit;
-                        h_pins.push((r, s, bit, is_e));
+                        run_pins.push((self.root.higher_live_count(s, r), s, bit, is_e));
                     }
                 }
             }
-            h_pins.sort_unstable_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| b.3.cmp(&a.3))
-            });
-            h_pins.truncate(6);
+            run_pins.sort_unstable_by_key(|&(hl, s, _, is_e)| (hl, s, !is_e));
 
-            if try_multi_relax(self, &mut st, [0; 4], [0; 4]) {
-                return st;
-            }
-            let mut sym_1p = 0u8;
-            for &(_, s, bit, is_e) in &h_pins {
-                if sym_1p >= 4 {
+            for &(_, s, bit, is_e) in &run_pins {
+                if td_spent >= td_cap {
                     break;
                 }
                 let (mut pe1, mut pw1) = ([0u16; 4], [0u16; 4]);
@@ -1378,39 +1379,45 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 } else {
                     pw1[s] = bit;
                 }
-                if try_multi_relax(self, &mut st, pe1, pw1) {
+                let (ok1, u1) = try_multi_relax(self, &mut st, pe1, pw1);
+                if ok1 {
                     return st;
                 }
-                sym_1p += 1;
+                td_spent = td_spent.saturating_add(u1);
             }
-            if orig_pins >= 4 && h_pins.len() >= 2 {
-                let mut pairs: Vec<(usize, usize)> = Vec::new();
-                for i in 0..h_pins.len() {
-                    for j in (i + 1)..h_pins.len() {
-                        if h_pins[i].1 != h_pins[j].1 {
-                            pairs.push((i, j));
-                        }
+            if orig_pins >= 4 && run_pins.len() >= 2 && td_spent < td_cap {
+                let mut pairs: Vec<(usize, usize)> =
+                    Vec::with_capacity(run_pins.len() * (run_pins.len() - 1) / 2);
+                for i in 0..run_pins.len() {
+                    for j in (i + 1)..run_pins.len() {
+                        pairs.push((i, j));
                     }
                 }
-                for i in 0..h_pins.len() {
-                    for j in (i + 1)..h_pins.len() {
-                        if h_pins[i].1 == h_pins[j].1 {
-                            pairs.push((i, j));
-                        }
+                pairs.sort_unstable_by_key(|&(i, j)| {
+                    (
+                        run_pins[i].1 == run_pins[j].1,
+                        run_pins[i].0.saturating_add(run_pins[j].0),
+                        i,
+                        j,
+                    )
+                });
+                for (i, j) in pairs {
+                    if td_spent >= td_cap {
+                        break;
                     }
-                }
-                for (i, j) in pairs.into_iter().take(6) {
                     let (mut pe2, mut pw2) = ([0u16; 4], [0u16; 4]);
-                    for &(_, s, bit, is_e) in &[h_pins[i], h_pins[j]] {
+                    for &(_, s, bit, is_e) in &[run_pins[i], run_pins[j]] {
                         if is_e {
                             pe2[s] |= bit;
                         } else {
                             pw2[s] |= bit;
                         }
                     }
-                    if try_multi_relax(self, &mut st, pe2, pw2) {
+                    let (ok2, u2) = try_multi_relax(self, &mut st, pe2, pw2);
+                    if ok2 {
                         return st;
                     }
+                    td_spent = td_spent.saturating_add(u2);
                 }
             }
         }
@@ -1424,7 +1431,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             let (mut pe0, mut pw0) = (pe, pw);
             pe0[s] = 0;
             pw0[s] = 0;
-            if try_multi_relax(self, &mut st, pe0, pw0) {
+            if try_multi_relax(self, &mut st, pe0, pw0).0 {
                 (pe, pw) = explicit_pins_relative_to_root(&st, &self.root, self.ctx);
                 continue;
             }
@@ -1436,7 +1443,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             } else {
                 pw1[s] = top1;
             }
-            if try_multi_relax(self, &mut st, pe1, pw1) {
+            if try_multi_relax(self, &mut st, pe1, pw1).0 {
                 (pe, pw) = explicit_pins_relative_to_root(&st, &self.root, self.ctx);
                 continue;
             }
@@ -1450,7 +1457,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 } else {
                     pw2[s] |= top2;
                 }
-                if try_multi_relax(self, &mut st, pe2, pw2) {
+                if try_multi_relax(self, &mut st, pe2, pw2).0 {
                     (pe, pw) = explicit_pins_relative_to_root(&st, &self.root, self.ctx);
                     continue;
                 }
@@ -1461,7 +1468,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 let (mut pep, mut pwp) = (pe, pw);
                 pep[s] &= pep[s].wrapping_sub(1);
                 pwp[s] &= pwp[s].wrapping_sub(1);
-                if try_multi_relax(self, &mut st, pep, pwp) {
+                if try_multi_relax(self, &mut st, pep, pwp).0 {
                     (pe, pw) = explicit_pins_relative_to_root(&st, &self.root, self.ctx);
                 }
             }

@@ -1942,8 +1942,15 @@ impl DdSolver {
                             } else {
                                 0
                             };
-                            let side_honors = ((my_s | p_s) >> 8).count_ones() as i32;
-                            4_000 + singleton_bonus + tenace_pen + side_honors * 100
+                            // Count our side's master cards strictly above opponents' top card in `s`
+                            // (rank-isomorphism invariant, no absolute honor threshold).
+                            let below_eq_opp = if opp_s == 0 {
+                                0u16
+                            } else {
+                                ((1u32 << (top_rank(opp_s) + 1)) - 1) as u16
+                            };
+                            let side_masters = ((my_s | p_s) & !below_eq_opp).count_ones() as i32;
+                            4_000 + singleton_bonus + tenace_pen + side_masters * 100
                                 - suit_len * 40
                                 + (c.rank() as i32) * 8
                         }
@@ -1969,8 +1976,13 @@ impl DdSolver {
                                 (opp_s & between) != 0
                             };
                         let tenace_pen = if is_tenace_lead { -2_000 } else { 0 };
-                        let side_honors = ((my_s | p_s) >> 8).count_ones() as i32;
-                        4_000 + tenace_pen + side_honors * 120 - suit_len * 30
+                        let below_eq_opp = if opp_s == 0 {
+                            0u16
+                        } else {
+                            ((1u32 << (top_rank(opp_s) + 1)) - 1) as u16
+                        };
+                        let side_masters = ((my_s | p_s) & !below_eq_opp).count_ones() as i32;
+                        4_000 + tenace_pen + side_masters * 120 - suit_len * 30
                             + (c.rank() as i32) * 8
                     }
                 }

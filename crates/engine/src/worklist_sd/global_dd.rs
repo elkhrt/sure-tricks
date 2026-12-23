@@ -199,11 +199,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         };
         let shared = SharedState::from_state(&eval_st, self.ctx);
         let dd_b = (sweep_budget / 3).max(100_000);
+        let cand_masks = [
+            state.floating_stopper_candidates(0),
+            state.floating_stopper_candidates(1),
+            state.floating_stopper_candidates(2),
+            state.floating_stopper_candidates(3),
+        ];
         for &(w_ew, w_ww) in win_ws {
             for s in 0..4 {
-                // Focus on honors & high intermediates (rank >= 7, i.e. 9..A) when scanning all
-                // causal pins so we don't waste DD probes on 15 spot cards.
-                let mut m = state.floating[s] & !((1u16 << 7) - 1);
+                let mut m = cand_masks[s];
                 while m != 0 {
                     let r = 15 - m.leading_zeros() as u8;
                     let bit = 1u16 << r;
@@ -251,10 +255,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
             }
         }
-        // Dual pass: flip honors on `loss_w` (`LOSS -> WIN`) to expose disjunctive pins `A ∨ B`!
+        // Dual pass: flip stopper candidates on `loss_w` (`LOSS -> WIN`) to expose disjunctive pins `A ∨ B`.
         if let Some((l_ew, l_ww)) = loss_w {
             for s in 0..4 {
-                let mut m = state.floating[s] & !((1u16 << 7) - 1);
+                let mut m = cand_masks[s];
                 while m != 0 {
                     let r = 15 - m.leading_zeros() as u8;
                     let bit = 1u16 << r;
@@ -303,23 +307,20 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
             }
         }
-        // Order discovered pins by highest newly-pinned card rank descending (preserving
-        // WIN->LOSS before LOSS->WIN on ties) so major honors (A, K, Q, J) always sweep before
-        // minor intermediates (T, 9) across all four suits.
-        let added_rank = |p: &([u16; 4], [u16; 4])| -> u8 {
-            let mut best = 0u8;
+        // Order discovered pins by relative depth from suit master ascending (`0` = current master
+        // of its suit, preserving WIN->LOSS before LOSS->WIN on ties; rank-isomorphism invariant).
+        let added_depth = |p: &([u16; 4], [u16; 4])| -> u8 {
+            let mut best = u8::MAX;
             for s in 0..4 {
                 let added = (p.0[s] & !base_pe[s]) | (p.1[s] & !base_pw[s]);
                 if added != 0 {
                     let r = 15 - added.leading_zeros() as u8;
-                    if r > best {
-                        best = r;
-                    }
+                    best = best.min(state.higher_live_count(s, r));
                 }
             }
             best
         };
-        out.sort_by_key(|p| std::cmp::Reverse(added_rank(p)));
+        out.sort_by_key(added_depth);
         out
     }
 
@@ -439,10 +440,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         let bit = 1u16 << r;
                         m ^= bit;
                         let loss_in_e = (l_ew[s] & bit) != 0;
-                        diff_cards.push((r, s, bit, loss_in_e));
+                        diff_cards.push((state.higher_live_count(s, r), s, bit, loss_in_e));
                     }
                 }
-                diff_cards.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                diff_cards.sort_unstable_by_key(|&(hl, s, _, _)| (hl, s));
                 let mut first_dual: Option<(State, State)> = None;
                 for &(_, s, bit, loss_in_e) in &diff_cards {
                     let Some((e2, w2)) =

@@ -421,22 +421,22 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         }
         let (wew, www) = win_w?;
 
-        // Collect floating cards sorted highest-rank first (honors before spots).
-        let mut fl_cards: Vec<(usize, u8)> = Vec::new();
+        // Collect floating run-top representatives ordered by relative suit depth (`0` = master).
+        let mut fl_cards: Vec<(u8, usize, u8)> = Vec::new();
         for s in 0..4 {
-            let mut m = cand_st.floating[s];
+            let mut m = cand_st.run_top_mask(s, cand_st.floating[s]);
             while m != 0 {
                 let r = 15 - m.leading_zeros() as u8;
-                fl_cards.push((s, r));
+                fl_cards.push((cand_st.higher_live_count(s, r), s, r));
                 m &= !(1u16 << r);
             }
         }
-        fl_cards.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        fl_cards.sort_unstable_by_key(|&(hl, s, _)| (hl, s));
 
-        // Prefer a floating card whose swap flips `win_w` to a DD loss (or `loss_w` to a DD win).
+        // Prefer a floating card whose swap flips `win_w` to a DD loss (or separates `win_w`/`loss_w`).
         let mut chosen: Option<(usize, u8)> = None;
         let mut diff_fallback: Option<(usize, u8)> = None;
-        for &(s, r) in &fl_cards {
+        for &(_, s, r) in &fl_cards {
             let bit = 1u16 << r;
             if let Some((lew, _)) = loss_w {
                 if ((wew[s] & bit) != 0) != ((lew[s] & bit) != 0) && diff_fallback.is_none() {
@@ -454,7 +454,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
             }
         }
-        let (cs, cr) = chosen.or(diff_fallback).or_else(|| fl_cards.first().copied())?;
+        let (cs, cr) = chosen
+            .or(diff_fallback)
+            .or_else(|| fl_cards.first().map(|&(_, s, r)| (s, r)))?;
         let (pe, pw) = explicit_pins_relative_to_root(cand_st, &self.root, self.ctx);
         let mut pe_e = pe;
         pe_e[cs] |= 1u16 << cr;

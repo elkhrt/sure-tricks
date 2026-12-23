@@ -1125,6 +1125,109 @@ impl State {
         }
     }
 
+    /// All currently unplayed cards in suit `s` (including cards on the table in the active trick).
+    #[inline]
+    pub(crate) fn live_suit_mask(&self, s: usize) -> SuitMask {
+        let mut m = self.ns_cards[0][s]
+            | self.ns_cards[1][s]
+            | self.pinned_e[s]
+            | self.pinned_w[s]
+            | self.floating[s];
+        for i in 0..(self.trick_len as usize) {
+            let tc = self.trick_cards[i];
+            if tc.suit_idx() == s {
+                m |= tc.bit();
+            }
+        }
+        m
+    }
+
+    /// Number of unplayed cards in suit `s` strictly outranking `r` (`0` = current suit master).
+    /// Strictly invariant under any suit-wise order-preserving relabeling of card ranks.
+    #[inline]
+    pub(crate) fn higher_live_count(&self, s: usize, r: u8) -> u8 {
+        let above = !(((1u32 << (r + 1)) - 1) as u16);
+        (self.live_suit_mask(s) & above).count_ones() as u8
+    }
+
+    /// Highest card of each maximal contiguous run of `subset` within `live_suit_mask(s)`
+    /// (two cards of `subset` share a run iff no card in `live_suit_mask(s) & !subset` lies
+    /// strictly between them). Invariant under any order-preserving rank relabeling.
+    #[inline]
+    pub(crate) fn run_top_mask(&self, s: usize, subset: SuitMask) -> SuitMask {
+        if subset == 0 {
+            return 0;
+        }
+        let mut all = self.live_suit_mask(s);
+        let mut tops = 0u16;
+        let mut in_run = false;
+        while all != 0 {
+            let bit = 1u16 << (15 - all.leading_zeros() as u8);
+            all ^= bit;
+            if (subset & bit) != 0 {
+                if !in_run {
+                    tops |= bit;
+                    in_run = true;
+                }
+            } else {
+                in_run = false;
+            }
+        }
+        tops
+    }
+
+    /// Rank-isomorphism-invariant causal flip candidates in `self.floating[s]`: for each maximal
+    /// contiguous block `B` of `self.floating[s]` within `live_suit_mask(s)`, keeps the top
+    /// `k = max(|N_s < B|, |S_s < B|)` cards of `B` (the exact number of rounds on which cards in
+    /// `B` can independently outrank remaining N/S cards — preserving both cards of a touching
+    /// double-finesse block like `{Q, J}` above `{T, 7}` and `{6, 5}` above `{4, 2}` identically,
+    /// while skipping redundant lower cards and dead cards below all N/S holdings with zero
+    /// absolute honor-rank cutoffs).
+    #[inline]
+    pub(crate) fn floating_stopper_candidates(&self, s: usize) -> SuitMask {
+        let fl = self.floating[s];
+        if fl == 0 {
+            return 0;
+        }
+        let n_s = self.ns_cards[0][s];
+        let s_s = self.ns_cards[1][s];
+        let splitters = self.live_suit_mask(s) & !fl;
+        let mut rem = fl;
+        let mut out = 0u16;
+        while rem != 0 {
+            let hi = 15 - rem.leading_zeros() as u8;
+            // Walk down to the bottom of this maximal contiguous floating block `B`.
+            let mut block = 1u16 << hi;
+            let mut lo = hi;
+            let mut below = rem ^ block;
+            while below != 0 {
+                let nr = 15 - below.leading_zeros() as u8;
+                let between = ((1u16 << lo) - 1) & !(((1u32 << (nr + 1)) - 1) as u16);
+                if (splitters & between) != 0 {
+                    break;
+                }
+                let nbit = 1u16 << nr;
+                block |= nbit;
+                below ^= nbit;
+                lo = nr;
+            }
+            rem ^= block;
+            let below_mask = (1u16 << lo) - 1;
+            let k = (n_s & below_mask)
+                .count_ones()
+                .max((s_s & below_mask).count_ones());
+            let mut b = block;
+            let mut kept = 0u32;
+            while b != 0 && kept < k {
+                let top_bit = 1u16 << (15 - b.leading_zeros() as u8);
+                out |= top_bit;
+                b ^= top_bit;
+                kept += 1;
+            }
+        }
+        out
+    }
+
     /// Canonicalizes a declarer-side `card` to the highest touching equivalent card in the
     /// current player's hand relative to all other remaining cards AND cards already played to the
     /// current trick (`self.trick_cards[..self.trick_len]`).

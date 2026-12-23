@@ -1244,3 +1244,79 @@
             }
         }
     }
+
+    #[test]
+    fn test_rank_isomorphism_invariance_high_vs_low_cards() {
+        // Order-preserving downward shift by 5 ranks (`A..7` -> `9..2`, zero `T..A` honors):
+        // `unpin_seed`, `discover_causal_pins`, and `split_dd_region_guided` must treat
+        // relative ranks identically with no special honor cutoffs.
+        let hi_n = parse_hand("AQ.AQ..").unwrap();
+        let hi_s = parse_hand("98.98..").unwrap();
+        let hi_o = [
+            (1 << 11) | (1 << 9) | (1 << 8) | (1 << 5), // K, J, T, 7
+            (1 << 11) | (1 << 9) | (1 << 8) | (1 << 5), // K, J, T, 7
+            0,
+            0,
+        ];
+        let shift5 = |h: [u16; 4]| -> [u16; 4] { [h[0] >> 5, h[1] >> 5, h[2] >> 5, h[3] >> 5] };
+        let prob_hi = DealProblem {
+            north: hi_n,
+            south: hi_s,
+            opp_cards: hi_o,
+            lead: Player::South,
+            trump: None,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let prob_lo = DealProblem {
+            north: shift5(hi_n),
+            south: shift5(hi_s),
+            opp_cards: shift5(hi_o),
+            lead: Player::South,
+            trump: None,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx_hi, root_hi) = RootContext::build(&prob_hi).unwrap();
+        let (ctx_lo, root_lo) = RootContext::build(&prob_lo).unwrap();
+
+        // 1. `unpin_seed` collapses a 4-pin seed identically on high and shifted low ranks.
+        let si = root_hi.valid_shapes.iter_ones().find(|&i| ctx_hi.shapes[i] == [2, 2, 0, 0]).unwrap();
+        let mut one = ShapeSet::EMPTY;
+        one.set(si);
+        let pe_hi = [(1 << 9) | (1 << 5), 1 << 9, 0, 0];
+        let pw_hi = [1 << 11, (1 << 11) | (1 << 5), 0, 0];
+        let seed_hi = build_state_with_explicit_pins(&root_hi, &ctx_hi, one, &pe_hi, &pw_hi).unwrap();
+        let seed_lo = build_state_with_explicit_pins(
+            &root_lo,
+            &ctx_lo,
+            one,
+            &shift5(pe_hi),
+            &shift5(pw_hi),
+        )
+        .unwrap();
+        let mut wl_hi = WorklistSymbolicSuitPlay::new(&root_hi, &ctx_hi, 3, AnytimeSuitPlayConfig::default());
+        let mut wl_lo = WorklistSymbolicSuitPlay::new(&root_lo, &ctx_lo, 3, AnytimeSuitPlayConfig::default());
+        let u_hi = wl_hi.unpin_seed(seed_hi, Some(Card::new(Suit::Spades, 7)), 150_000);
+        let u_lo = wl_lo.unpin_seed(seed_lo, Some(Card::new(Suit::Spades, 2)), 150_000);
+        assert_eq!(count_layouts(&u_hi, &ctx_hi), count_layouts(&u_lo, &ctx_lo));
+        assert_eq!(shift5(u_hi.pinned_e), u_lo.pinned_e);
+        assert_eq!(shift5(u_hi.pinned_w), u_lo.pinned_w);
+
+        // 2. Full `WorklistSymbolicSuitPlay` trajectory matches step-for-step.
+        let mut s_hi = WorklistSymbolicSuitPlay::new(&root_hi, &ctx_hi, 3, AnytimeSuitPlayConfig::default());
+        let mut s_lo = WorklistSymbolicSuitPlay::new(&root_lo, &ctx_lo, 3, AnytimeSuitPlayConfig::default());
+        for _ in 0..30 {
+            let a = s_hi.step();
+            let b = s_lo.step();
+            assert_eq!(a, b);
+            assert_eq!(s_hi.best_layouts(), s_lo.best_layouts());
+            assert_eq!(s_hi.dd_dead_layouts(), s_lo.dd_dead_layouts());
+            if !a {
+                break;
+            }
+        }
+        assert_eq!(s_hi.is_done(), s_lo.is_done());
+    }
