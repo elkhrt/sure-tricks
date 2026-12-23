@@ -194,7 +194,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 && (pe != pw)
                 && !self.lines[bi].swept_pins.contains_key(&(pw, pe))
             {
-                consider(0, 1, w, pw, pe);
+                let first_lead = self.lines[bi].root_lead;
+                let mir_dead = n_pins == 2 && {
+                    let live_sh = self.root.valid_shapes.and_not(self.dead_shapes);
+                    self.heaviest_uncovered_pin_shape(bi, live_sh, &pw, &pe)
+                        .is_some_and(|(_, mst)| {
+                            let si = mst.valid_shapes.iter_ones().next().unwrap_or(0);
+                            apply_root_lead(&mst, self.ctx, first_lead)
+                                .is_some_and(|ma| self.has_cached_dd_loss(first_lead, si, &ma))
+                        })
+                };
+                consider(0, if mir_dead { 3 } else { 1 }, w, pw, pe);
             }
         }
         // Unpinned family `([0; 4], [0; 4])` is always an anytime re-sweep candidate: tier 0 when
@@ -2527,6 +2537,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 total_cand_weight,
                 pre_merge_lb,
                 budget,
+                true,
             );
         }
         let is_root_1pin_spawn = self.lines[idx].steps_taken == 0
@@ -2920,9 +2931,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             if let Some((_, cst)) = top_cell {
                 if let Some(ca) = apply_root_lead(&cst, self.ctx, first_lead) {
                     let sh = SharedState::from_state(&ca, self.ctx);
-                    let ws = extract_up_to_two_witnesses(&ca, self.ctx);
                     let mut saw_loss = false;
-                    for &(ew, ww) in &ws {
+                    for (ew, ww) in self.extract_covering_witnesses(&ca) {
                         self.dd_concrete.reset_search_limits(Some(cell_dd_b));
                         let (ok, _) = self
                             .dd_concrete
@@ -2957,10 +2967,16 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
     }
 
     /// Strictly order-preserving rank-relabeling-invariant same-suit adjacent-tenace promotion
-    /// (upward when `(pe, pw)` succeeded only on short-drop shapes; downward disjunctive sibling
-    /// `(x ∨ x_dn) ∧ y` when a 2-pin `x ∧ y` merges substantially).
+    /// Purely order-preserving (rank-relabeling-invariant) adjacent-pin substitution for
+    /// `1..=2`-pin families:
+    /// - Upward (when `(pe, pw)` merged `< 1/8` of candidate weight): lowest floating opponent card
+    ///   `r_up > r` separated by at least one N/S card (e.g. short-drop pin -> primary higher pin).
+    /// - Downward (when a `1..=2`-pin merged substantially): highest floating opponent card
+    ///   `r_dn < r` with at least one N/S card below `r`, verified DD-clean on the disjoint cell
+    ///   `¬r ∧ r_dn` (exposing both touching-equal split-pin disjunctions `(x_1 ∨ x_2) ∧ y` and
+    ///   tenace-separated double-finesse disjunctions with zero rank constants).
     #[allow(clippy::too_many_arguments)]
-    fn promote_adjacent_tenace_pins(
+    pub(super) fn promote_adjacent_tenace_pins(
         &mut self,
         idx: usize,
         first_lead: Option<Card>,
@@ -2971,9 +2987,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         total_cand_weight: u128,
         pre_merge_lb: u128,
         budget: u64,
+        allow_eager: bool,
     ) {
         let try_up = merged_w.saturating_mul(8) < total_cand_weight;
-        let try_dn = swept_n_pins == 2 && merged_w.saturating_mul(4) >= pre_merge_lb.max(1);
+        let try_dn = (swept_n_pins == 1 || swept_n_pins == 2)
+            && merged_w.saturating_mul(4) >= pre_merge_lb.max(1);
         if !try_up && !try_dn {
             return;
         }
@@ -3058,22 +3076,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         }
                     }
 
-                    // 2. Downward: highest floating opponent card `r_dn < r` across >= 1 N/S card,
-                    //    verified DD-clean on the disjoint cell `¬b ∧ b_dn`.
-                    if try_dn && r > 0 {
-                        let mut below = fl_s & ((1u16 << r) - 1);
-                        let mut dn_b = 0u16;
-                        while below != 0 {
-                            let r_dn = 15 - below.leading_zeros() as u8;
-                            let bd = 1u16 << r_dn;
-                            below ^= bd;
-                            let between = (b - 1) & !((bd << 1) - 1);
-                            if (ns_union[s] & between) != 0 {
-                                // Promote to the top of `r_dn`'s contiguous opponent run.
-                                dn_b = bd;
-                                break;
-                            }
-                        }
+                    // 2. Downward: highest floating opponent card `r_dn < r` above or straddling at
+                    //    least one N/S card (`(ns_union[s] & (b - 1)) != 0`), covering both touching
+                    //    split-pin equals and tenace-separated siblings; verified DD-clean on the
+                    //    strictly disjoint cell `¬b ∧ dn_b` before queueing.
+                    if try_dn && r > 0 && (ns_union[s] & (b - 1)) != 0 {
+                        let below = fl_s & (b - 1);
+                        let dn_b = if below != 0 {
+                            1u16 << (15 - below.leading_zeros() as u8)
+                        } else {
+                            0
+                        };
                         if dn_b != 0 {
                             let (mut dpe, mut dpw) = (pe, pw);
                             let (mut tpe, mut tpw) = (pe, pw);
@@ -3126,7 +3139,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // pin (like `W:♠K ∧ W:♦J` on stiff `E:♦K`) and its direct upward promotion (`W:♠K ∧ W:♦K`)
         // is 100% DD-clean on the heaviest shape, sweep it immediately so the primary core replaces
         // or expands the sliver before the line loses priority!
-        if swept_n_pins == 2 {
+        if allow_eager && swept_n_pins == 2 {
             if let Some((upe, upw)) = eager_up {
                 let cur_lb = self.lines[idx].lb();
                 if self.lines[idx].forbidden.is_empty()
@@ -3322,7 +3335,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         if (p2e, p2w) != (pe, pw)
                             && !self.lines[idx].swept_pins.contains_key(&(p2e, p2w))
                         {
-                            let w2 = build_state_with_explicit_pins(
+                            let mut w2 = build_state_with_explicit_pins(
                                 &self.root,
                                 self.ctx,
                                 live_shapes,
@@ -3337,6 +3350,18 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                     &self.lines[idx].combo,
                                 )
                             });
+                            // Down-weight partial pivots that still fail concrete DD on `one_sh`
+                            // so 100% DD-clean 2-pins (like split-pin siblings) always sweep first.
+                            if w2 > 0
+                                && build_state_with_explicit_pins(
+                                    &self.root, self.ctx, one_sh, &p2e, &p2w,
+                                )
+                                .is_some_and(|p2s| {
+                                    !self.pin_shape_all_dd_win(first_lead, &p2s, pivot_dd_b)
+                                })
+                            {
+                                w2 = (w2 / 4).max(1);
+                            }
                             if w2 > 0 {
                                 let e = self.lines[idx]
                                     .queued_2pins
@@ -3401,7 +3426,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 yws.push(hi_w);
             }
         }
-        let y_clean = !yws.is_empty()
+        let mut y_clean = !yws.is_empty()
             && yws.iter().all(|&(ew, ww)| {
                 self.dd_concrete.reset_search_limits(Some(dd_b));
                 let (ok, _) = self
@@ -3409,6 +3434,23 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     .can_make(&ysh.to_dd_state(ew, ww), self.target);
                 !self.dd_concrete.aborted() && ok
             });
+        // For standalone 1-pin promotions, also verify the mixed-suit covering witnesses so a
+        // 1-pin that won only via correlated all-high-in-one-hand side cards never jumps the queue.
+        if y_clean && y_np == 1 {
+            for (ew, ww) in self.extract_covering_witnesses(&ya) {
+                if yws.contains(&(ew, ww)) {
+                    continue;
+                }
+                self.dd_concrete.reset_search_limits(Some(dd_b));
+                let (ok, _) = self
+                    .dd_concrete
+                    .can_make(&ysh.to_dd_state(ew, ww), self.target);
+                if self.dd_concrete.aborted() || !ok {
+                    y_clean = false;
+                    break;
+                }
+            }
+        }
         if !y_clean {
             return false;
         }

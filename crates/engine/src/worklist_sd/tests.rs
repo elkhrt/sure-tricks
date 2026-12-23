@@ -1152,99 +1152,197 @@
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Clone, Copy)]
+    enum ActiveCashout {
+        Qt([(Card, Card); 13], usize, usize),
+        Stop([Option<crate::strict_profile::StopSuitPlan>; 4], u8),
+    }
+
     /// Simulates the exact worst-case NS tricks achieved from concrete layout `st` (`floating == 0`)
-    /// by ONE single universal public declarer strategy `(solver.hints, qt_exact, hull)` against
-    /// omniscient minimax defense checking ALL legal defender moves (no equivalence collapsing).
+    /// by ONE single universal public declarer strategy `(solver.hints, σ_QT, σ_stop_QT, σ_hull)`
+    /// against omniscient minimax defense checking ALL legal defender moves (no equiv collapsing).
+    /// Every decision depends strictly on public observations — zero private pins/shapes or rung `k`.
     #[cfg(not(target_arch = "wasm32"))]
     fn sim_universal_public_strategy(
         st: &State,
+        pub_void: u8,
         ctx: &RootContext,
         solver: &Solver,
-        qt_exact: &FastHashMap<u64, u8>,
-        hull: ShapeSet,
-        mut active_plan: Option<([(Card, Card); 13], usize, usize)>,
+        hull_oracle: &mut Solver,
+        active_plan: Option<ActiveCashout>,
     ) -> u8 {
         if st.remaining_tricks_ctx(ctx) == 0 {
             return st.tricks_ns;
         }
+        let guard = solver.strict_profile_guard().unwrap();
+        let hull = guard.hull;
         let p = st.current_player();
+        // Strip all private pins & shapes to enforce 100% public-only inputs to all plan builders.
+        let scrub_public = |s: &State| -> State {
+            let mut ps = *s;
+            for u in 0..4 {
+                let o = s.pinned_e[u] | s.pinned_w[u] | s.floating[u];
+                ps.pinned_e[u] = 0;
+                ps.pinned_w[u] = 0;
+                ps.floating[u] = o;
+            }
+            ps.valid_shapes = hull;
+            ps
+        };
         if p.is_declarer_side() {
-            // Check active `σ_QT` cashout trigger / continuation first.
             let pk = crate::solver::public_strategy_key(st, ctx.trump);
             let h = solver.probe_strategy_hint_key(pk);
-            if let Some((plan, idx, end)) = active_plan {
-                // Invariant: NO hint in `solver.hints` may EVER fire inside a committed `σ_QT` plan!
+            // 1. Canonical public-hull sure-tricks policy `σ_hull(h)` on locked post-set subtrees.
+            if guard.is_in_hull_domain(st) {
+                let mut mvs = Vec::new();
+                st.legal_moves_all(ctx, &mut mvs);
+                // Forced 1-card follow is identical under every strategy; on any choice node, verify
+                // strict disjointness from `solver.hints` and active cashout trajectories!
+                if mvs.len() > 1 {
+                    assert!(
+                        h.is_none(),
+                        "zero-fusion violation: hint present inside committed σ_hull subtree!"
+                    );
+                    assert!(
+                        active_plan.is_none(),
+                        "zero-fusion violation: σ_QT/σ_stop_QT overlapped committed σ_hull subtree!"
+                    );
+                }
+                let ph = crate::strict_profile::canonical_pub_hull(
+                    &scrub_public(st),
+                    hull,
+                    pub_void,
+                    ctx,
+                )
+                .expect("public hull must be non-empty on every valid layout");
+                let chosen = if mvs.len() == 1 {
+                    mvs[0]
+                } else {
+                    let mut best_c = mvs[0];
+                    let mut best_v = 0u8;
+                    for &c in &mvs {
+                        let ph_next = ph.apply_move(ctx, c).unwrap();
+                        hull_oracle.reset_search_limits(None);
+                        let v = hull_oracle.solve(&ph_next, ctx).sure_tricks;
+                        if v > best_v {
+                            best_v = v;
+                            best_c = c;
+                        }
+                    }
+                    best_c
+                };
+                let next = st.apply_move(ctx, chosen).unwrap();
+                return sim_universal_public_strategy(
+                    &next,
+                    pub_void,
+                    ctx,
+                    solver,
+                    hull_oracle,
+                    None,
+                );
+            }
+            // 2. Active trajectory-locked `σ_QT` / `σ_stop_QT` continuation.
+            if let Some(ap) = active_plan {
                 assert!(
                     h.is_none(),
-                    "zero-fusion violation: hint fired inside committed σ_QT cashout at idx={idx}/{end}"
+                    "zero-fusion violation: hint fired inside committed cashout trajectory!"
                 );
-                let c = if st.trick_len == 0 {
-                    plan[idx].0
-                } else {
-                    assert_eq!(st.trick_len, 2);
-                    active_plan = if idx + 1 < end {
-                        Some((plan, idx + 1, end))
-                    } else {
-                        None
-                    };
-                    plan[idx].1
+                let (c, next_ap) = match ap {
+                    ActiveCashout::Qt(plan, idx, end) => {
+                        if st.trick_len == 0 {
+                            (plan[idx].0, Some(ActiveCashout::Qt(plan, idx, end)))
+                        } else {
+                            assert_eq!(st.trick_len, 2);
+                            let na = (idx + 1 < end).then_some(ActiveCashout::Qt(plan, idx + 1, end));
+                            (plan[idx].1, na)
+                        }
+                    }
+                    ActiveCashout::Stop(per_suit, tot_q) => {
+                        let ls = st.trick_cards[0].suit_idx();
+                        let (c2, c4, _, q_after, plan) =
+                            per_suit[ls].expect("stop plan must cover every leadable suit");
+                        if st.trick_len == 1 {
+                            (c2, Some(ActiveCashout::Stop(per_suit, tot_q)))
+                        } else {
+                            assert_eq!(st.trick_len, 3);
+                            let rem_q = (tot_q as usize).saturating_sub(1).min(q_after);
+                            let na = (rem_q > 0).then_some(ActiveCashout::Qt(plan, 0, rem_q));
+                            (c4, na)
+                        }
+                    }
                 };
                 let next = st
                     .apply_move(ctx, c)
-                    .expect("canonical_hull_qt_plan card must always be legal");
-                return sim_universal_public_strategy(&next, ctx, solver, qt_exact, hull, active_plan);
+                    .expect("committed cashout card must always be legal");
+                return sim_universal_public_strategy(
+                    &next,
+                    pub_void,
+                    ctx,
+                    solver,
+                    hull_oracle,
+                    next_ap,
+                );
             }
+            // 3. New `σ_QT` cashout trigger at unhinted declarer trick start.
             if st.trick_len == 0 {
-                if let Some(&q_free) = qt_exact.get(&pk) {
+                if let Some(&q_free) = guard.qt_exact.get(&pk) {
                     assert!(
                         h.is_none(),
                         "zero-fusion violation: hint present at qt_exact root"
                     );
-                    // Build `plan` strictly from public information (`pinned = 0, floating = opp`).
-                    let mut pub_st = *st;
-                    for s in 0..4 {
-                        let o = st.pinned_e[s] | st.pinned_w[s] | st.floating[s];
-                        pub_st.pinned_e[s] = 0;
-                        pub_st.pinned_w[s] = 0;
-                        pub_st.floating[s] = o;
-                    }
-                    pub_st.valid_shapes = hull;
-                    let (q_max, plan) = crate::solver::canonical_hull_qt_plan(&pub_st, hull, ctx);
+                    let pub_st = scrub_public(st);
+                    let (q_max, plan) =
+                        crate::strict_profile::canonical_hull_qt_plan(&pub_st, hull, pub_void, ctx);
                     assert!(q_max >= q_free as usize && q_free > 0);
-                    let c = plan[0].0;
                     let next = st
-                        .apply_move(ctx, c)
+                        .apply_move(ctx, plan[0].0)
                         .expect("canonical_hull_qt_plan lead must be legal");
                     return sim_universal_public_strategy(
                         &next,
+                        pub_void,
                         ctx,
                         solver,
-                        qt_exact,
-                        hull,
-                        Some((plan, 0, q_free as usize)),
+                        hull_oracle,
+                        Some(ActiveCashout::Qt(plan, 0, q_free as usize)),
                     );
+                }
+            }
+            // 4. Explicit public hint `H_final(pk)` (or canonical `mvs[0]` fallback).
+            let mut mvs = Vec::new();
+            st.legal_moves_all(ctx, &mut mvs);
+            let chosen = h.filter(|&c| mvs.contains(&c)).unwrap_or(mvs[0]);
+            let next = st.apply_move(ctx, chosen).unwrap();
+            sim_universal_public_strategy(&next, pub_void, ctx, solver, hull_oracle, None)
+        } else {
+            let mut next_ap = active_plan;
+            if next_ap.is_none()
+                && st.trick_len == 0
+                && !guard.is_in_hull_domain(st)
+            {
+                let pk = crate::solver::public_strategy_key(st, ctx.trump);
+                if let Some(&q_tot) = guard.stop_exact.get(&pk) {
+                    let pub_st = scrub_public(st);
+                    let per_suit = crate::strict_profile::canonical_hull_stop_plan(
+                        &pub_st, hull, pub_void, ctx,
+                    )
+                    .expect("stop_exact root must have valid canonical_hull_stop_plan");
+                    next_ap = Some(ActiveCashout::Stop(per_suit, q_tot));
                 }
             }
             let mut mvs = Vec::new();
             st.legal_moves_all(ctx, &mut mvs);
-            let chosen = h
-                .filter(|&c| mvs.contains(&c))
-                .unwrap_or(mvs[0]);
-            let next = st.apply_move(ctx, chosen).unwrap();
-            sim_universal_public_strategy(&next, ctx, solver, qt_exact, hull, None)
-        } else {
-            let mut mvs = Vec::new();
-            st.legal_moves_all(ctx, &mut mvs);
             let mut worst = 13u8;
             for c in mvs {
+                let npv = crate::strict_profile::advance_pub_void(pub_void, st, p, c);
                 let next = st.apply_move(ctx, c).unwrap();
                 worst = worst.min(sim_universal_public_strategy(
                     &next,
+                    npv,
                     ctx,
                     solver,
-                    qt_exact,
-                    hull,
-                    active_plan,
+                    hull_oracle,
+                    next_ap,
                 ));
             }
             worst
@@ -1401,10 +1499,14 @@
         // Empty hints on the exact same deal DOES cash ♠A + ♦A for cold `>= 2` across ALL shapes!
         let out_empty = certify_following_hints_profile(&root_f, &ctx_f, &[], 0, 4, dl);
         assert_eq!(out_empty[2], root_f.valid_shapes, "empty hints must certify cold k=2");
-        let (qte_f, hull_f) = sv_f.strict_profile_qt_exact().unwrap();
+        let mut hull_oracle_f = Solver::new(SolveConfig {
+            tt_mb: 1,
+            ..SolveConfig::default()
+        });
         for c_st in enumerate_concrete_layouts(&root_f, &ctx_f) {
             let si = c_st.valid_shapes.iter_ones().next().unwrap();
-            let tr = sim_universal_public_strategy(&c_st, &ctx_f, &sv_f, qte_f, hull_f, None);
+            let tr =
+                sim_universal_public_strategy(&c_st, 0, &ctx_f, &sv_f, &mut hull_oracle_f, None);
             for k in 0..=4u8 {
                 if out_f[k as usize].contains(si) {
                     assert!(tr >= k);
@@ -1717,7 +1819,10 @@
             //    - Every layout `ω` in `prof[k]` must achieve `tricks(σ*, ω) >= k` across ALL `k`!
             //    - Every layout `ω` in `combo_after` (the pinned T-target region!) must ALSO achieve
             //      `tricks(σ*, ω) >= target` under the EXACT SAME `σ*` (zero fusion with `hints`)!
-            let (qt_exact, hull) = sv.strict_profile_qt_exact().unwrap();
+            let mut hull_oracle = Solver::new(SolveConfig {
+                tt_mb: 1,
+                ..SolveConfig::default()
+            });
             for c_st in enumerate_concrete_layouts(&after, &ctx) {
                 let si = c_st.valid_shapes.iter_ones().next().unwrap();
                 let mut req = 0u8;
@@ -1730,7 +1835,7 @@
                 if req > 0 {
                     total_checked_layouts += 1;
                     let tr =
-                        sim_universal_public_strategy(&c_st, &ctx, &sv, qt_exact, hull, None);
+                        sim_universal_public_strategy(&c_st, 0, &ctx, &sv, &mut hull_oracle, None);
                     assert!(
                         tr >= req,
                         "case={case} (n={n_cards}, trump={trump:?}, target={target}): ZERO-FUSION FAILURE on shape {:?}: certified >={req}, actual tricks(σ*, ω)={tr}!",
@@ -1742,7 +1847,7 @@
                 for c_st in enumerate_concrete_layouts(pst, &ctx) {
                     total_checked_layouts += 1;
                     let tr =
-                        sim_universal_public_strategy(&c_st, &ctx, &sv, qt_exact, hull, None);
+                        sim_universal_public_strategy(&c_st, 0, &ctx, &sv, &mut hull_oracle, None);
                     assert!(
                         tr >= target,
                         "case={case}: ZERO-FUSION FAILURE on pinned combo state: expected >={target}, got {tr}!"

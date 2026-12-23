@@ -1297,6 +1297,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     if l.steps_taken >= 6
                         || (l.steps_taken >= 3 && l.combo.states.len() >= 2)
                         || (l.steps_taken >= 1 && !l.queued_2pins.is_empty())
+                        || (l.steps_taken >= 2
+                            && l.combo.states.len() == 1
+                            && l.lb().saturating_mul(8) < self.total_layouts)
                     {
                         let prev = l.lb();
                         self.try_resweep_line_active_pin(bi, false);

@@ -11,6 +11,7 @@ pub mod region_algebra;
 pub mod solver;
 pub mod spec;
 pub mod state;
+mod strict_profile;
 pub mod tt;
 pub mod types;
 pub mod union_solver;

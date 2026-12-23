@@ -378,11 +378,24 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 .entry((pe, pw))
                 .and_modify(|b| *b = (*b).max(probe_b))
                 .or_insert(probe_b);
+            if new_npins == 1 || new_npins == 2 {
+                self.lines[idx].queued_2pins.clear();
+            }
             if new_npins == 1 {
                 self.enqueue_1pin_refinements_after_chunked_spawn(idx, first_lead, pe, pw, probe_b);
                 self.enqueue_1pin_complement_fallbacks(idx, first_lead, pe, pw, probe_b);
             } else if new_npins == 2 {
                 self.enqueue_2pin_completion_and_pivots(idx, first_lead, pe, pw, probe_b, true);
+            }
+            if new_npins == 1 || new_npins == 2 {
+                let cur_lb = self.lines[idx].lb();
+                let live_sh = self.root.valid_shapes.and_not(self.dead_shapes);
+                let total_pw =
+                    build_state_with_explicit_pins(&self.root, self.ctx, live_sh, &pe, &pw)
+                        .map_or(cur_lb, |full| count_layouts(&full, self.ctx));
+                self.promote_adjacent_tenace_pins(
+                    idx, first_lead, pe, pw, new_npins, cur_lb, total_pw, 0, probe_b, false,
+                );
             }
         }
         true
@@ -1060,6 +1073,18 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             old_ub,
             sweep_after.then_some((pe, pw)),
         );
+        if !sweep_after && (r_npins == 1 || r_npins == 2) {
+            if dropped_w == old_lb && !self.lines[idx].queued_2pins.is_empty() {
+                self.lines[idx].queued_2pins.clear();
+            }
+            let live_sh = self.root.valid_shapes.and_not(self.dead_shapes);
+            let total_pw =
+                build_state_with_explicit_pins(&self.root, self.ctx, live_sh, &pe, &pw)
+                    .map_or(added_w, |full| count_layouts(&full, self.ctx));
+            self.promote_adjacent_tenace_pins(
+                idx, first_lead, pe, pw, r_npins, added_w, total_pw, 0, warm_b, false,
+            );
+        }
         true
     }
 

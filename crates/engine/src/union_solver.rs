@@ -2170,7 +2170,8 @@ pub(crate) fn certify_following_hints_profile_with_solver(
                        dd_ub: &mut [u8],
                        idxs: &[usize],
                        k: u8,
-                       ro_cap: u64| {
+                       ro_cap: u64,
+                       rung_dl: Instant| {
         if idxs.len() < 4 {
             return;
         }
@@ -2180,45 +2181,65 @@ pub(crate) fn certify_following_hints_profile_with_solver(
         if cur_hints.is_empty() {
             return;
         }
-        let eval_chunk = |chunk: &[usize]| -> Vec<(usize, bool, bool, Vec<crate::solver::QtCommitRecord>)> {
-            let mut wsv = Solver::new(crate::solver::SolveConfig {
-                tt_mb: 1,
-                max_nodes: Some(ro_cap),
-                use_quick_tricks: true,
-                use_dd_upper_bound: true,
-            });
-            wsv.load_read_only_strict_profile(&cur_hints, &gsnap);
-            chunk
-                .iter()
-                .map(|&i| {
-                    wsv.reset_read_only_strict_guard(&gsnap);
-                    wsv.reset_search_limits(Some(ro_cap));
-                    let ok = wsv.can_make_following_hints(&items[i].2, ctx, k);
-                    if ok {
-                        let log = wsv.take_read_only_qt_log();
-                        (i, true, false, log)
-                    } else {
-                        let uncond_dead = !wsv.aborted() && !wsv.last_hint_restricted();
-                        (i, false, uncond_dead, Vec::new())
-                    }
-                })
-                .collect()
+        use crate::strict_profile::ReadOnlyCommitLog;
+        use std::cell::RefCell;
+        thread_local! {
+            static RO_PROF_SOLVER: RefCell<Option<Solver>> = const { RefCell::new(None) };
+        }
+        let eval_chunk = |chunk: &[usize]| -> Vec<(usize, bool, bool, ReadOnlyCommitLog)> {
+            RO_PROF_SOLVER.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                let wsv = slot.get_or_insert_with(|| {
+                    Solver::new(crate::solver::SolveConfig {
+                        tt_mb: 1,
+                        max_nodes: Some(ro_cap),
+                        use_quick_tricks: true,
+                        use_dd_upper_bound: true,
+                    })
+                });
+                wsv.clear();
+                wsv.load_read_only_strict_profile(&cur_hints, &gsnap);
+                chunk
+                    .iter()
+                    .map(|&i| {
+                        wsv.reset_read_only_strict_guard(&gsnap);
+                        wsv.reset_search_limits(Some(ro_cap));
+                        let ok = wsv.can_make_following_hints(&items[i].2, ctx, k);
+                        if ok {
+                            let log = wsv.take_read_only_qt_log();
+                            (i, true, false, log)
+                        } else {
+                            let uncond_dead = !wsv.aborted() && !wsv.last_hint_restricted();
+                            (i, false, uncond_dead, ReadOnlyCommitLog::default())
+                        }
+                    })
+                    .collect()
+            })
         };
-        let chunks: Vec<Vec<(usize, bool, bool, Vec<crate::solver::QtCommitRecord>)>> =
-            if crate::worklist_sd::parallel::parallel_phase_a::is_parallel() {
-                crate::worklist_sd::parallel::parallel_phase_a::install_in_pool(|| {
-                    idxs.par_chunks(8).map(eval_chunk).collect()
-                })
-            } else {
-                idxs.chunks(8).map(eval_chunk).collect()
-            };
-        for (i, ok, uncond_dead, log) in chunks.into_iter().flatten() {
-            if ok {
-                if solver.merge_read_only_qt_log(&log) {
-                    cert_k[i] = cert_k[i].max(k);
+        // Process fixed 32-shape deterministic waves so `1c == 3c == 8c` and `rung_deadline` is respected.
+        for wave in idxs.chunks(32) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let chunks: Vec<Vec<(usize, bool, bool, ReadOnlyCommitLog)>> =
+                if crate::worklist_sd::parallel::parallel_phase_a::is_parallel() {
+                    crate::worklist_sd::parallel::parallel_phase_a::install_in_pool(|| {
+                        wave.par_chunks(8).map(eval_chunk).collect()
+                    })
+                } else {
+                    wave.chunks(8).map(eval_chunk).collect()
+                };
+            for (i, ok, uncond_dead, log) in chunks.into_iter().flatten() {
+                if ok {
+                    if solver.merge_read_only_qt_log(&log) {
+                        cert_k[i] = cert_k[i].max(k);
+                    }
+                } else if uncond_dead {
+                    dd_ub[i] = dd_ub[i].min(k - 1);
                 }
-            } else if uncond_dead {
-                dd_ub[i] = dd_ub[i].min(k - 1);
+            }
+            if Instant::now() >= rung_dl {
+                break;
             }
         }
     };
@@ -2266,20 +2287,36 @@ pub(crate) fn certify_following_hints_profile_with_solver(
                 continue;
             }
             let mut rung_timed_out = false;
+            // Full-core shortcut for unhinted profiling: certifies all cold shapes in one pass.
+            if round == 0 && hints.is_empty() && elig.len() >= 2 && Instant::now() < rung_deadline {
+                let all_st = build_subset_state(&elig);
+                let tx = solver.begin_hint_tx();
+                solver.reset_search_limits(Some(node_cap.saturating_mul(8)));
+                let all_ok = solver.can_make_following_hints(&all_st, ctx, k);
+                solver.finish_hint_tx(tx, all_ok);
+                if all_ok {
+                    for &i in &elig {
+                        cert_k[i] = cert_k[i].max(k);
+                    }
+                    continue;
+                }
+            }
             let lead_i = elig[0];
             let lead_cap = if round == 0 {
                 node_cap.saturating_mul(4)
             } else {
                 node_cap
             };
+            let lead_aborted;
             let lead_won = {
                 let tx = solver.begin_hint_tx();
                 solver.reset_search_limits(Some(lead_cap));
                 let ok = solver.can_make_following_hints(&items[lead_i].2, ctx, k);
+                lead_aborted = solver.aborted();
                 solver.finish_hint_tx(tx, ok);
                 if ok {
                     cert_k[lead_i] = k;
-                } else if solver.aborted() {
+                } else if lead_aborted {
                     any_truncated = true;
                 } else {
                     dd_ub[lead_i] = dd_ub[lead_i].min(k - 1);
@@ -2305,17 +2342,28 @@ pub(crate) fn certify_following_hints_profile_with_solver(
                         continue;
                     }
                     if Instant::now() < rung_deadline {
-                        run_ro_wave(&mut solver, &mut cert_k, &mut dd_ub, rest, k, lead_cap);
+                        run_ro_wave(
+                            &mut solver,
+                            &mut cert_k,
+                            &mut dd_ub,
+                            rest,
+                            k,
+                            lead_cap,
+                            rung_deadline,
+                        );
                     }
                 } else {
                     rung_timed_out = true;
                 }
+            } else if lead_aborted && round <= 1 {
+                continue;
             } else if round == 0
                 && !hints.is_empty()
+                && !lead_aborted
                 && elig.len() >= 8
                 && Instant::now() < rung_deadline
             {
-                run_ro_wave(&mut solver, &mut cert_k, &mut dd_ub, &elig[1..], k, node_cap);
+                run_ro_wave(&mut solver, &mut cert_k, &mut dd_ub, &elig[1..], k, node_cap / 2, rung_deadline);
             }
 
             if !rung_timed_out {
