@@ -2070,6 +2070,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 &mut self.lines[idx].combo,
                 &newly_merged,
             );
+            self.reconcile_line_rungs(idx, false);
         }
         let mut merged_w = 0u128;
         let mut max_merged_shape_w = 0u128;

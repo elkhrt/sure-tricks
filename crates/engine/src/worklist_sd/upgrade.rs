@@ -12,6 +12,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         &mut self,
         idx: usize,
         new_combo: SingleDummyCombination,
+        reconciled_rungs: Vec<(u8, Vec<State>, u128)>,
         absorbed_from_pending: &[State],
         returned_to_pending: Vec<(u128, State)>,
         warm_b: u64,
@@ -19,6 +20,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         sweep_after: Option<([u16; 4], [u16; 4])>,
     ) {
         self.lines[idx].combo = new_combo;
+        self.lines[idx].rung_states = reconciled_rungs;
         self.lines[idx].vc_pruned_moves.clear();
         self.solver
             .drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
@@ -684,6 +686,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         {
             return true;
         }
+        let Some(reconciled_rungs) = self.preview_upgrade_rungs_monotonic(idx, &new_combo) else {
+            self.solver.finish_hint_tx(tx, false);
+            return false;
+        };
         self.solver.finish_hint_tx(tx, true);
         let mut absorbed = Vec::with_capacity(1 + extra_added.len());
         absorbed.push(r_st);
@@ -691,6 +697,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         self.commit_upgraded_line_combo(
             idx,
             new_combo,
+            reconciled_rungs,
             &absorbed,
             dropped_root,
             warm_b,
@@ -1274,11 +1281,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
         }
 
+        let Some(reconciled_rungs) = self.preview_upgrade_rungs_monotonic(idx, &new_combo) else {
+            self.lines[idx].core_synth_fail_budget = warm_b;
+            self.solver.finish_hint_tx(core_tx, false);
+            return false;
+        };
         self.solver.finish_hint_tx(core_tx, true);
         self.solver.finish_hint_tx(tx, true);
         self.commit_upgraded_line_combo(
             idx,
             new_combo,
+            reconciled_rungs,
             std::slice::from_ref(&core_root),
             returned,
             warm_b,

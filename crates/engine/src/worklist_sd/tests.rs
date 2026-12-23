@@ -880,6 +880,10 @@
             vc_pruned_moves: FastHashSet::default(),
             has_vc_unmergeable: false,
             core_synth_fail_budget: 0,
+            rung_states: Vec::new(),
+            rung_budgets: Vec::new(),
+            rung_exhausted: Vec::new(),
+            rung_sweeps: 0,
         });
         wl.lines.push(CandidateLine {
             id: 1,
@@ -905,6 +909,10 @@
             vc_pruned_moves: FastHashSet::default(),
             has_vc_unmergeable: true,
             core_synth_fail_budget: 0,
+            rung_states: Vec::new(),
+            rung_budgets: Vec::new(),
+            rung_exhausted: Vec::new(),
+            rung_sweeps: 0,
         });
 
         // With `has_vc_unmergeable == true`, `♥A` may have alternative strategies outside `sub`:
@@ -955,4 +963,284 @@
         // Previously attempted a multi-TB `Vec::with_capacity(max_ws)` allocation when
         // `sweep_b` escalated toward `u64::MAX / 2`.
         let _ = wl.split_region_strategy_causal(0, &single, &after, &[], u64::MAX / 2);
+    }
+
+    #[test]
+    fn test_payoff_zero_fusion_and_monotonic_eimp() {
+        // 4-card NT, South on lead, primary target = 3, secondary rungs = {2, 4}.
+        // Leading ♠2 (finesse ♠Q) makes 3 tricks 100% and 4 tricks >= 50% (W holds ♠K),
+        // while ♥2/♥3 also make 3 tricks 100% but strand declarer in North (losing the ♠ finesse).
+        let north = parse_hand("AQ.AK..").unwrap();
+        let south = parse_hand("32.32..").unwrap();
+        let opp_cards = parse_hand("KJ54.QJ54..").unwrap();
+        let prob = DealProblem {
+            north,
+            south,
+            opp_cards,
+            lead: Player::South,
+            trump: None,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+        // Payoff U(0..=1): 0.0, U(2): 3.0, U(3): 13.0, U(4..=13): 15.0
+        // => delta[2] = 3.0, delta[3] = 10.0, delta[4] = 2.0.
+        let mut payoff = [0.0f64; 14];
+        payoff[2] = 3.0;
+        payoff[3] = 13.0;
+        for p in &mut payoff[4..] {
+            *p = 15.0;
+        }
+        let mut wl = WorklistSymbolicSuitPlay::new(&root, &ctx, 3, AnytimeSuitPlayConfig::default())
+            .with_payoff(payoff);
+
+        let mut prev_best_eimp = f64::NEG_INFINITY;
+        for _ in 0..40 {
+            if !wl.step() {
+                break;
+            }
+            let summary = wl.line_payoff_summary();
+            if let Some(&(_, _, best_lb_e, _, _)) = summary.first() {
+                assert!(
+                    best_lb_e + 1e-12 >= prev_best_eimp,
+                    "best LB_payoff must be monotonic: prev={prev_best_eimp}, now={best_lb_e}"
+                );
+                prev_best_eimp = prev_best_eimp.max(best_lb_e);
+            }
+            for &(_, _, lb_e, ub_e, ref rungs) in &summary {
+                assert!(
+                    lb_e <= ub_e + 1e-12,
+                    "LB_payoff ({lb_e}) must not exceed UB_payoff ({ub_e})"
+                );
+                // Monotone rung ladder: C_2 >= C_3 >= C_4.
+                for w in rungs.windows(2) {
+                    assert!(
+                        w[0].1 >= w[1].1,
+                        "rung ladder must be monotone: k={} ({}) < k={} ({})",
+                        w[0].0,
+                        w[0].1,
+                        w[1].0,
+                        w[1].1
+                    );
+                }
+            }
+        }
+
+        let summary = wl.line_payoff_summary();
+        assert!(!summary.is_empty());
+        // Best line must be ♠2 (canonicalized touching card in {♠2, ♠3}) with 100% at k=3
+        // and >= 50% at k=4 (strictly beating ♥A / ♥3 on E[IMP]!).
+        let (best_id, best_lead, best_lb_e, _, ref best_rungs) = summary[0];
+        assert_eq!(best_lead.unwrap().suit(), Suit::Spades);
+        let c3 = best_rungs.iter().find(|&&(k, _)| k == 3).unwrap().1;
+        let c4 = best_rungs.iter().find(|&&(k, _)| k == 4).unwrap().1;
+        assert_eq!(c3, wl.total_layouts);
+        assert!(
+            c4 * 2 >= wl.total_layouts,
+            "spade finesse line must certify >= 50% overtricks at k=4, got {c4}/{}",
+            wl.total_layouts
+        );
+        assert!(best_lb_e >= 13.99, "expected LB_EIMP >= 14.0, got {best_lb_e}");
+        // `rung_layouts_for_lead` must match `line_eimp_summary`.
+        assert_eq!(wl.rung_layouts_for_lead(best_lead), *best_rungs);
+
+        // Ironclad zero-fusion audit: load `line_hint_overlay` into a brand-new `Solver` and
+        // strictly verify every certified state across ALL rungs (primary target + secondary).
+        let overlay = wl.line_hint_overlay(best_id).unwrap();
+        let mut verifier = Solver::new(SolveConfig {
+            tt_mb: 4,
+            max_nodes: Some(50_000),
+            use_quick_tricks: true,
+            use_dd_upper_bound: true,
+        });
+        verifier.clear_hint_tt();
+        verifier.apply_hint_overlay(overlay);
+        let root_eff = apply_root_lead(&root, &ctx, best_lead).unwrap();
+        let line = wl.lines.iter().find(|l| l.id == best_id).unwrap();
+        for st in &line.combo.states {
+            let probe = apply_root_lead(st, &ctx, best_lead).unwrap();
+            let (ok, _) = crate::exact_sd::can_make_union_strict_hints_with_hull(
+                std::slice::from_ref(&probe),
+                root_eff.valid_shapes,
+                &ctx,
+                3,
+                &verifier,
+                50_000,
+            );
+            assert!(ok, "primary target C_T state failed strict zero-fusion verification");
+        }
+        for (k, states) in wl.line_rung_states(best_id).unwrap() {
+            for st in &states {
+                let probe = apply_root_lead(st, &ctx, best_lead).unwrap();
+                let (ok, _) = crate::exact_sd::can_make_union_strict_hints_with_hull(
+                    std::slice::from_ref(&probe),
+                    root_eff.valid_shapes,
+                    &ctx,
+                    k,
+                    &verifier,
+                    50_000,
+                );
+                assert!(
+                    ok,
+                    "secondary rung k={k} state failed strict zero-fusion verification"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_payoff_undertrick_rung_zero_fusion_and_none_parity() {
+        // 4-card NT, South on lead, primary target = 4 (two finesses: ♠AQ/32 and ♥AQ/32).
+        // Primary P(4) = 25%, undertrick P(3) = 75% (at least one finesse works), P(2) = 100%.
+        let north = parse_hand("AQ.AQ..").unwrap();
+        let south = parse_hand("32.32..").unwrap();
+        let opp_cards = parse_hand("KJ54.KJ54..").unwrap();
+        let prob = DealProblem {
+            north,
+            south,
+            opp_cards,
+            lead: Player::South,
+            trump: None,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+
+        // 1. `payoff: None` determinism & parity.
+        let mut wl_none_a =
+            WorklistSymbolicSuitPlay::new(&root, &ctx, 4, AnytimeSuitPlayConfig::default());
+        let mut wl_none_b =
+            WorklistSymbolicSuitPlay::new(&root, &ctx, 4, AnytimeSuitPlayConfig::default());
+        for _ in 0..30 {
+            wl_none_a.step();
+            wl_none_b.step();
+        }
+        assert_eq!(wl_none_a.best_layouts(), wl_none_b.best_layouts());
+        assert_eq!(wl_none_a.line_payoff_summary(), wl_none_b.line_payoff_summary());
+
+        // 2. `payoff: Some(...)` certifies undertrick rungs k=2 and k=3 under the SAME
+        //    strategy (`hint_overlay`) as k=4 with zero strategy fusion and strict monotonicity.
+        let mut payoff = [0.0f64; 14];
+        payoff[2] = 2.0;
+        payoff[3] = 7.0;
+        for p in &mut payoff[4..] {
+            *p = 17.0;
+        }
+        let mut wl = WorklistSymbolicSuitPlay::new(&root, &ctx, 4, AnytimeSuitPlayConfig::default())
+            .with_payoff(payoff);
+        let mut prev_eimp = f64::NEG_INFINITY;
+        for _ in 0..45 {
+            if !wl.step() {
+                break;
+            }
+            let summary = wl.line_payoff_summary();
+            if let Some(&(_, _, best_e, _, _)) = summary.first() {
+                assert!(best_e + 1e-12 >= prev_eimp);
+                prev_eimp = prev_eimp.max(best_e);
+            }
+        }
+
+        let summary = wl.line_payoff_summary();
+        let (best_id, best_lead, _, _, ref rungs) = summary[0];
+        let c2 = rungs.iter().find(|&&(k, _)| k == 2).unwrap().1;
+        let c3 = rungs.iter().find(|&&(k, _)| k == 3).unwrap().1;
+        let c4 = rungs.iter().find(|&&(k, _)| k == 4).unwrap().1;
+        assert!(c4 > 0, "must certify primary target k=4");
+        assert!(c3 > c4, "must certify strictly more layouts at undertrick rung k=3 than k=4");
+        assert!(c2 >= c3, "monotone ladder c2 >= c3");
+
+        // Verify zero-fusion of every secondary undertrick state in a fresh Solver.
+        let overlay = wl.line_hint_overlay(best_id).unwrap();
+        let mut verifier = Solver::new(SolveConfig {
+            tt_mb: 4,
+            max_nodes: Some(50_000),
+            use_quick_tricks: true,
+            use_dd_upper_bound: true,
+        });
+        verifier.clear_hint_tt();
+        verifier.apply_hint_overlay(overlay);
+        let root_eff = apply_root_lead(&root, &ctx, best_lead).unwrap();
+        for (k, states) in wl.line_rung_states(best_id).unwrap() {
+            for st in &states {
+                let probe = apply_root_lead(st, &ctx, best_lead).unwrap();
+                let (ok, _) = crate::exact_sd::can_make_union_strict_hints_with_hull(
+                    std::slice::from_ref(&probe),
+                    root_eff.valid_shapes,
+                    &ctx,
+                    k,
+                    &verifier,
+                    50_000,
+                );
+                assert!(
+                    ok,
+                    "undertrick rung k={k} state failed strict zero-fusion verification"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_payoff_zero_pct_contract_optimizes_undertricks() {
+        // 4-card NT, South on lead, primary target = 4 is 0% DD-makeable (opps hold ♥A),
+        // while leading ♠2/♠3 (finesse ♠Q) makes 3 tricks >= 50% (down 1 instead of down 2).
+        let north = parse_hand("AQ.K2..").unwrap();
+        let south = parse_hand("32.43..").unwrap();
+        let opp_cards = parse_hand("KJ54.AQJ5..").unwrap();
+        let prob = DealProblem {
+            north,
+            south,
+            opp_cards,
+            lead: Player::South,
+            trump: None,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+        let mut payoff = [0.0f64; 14];
+        payoff[2] = 3.0;
+        payoff[3] = 8.0;
+        for p in &mut payoff[4..] {
+            *p = 18.0;
+        }
+        let mut wl = WorklistSymbolicSuitPlay::new(&root, &ctx, 4, AnytimeSuitPlayConfig::default())
+            .with_payoff(payoff);
+        for _ in 0..40 {
+            if !wl.step() {
+                break;
+            }
+        }
+        let summary = wl.line_payoff_summary();
+        assert!(!summary.is_empty(), "0%-makeable contract must still spawn lines for undertricks");
+        let (best_id, best_lead, _, _, ref rungs) = summary[0];
+        let c4 = rungs.iter().find(|&&(k, _)| k == 4).unwrap().1;
+        let c3 = rungs.iter().find(|&&(k, _)| k == 3).unwrap().1;
+        assert_eq!(c4, 0);
+        assert!(c3 > 0, "must certify undertrick rung k=3 on 0%-makeable contract");
+        let overlay = wl.line_hint_overlay(best_id).unwrap();
+        let mut verifier = Solver::new(SolveConfig {
+            tt_mb: 4,
+            max_nodes: Some(50_000),
+            use_quick_tricks: true,
+            use_dd_upper_bound: true,
+        });
+        verifier.clear_hint_tt();
+        verifier.apply_hint_overlay(overlay);
+        let root_eff = apply_root_lead(&root, &ctx, best_lead).unwrap();
+        for (k, states) in wl.line_rung_states(best_id).unwrap() {
+            for st in &states {
+                let probe = apply_root_lead(st, &ctx, best_lead).unwrap();
+                let (ok, _) = crate::exact_sd::can_make_union_strict_hints_with_hull(
+                    std::slice::from_ref(&probe),
+                    root_eff.valid_shapes,
+                    &ctx,
+                    k,
+                    &verifier,
+                    50_000,
+                );
+                assert!(ok, "0%-contract undertrick rung k={k} failed zero-fusion verification");
+            }
+        }
     }

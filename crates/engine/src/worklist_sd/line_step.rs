@@ -1037,6 +1037,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             vc_pruned_moves: FastHashSet::default(),
             has_vc_unmergeable: false,
             core_synth_fail_budget: 0,
+            rung_states: Vec::new(),
+            rung_budgets: Vec::new(),
+            rung_exhausted: Vec::new(),
+            rung_sweeps: 0,
         };
         // Initialize exact per-shape disjoint partition of `U = root \ (C ∪ D)` (excluding known
         // `dead_shapes`) so residual steps operate on clean single-shape regions immediately!
@@ -1813,6 +1817,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     gen_st,
                 );
                 self.solver.drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
+                self.reconcile_line_rungs(idx, false);
                 self.lines[idx].subtract_from_pending(&self.root, self.ctx, &gen_st);
                 let (pe, pw) = explicit_pins_relative_to_root(&gen_st, &self.root, self.ctx);
                 let sib_b =
@@ -2002,7 +2007,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 false
             };
 
-            let union_res = if base_incompat {
+            let mut used_full_union = false;
+            let mut union_res = if base_incompat {
                 Some(false)
             } else if can_make_union_following_hints(
                 &trial_after,
@@ -2013,6 +2019,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             ) {
                 Some(true)
             } else {
+                used_full_union = true;
                 can_make_union(
                     &trial_after,
                     self.ctx,
@@ -2021,6 +2028,19 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     item.budget,
                 )
             };
+            if union_res == Some(true) && used_full_union && self.marginal_payoff.is_some() {
+                let mut test_combo = self.lines[idx].combo.clone();
+                insert_merged_state_into_combo(
+                    &self.root,
+                    self.ctx,
+                    self.total_layouts,
+                    &mut test_combo,
+                    r_st,
+                );
+                if self.preview_upgrade_rungs_monotonic(idx, &test_combo).is_none() {
+                    union_res = Some(false);
+                }
+            }
             self.solver.finish_hint_tx(pair_tx, union_res == Some(true));
 
             match union_res {
@@ -2044,6 +2064,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         gen_st,
                     );
                     self.solver.drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
+                    self.reconcile_line_rungs(idx, used_full_union);
                     self.lines[idx].subtract_from_pending(&self.root, self.ctx, &gen_st);
                     let (pe, pw) = explicit_pins_relative_to_root(&gen_st, &self.root, self.ctx);
                     let sib_b =
@@ -2367,6 +2388,13 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     // `Covered(B) ∪ Pending(B)` cannot be a subset of `Covered(A)`.
                     continue;
                 }
+                if self.marginal_payoff.is_some()
+                    && self.line_ub_payoff(&self.lines[b]) > self.line_lb_payoff(&self.lines[a])
+                {
+                    // Under multi-target payoff, `B` can only be pruned if its exact `UB_payoff`
+                    // cannot exceed `A`'s certified `LB_payoff`.
+                    continue;
+                }
                 // Exact branch-and-bound pruning for same-lead `(C, D, U)` conflict branches:
                 // if `B` is a conflict-excluded branch (`!B.forbidden.is_empty()`) sharing `A`'s
                 // opening lead and `UB(B) <= LB(A)`, `B` can never beat `A` on that opening lead
@@ -2380,6 +2408,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     dominated[b] = true;
                     self.strictly_pruned_count += 1;
                     break;
+                }
+                // Under multi-target payoff, distinct root leads may differ on secondary rungs
+                // even when `DD_live_T(B) ⊆ C_T(A)`, so only cross-lead prune in single-target mode.
+                if !same_lead && self.marginal_payoff.is_some() {
+                    continue;
                 }
                 let same_lead_tie_clone = same_lead
                     && self.lines[a].lb() == lb_b
