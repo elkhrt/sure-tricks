@@ -488,8 +488,6 @@ pub(crate) fn canonical_hull_qt_plan(
         }
     }
 
-    let total_rem = state.tricks_ns as usize + rem;
-    let _ = total_rem;
     build_qt_plan_rec(
         &state.ns_cards,
         li,
@@ -877,6 +875,8 @@ pub struct SolveResult {
 const HINT_TT_SIZE: usize = 262_144;
 const HINT_BUCKET_MASK: usize = HINT_TT_SIZE - 4;
 const HINT_TAG_MASK: u64 = !0xFF;
+const COARSE_HINT_SIZE: usize = 16_384;
+const COARSE_AMBIG: u8 = u8::MAX;
 
 /// A recorded public-strategy mutation: `(key, Some(card))` upsert or `(key, None)` deletion.
 pub(crate) type HintWrite = (u64, Option<Card>);
@@ -889,14 +889,17 @@ enum HintUndo {
 /// Lossless, order-invariant, transactional declarer strategy table keyed by `public_strategy_key`.
 ///
 /// Primary storage is a 4-way set-associative array (`slots`, `key_tag | (card.0 + 1)`, `0` = empty)
-/// backed by `overflow` when a 4-way bucket is full. Entries are never silently evicted, dirty slots
-/// are deduplicated via `dirty_bits` for O(|dirtied|) clearing, `is_empty()` is O(1) exact across
-/// rolled-back transactions, and `write_log` records deletion tombstones without fixed-size drops.
+/// backed by `overflow` when a 4-way bucket is full, plus a 16KB L1-resident `coarse` suggestion
+/// table indexed by the 14-bit `(tns, tew, lead, trick_len, ns_cards)` tag (used strictly for move
+/// ordering when a defender shifts `opp_rel_pack` or `played_e`/`played_w`; never restricts
+/// `follow_hints_only` or alters soundness).
 struct HintTable {
     slots: Vec<u64>,
     dirty_bits: Vec<u64>,
     dirty_slots: Vec<u32>,
     overflow: FastHashMap<u64, Card>,
+    coarse: Vec<u8>,
+    coarse_dirty: Vec<u16>,
     live_count: usize,
     write_log: Vec<HintWrite>,
     undo_log: Vec<HintUndo>,
@@ -910,10 +913,39 @@ impl HintTable {
             dirty_bits: vec![0u64; HINT_TT_SIZE / 64],
             dirty_slots: Vec::with_capacity(2048),
             overflow: FastHashMap::default(),
+            coarse: vec![0u8; COARSE_HINT_SIZE],
+            coarse_dirty: Vec::with_capacity(1024),
             live_count: 0,
             write_log: Vec::with_capacity(1024),
             undo_log: Vec::new(),
             tx_depth: 0,
+        }
+    }
+
+    /// Populates the 16KB L1 move-ordering-only `coarse` table strictly from certified loaded
+    /// hints (`!log_write`), commutatively marking colliding signatures `COARSE_AMBIG` so
+    /// iteration order over `FastHashMap` overlays can never affect move ordering or determinism,
+    /// and unverified single-shape exploratory probes never pollute move ordering.
+    #[inline]
+    fn record_coarse_certified(&mut self, key: u64, card: Card) {
+        let sig = ((key >> 50) & 0x3FFF) as usize;
+        let val = card.0 + 1;
+        let prev = self.coarse[sig];
+        if prev == 0 {
+            self.coarse_dirty.push(sig as u16);
+            self.coarse[sig] = val;
+        } else if prev != val && prev != COARSE_AMBIG {
+            self.coarse[sig] = COARSE_AMBIG;
+        }
+    }
+
+    #[inline]
+    fn probe_coarse(&self, key: u64) -> Option<Card> {
+        let v = self.coarse[((key >> 50) & 0x3FFF) as usize];
+        if v == 0 || v == COARSE_AMBIG {
+            None
+        } else {
+            Some(Card(v - 1))
         }
     }
 
@@ -948,6 +980,9 @@ impl HintTable {
 
     #[inline]
     fn put(&mut self, key: u64, card: Card, log_write: bool) {
+        if !log_write {
+            self.record_coarse_certified(key, card);
+        }
         let base = ((key >> 8) as usize) & HINT_BUCKET_MASK;
         let entry = key | ((card.0 as u64) + 1);
         let mut empty_slot: Option<usize> = None;
@@ -1175,6 +1210,14 @@ impl HintTable {
                 let slot = idx as usize;
                 self.slots[slot] = 0;
                 self.dirty_bits[slot >> 6] = 0;
+            }
+        }
+        if self.coarse_dirty.len() > COARSE_HINT_SIZE / 2 {
+            self.coarse.fill(0);
+            self.coarse_dirty.clear();
+        } else {
+            for sig in self.coarse_dirty.drain(..) {
+                self.coarse[sig as usize] = 0;
             }
         }
         self.overflow.clear();
@@ -1682,6 +1725,13 @@ impl Solver {
         self.hints.clear();
     }
 
+    /// Pure move-ordering suggestion from a sibling public history with identical
+    /// `(tricks_ns, tricks_ew, lead, trick_len, ns_cards)` (never used for `follow_hints_only`).
+    #[inline]
+    pub(crate) fn probe_coarse_hint_key(&self, key: u64) -> Option<Card> {
+        self.hints.probe_coarse(key)
+    }
+
     /// Replaces this solver's strategy hints with `overlay` (clearing prior hints in O(|dirtied|)).
     pub fn apply_hint_overlay(&mut self, overlay: &FastHashMap<u64, Card>) {
         self.hints.apply_overlay(overlay);
@@ -1691,9 +1741,8 @@ impl Solver {
     pub fn apply_hint_slice(&mut self, hints: &[(u64, Card)]) {
         self.hints.clear();
         for &(key, card) in hints {
-            self.write_hint_slot(key, card);
+            self.hints.put(key, card, false);
         }
-        self.hints.clear_write_log();
     }
 
     #[inline]
@@ -2129,7 +2178,11 @@ impl Solver {
                                 + (state.trick_len as usize))
                                 .min(51);
                             self.order_moves(state, ctx, rply, None, &mut moves);
-                            if let Some(h) = self.probe_strategy_hint(state, ctx.trump) {
+                            let rkey = public_strategy_key(state, ctx.trump);
+                            if let Some(h) = self
+                                .probe_strategy_hint_key(rkey)
+                                .or_else(|| self.probe_coarse_hint_key(rkey))
+                            {
                                 if let Some(pos) = moves.iter().position(|&c| c == h) {
                                     let hc = moves.remove(pos);
                                     moves.insert(0, hc);
@@ -2986,7 +3039,7 @@ impl Solver {
         };
 
         if tt_best.is_none() {
-            tt_best = decl_hint;
+            tt_best = decl_hint.or_else(|| decl_key.and_then(|k| self.probe_coarse_hint_key(k)));
         }
         if moves.len() > 1 {
             self.order_moves(state, ctx, ply, tt_best, &mut moves);

@@ -162,7 +162,30 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             let n_pins: u32 = pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum();
             let tier = if n_pins <= 2 { 0 } else { 2 };
             let w = count_layouts(st, self.ctx);
-            consider(tier, prev_b, w, pe, pw);
+            // If `bi`'s primary `1..=2`-pin core was only swept once at initial low budget and
+            // still leaves > 3× its covered weight uncovered (e.g. a deep 1-pin/2-pin whose initial
+            // sweep truncated on most shapes), deepen it once ahead of speculative queued 2-pins.
+            let mut active_boosted = false;
+            if tier == 0
+                && n_pins >= 1
+                && n_pins <= 2
+                && prev_b > 0
+                && prev_b <= base_floor
+                && w.saturating_mul(2) >= self.lines[bi].lb()
+            {
+                let live_sh = self.root.valid_shapes.and_not(self.dead_shapes);
+                let uncov = build_state_with_explicit_pins(&self.root, self.ctx, live_sh, &pe, &pw)
+                    .map_or(0, |full| {
+                        uncovered_weight_vs_combo(&self.root, self.ctx, &full, &self.lines[bi].combo)
+                    });
+                if uncov > w.saturating_mul(3) {
+                    consider(0, 1, uncov, pe, pw);
+                    active_boosted = true;
+                }
+            }
+            if !active_boosted {
+                consider(tier, prev_b, w, pe, pw);
+            }
             // Defender E<->W mirror: if a proven compact `1..=2`-pin family's exact mirror
             // `(pw, pe)` has never been swept on `bi`, queue it immediately (e.g. `♥J9(W) -> ♥J9(E)`
             // or singleton `♣J(E) -> ♣J(W)` across symmetric two-way breaks).
@@ -466,13 +489,19 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             if prev_b > base_floor.saturating_mul(pace_mult) {
                 return;
             }
-            let next_b = if prev_b <= 3 {
+            let real_prev = self.lines[bi].swept_pins.get(&(pe, pw)).copied().unwrap_or(0);
+            let eff_prev = if prev_b <= 3 && real_prev > 0 {
+                real_prev
+            } else {
+                prev_b
+            };
+            let next_b = if eff_prev <= 3 {
                 // Fresh unswept family (peer 1-pin, mirror, cross-suit conjunction, or queued
                 // 2-pin): harvest quickly at `base_floor` first, doubling smoothly (`800K -> 1.6M
                 // -> 3.2M -> ...`) on subsequent anytime re-sweeps.
                 base_floor
             } else {
-                prev_b
+                eff_prev
                     .max(base_floor)
                     .saturating_mul(2)
                     .min(u64::MAX / 2)
@@ -2477,6 +2506,29 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 self.enqueue_1pin_complement_fallbacks(idx, first_lead, pe, pw, budget);
             }
         }
+        // Same-suit adjacent-tenace promotion (strictly order-preserving rank-relabeling invariant):
+        // 1. Upward promotion: when a `1..=2`-pin `(pe, pw)` only merged on a tiny fraction of its
+        //    shapes (`merged_w * 8 < total_cand_weight`, e.g. pinning a lower card behind an N/S
+        //    tenace succeeded only when a higher opponent card dropped singleton), substitute each
+        //    pinned card with the next higher floating opponent class separated by an N/S card;
+        //    when DD-clean on the heaviest unmerged shape, sweep immediately on low-coverage lines
+        //    (`< 1/16`) or enqueue for priority promotion.
+        // 2. Downward disjunctive sibling: when a `2`-pin `x ∧ y` merges substantially, also check
+        //    replacing `x` or `y` by the next lower opponent class separated by an N/S card (with
+        //    `¬x`, exposing `(x ∨ x_dn) ∧ y` split-tenace lines).
+        if (swept_n_pins == 1 || swept_n_pins == 2) && merged_w > 0 {
+            self.promote_adjacent_tenace_pins(
+                idx,
+                first_lead,
+                pe,
+                pw,
+                swept_n_pins,
+                merged_w,
+                total_cand_weight,
+                pre_merge_lb,
+                budget,
+            );
+        }
         let is_root_1pin_spawn = self.lines[idx].steps_taken == 0
             && self.lines[idx].forbidden.is_empty()
             && !self.lines[idx].swept_pins.contains_key(&([0; 4], [0; 4]));
@@ -2902,6 +2954,229 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         if run_pivots {
             self.enqueue_1pin_factor_relaxations_and_pivots(idx, first_lead, pe, pw, budget);
         }
+    }
+
+    /// Strictly order-preserving rank-relabeling-invariant same-suit adjacent-tenace promotion
+    /// (upward when `(pe, pw)` succeeded only on short-drop shapes; downward disjunctive sibling
+    /// `(x ∨ x_dn) ∧ y` when a 2-pin `x ∧ y` merges substantially).
+    #[allow(clippy::too_many_arguments)]
+    fn promote_adjacent_tenace_pins(
+        &mut self,
+        idx: usize,
+        first_lead: Option<Card>,
+        pe: [u16; 4],
+        pw: [u16; 4],
+        swept_n_pins: u32,
+        merged_w: u128,
+        total_cand_weight: u128,
+        pre_merge_lb: u128,
+        budget: u64,
+    ) {
+        let try_up = merged_w.saturating_mul(8) < total_cand_weight;
+        let try_dn = swept_n_pins == 2 && merged_w.saturating_mul(4) >= pre_merge_lb.max(1);
+        if !try_up && !try_dn {
+            return;
+        }
+        let ns_union = [
+            self.root.ns_cards[0][0] | self.root.ns_cards[1][0],
+            self.root.ns_cards[0][1] | self.root.ns_cards[1][1],
+            self.root.ns_cards[0][2] | self.root.ns_cards[1][2],
+            self.root.ns_cards[0][3] | self.root.ns_cards[1][3],
+        ];
+        let live_shapes = self.root.valid_shapes.and_not(self.dead_shapes);
+        let dd_b = (budget / 12).max(60_000);
+        let mut eager_up: Option<([u16; 4], [u16; 4])> = None;
+        let mut eager_up_w = 0u128;
+
+        for s in 0..4 {
+            let fl_s = self.root.floating[s] & !(pe[s] | pw[s]);
+            if fl_s == 0 || ns_union[s] == 0 {
+                continue;
+            }
+            for is_e in [false, true] {
+                let mut m = if is_e { pe[s] } else { pw[s] };
+                while m != 0 {
+                    let r = 15 - m.leading_zeros() as u8;
+                    let b = 1u16 << r;
+                    m ^= b;
+
+                    // 1. Upward: lowest floating opponent card `r_up > r` across >= 1 N/S card.
+                    if try_up {
+                        let mut above = fl_s & !(((1u16 << r) << 1) - 1);
+                        let mut sub_b = 0u16;
+                        while above != 0 {
+                            let r_up = above.trailing_zeros() as u8;
+                            let bu = 1u16 << r_up;
+                            above ^= bu;
+                            let between = (bu - 1) & !((b << 1) - 1);
+                            if (ns_union[s] & between) != 0 {
+                                sub_b = bu;
+                                break;
+                            }
+                        }
+                        if sub_b != 0 {
+                            let (mut upe, mut upw) = (pe, pw);
+                            if is_e {
+                                upe[s] = (upe[s] & !b) | sub_b;
+                            } else {
+                                upw[s] = (upw[s] & !b) | sub_b;
+                            }
+                            if !self.lines[idx].swept_pins.contains_key(&(upe, upw)) {
+                                if let Some((uw, one_st)) =
+                                    self.heaviest_uncovered_pin_shape(idx, live_shapes, &upe, &upw)
+                                {
+                                    if self.pin_shape_all_dd_win(first_lead, &one_st, dd_b) {
+                                        let total_uw = build_state_with_explicit_pins(
+                                            &self.root,
+                                            self.ctx,
+                                            live_shapes,
+                                            &upe,
+                                            &upw,
+                                        )
+                                        .map_or(uw, |st2| {
+                                            uncovered_weight_vs_combo(
+                                                &self.root,
+                                                self.ctx,
+                                                &st2,
+                                                &self.lines[idx].combo,
+                                            )
+                                        });
+                                        if total_uw > 0 {
+                                            let e = self.lines[idx]
+                                                .queued_2pins
+                                                .entry((upe, upw))
+                                                .or_insert(0);
+                                            *e = (*e).max(total_uw);
+                                            if total_uw > eager_up_w {
+                                                eager_up_w = total_uw;
+                                                eager_up = Some((upe, upw));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Downward: highest floating opponent card `r_dn < r` across >= 1 N/S card,
+                    //    verified DD-clean on the disjoint cell `¬b ∧ b_dn`.
+                    if try_dn && r > 0 {
+                        let mut below = fl_s & ((1u16 << r) - 1);
+                        let mut dn_b = 0u16;
+                        while below != 0 {
+                            let r_dn = 15 - below.leading_zeros() as u8;
+                            let bd = 1u16 << r_dn;
+                            below ^= bd;
+                            let between = (b - 1) & !((bd << 1) - 1);
+                            if (ns_union[s] & between) != 0 {
+                                // Promote to the top of `r_dn`'s contiguous opponent run.
+                                dn_b = bd;
+                                break;
+                            }
+                        }
+                        if dn_b != 0 {
+                            let (mut dpe, mut dpw) = (pe, pw);
+                            let (mut tpe, mut tpw) = (pe, pw);
+                            if is_e {
+                                dpe[s] = (dpe[s] & !b) | dn_b;
+                                tpe[s] = (tpe[s] & !b) | dn_b;
+                                tpw[s] |= b;
+                            } else {
+                                dpw[s] = (dpw[s] & !b) | dn_b;
+                                tpw[s] = (tpw[s] & !b) | dn_b;
+                                tpe[s] |= b;
+                            }
+                            if !self.lines[idx].swept_pins.contains_key(&(dpe, dpw)) {
+                                if let Some((_, test_st)) =
+                                    self.heaviest_uncovered_pin_shape(idx, live_shapes, &tpe, &tpw)
+                                {
+                                    if self.pin_shape_all_dd_win(first_lead, &test_st, dd_b) {
+                                        let total_uw = build_state_with_explicit_pins(
+                                            &self.root,
+                                            self.ctx,
+                                            live_shapes,
+                                            &dpe,
+                                            &dpw,
+                                        )
+                                        .map_or(0, |st2| {
+                                            uncovered_weight_vs_combo(
+                                                &self.root,
+                                                self.ctx,
+                                                &st2,
+                                                &self.lines[idx].combo,
+                                            )
+                                        });
+                                        if total_uw > 0 {
+                                            let e = self.lines[idx]
+                                                .queued_2pins
+                                                .entry((dpe, dpw))
+                                                .or_insert(0);
+                                            *e = (*e).max(total_uw);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // When a fresh low-coverage line (`< 1/16`, `forbidden`-clean) bootstrapped on a short-drop
+        // pin (like `W:♠K ∧ W:♦J` on stiff `E:♦K`) and its direct upward promotion (`W:♠K ∧ W:♦K`)
+        // is 100% DD-clean on the heaviest shape, sweep it immediately so the primary core replaces
+        // or expands the sliver before the line loses priority!
+        if swept_n_pins == 2 {
+            if let Some((upe, upw)) = eager_up {
+                let cur_lb = self.lines[idx].lb();
+                if self.lines[idx].forbidden.is_empty()
+                    && cur_lb.saturating_mul(16) < self.total_layouts
+                    && eager_up_w > cur_lb.saturating_mul(4)
+                    && !self.lines[idx].swept_pins.contains_key(&(upe, upw))
+                {
+                    self.lines[idx].queued_2pins.remove(&(upe, upw));
+                    let next_b = budget
+                        .saturating_mul(2)
+                        .max(self.cfg.initial_leaf_budget.saturating_mul(2).max(800_000));
+                    self.sweep_pin_with_hints(idx, upe, upw, next_b, false, true, true);
+                }
+            }
+        }
+    }
+
+    fn heaviest_uncovered_pin_shape(
+        &self,
+        idx: usize,
+        live_shapes: ShapeSet,
+        pe: &[u16; 4],
+        pw: &[u16; 4],
+    ) -> Option<(u128, State)> {
+        live_shapes
+            .iter_ones()
+            .filter_map(|si| {
+                let mut one = ShapeSet::EMPTY;
+                one.set(si);
+                let st = build_state_with_explicit_pins(&self.root, self.ctx, one, pe, pw)?;
+                let uw = uncovered_weight_vs_combo(&self.root, self.ctx, &st, &self.lines[idx].combo);
+                (uw > 0).then_some((uw, st))
+            })
+            .max_by_key(|&(uw, _)| uw)
+    }
+
+    fn pin_shape_all_dd_win(&mut self, first_lead: Option<Card>, st: &State, dd_b: u64) -> bool {
+        let Some(after) = apply_root_lead(st, self.ctx, first_lead) else {
+            return false;
+        };
+        let sh = SharedState::from_state(&after, self.ctx);
+        let ws = extract_up_to_two_witnesses(&after, self.ctx);
+        !ws.is_empty()
+            && ws.iter().all(|&(ew, ww)| {
+                self.dd_concrete.reset_search_limits(Some(dd_b));
+                let (ok, _) = self
+                    .dd_concrete
+                    .can_make(&sh.to_dd_state(ew, ww), self.target);
+                !self.dd_concrete.aborted() && ok
+            })
     }
 
     /// For each contiguous-run-top explicit 1-pin factor `x` of a `>= 2`-pin state `(pe, pw)`,

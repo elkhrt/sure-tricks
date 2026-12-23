@@ -140,7 +140,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 };
                 let (_, b_sh, rb) = b_cands.swap_remove(pi);
                 let pair = compress_states_by_pins(&root_after, self.ctx, &[ra, rb]);
-                match can_make_union(&pair, self.ctx, self.target, &mut self.solver, fuse_b) {
+                let fuse_tx = self.solver.begin_hint_tx();
+                let fuse_res =
+                    can_make_union(&pair, self.ctx, self.target, &mut self.solver, fuse_b);
+                if fuse_res == Some(true) && self.solver.overwrote_hint_since(fuse_tx) {
+                    self.solver.retain_only_hint_writes_since(fuse_tx);
+                }
+                self.solver.finish_hint_tx(fuse_tx, fuse_res == Some(true));
+                match fuse_res {
                     Some(true) => {
                         // Save the freshly-warmed joint `[ra, rb]` hints into `ai`'s overlay so
                         // `sweep_pin_with_hints` does NOT overwrite them with stale pre-fusion hints!

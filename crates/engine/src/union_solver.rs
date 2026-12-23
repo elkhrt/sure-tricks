@@ -3019,8 +3019,12 @@ fn can_make_union_inner(
                 }
             }
         }
+        // Replace `hint_slice` loading with commutative overlay loading so `coarse` hints are
+        // 100% invariant to caller slice ordering as well.
+        let order_hint =
+            hint.or_else(|| decl_key.and_then(|k| solver.probe_coarse_hint_key(k)));
         if moves.len() > 1 {
-            solver.order_moves(&s0, ctx, ply, hint, &mut moves);
+            solver.order_moves(&s0, ctx, ply, order_hint, &mut moves);
             // Promote local per-ply declarer killers (discovered in sibling defender branches).
             let mut dst = 0usize;
             for &k_opt in &decl_killers[ply] {
