@@ -57,13 +57,24 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         pw: [u16; 4],
         sh_st: State,
         budget: u64,
+        extra_nodes: &mut u64,
     ) -> bool {
         if self.lines[idx].has_vc_unmergeable {
             return false;
         }
         let old_lb = self.lines[idx].lb();
         let sh_w = count_layouts(&sh_st, self.ctx);
-        if sh_w <= old_lb {
+        let new_npins = count_pins(&pe, &pw);
+        let family_generalize = sh_w <= old_lb
+            && new_npins <= 1
+            && self.lines[idx].forbidden.is_empty()
+            && old_lb.saturating_mul(10) < self.total_layouts
+            && sh_w.saturating_mul(4) >= old_lb
+            && self.lines[idx].combo.states.iter().all(|s| {
+                let (spe, spw) = explicit_pins_relative_to_root(s, &self.root, self.ctx);
+                count_pins(&spe, &spw) > new_npins
+            });
+        if sh_w <= old_lb && !family_generalize {
             return false;
         }
         if !self.lines[idx].forbidden.is_empty() {
@@ -85,12 +96,109 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let probe_b = budget.max(350_000);
         self.solver.reset_search_limits(Some(probe_b));
         let (ok, _) = self.solver.can_make(&probe, self.ctx, self.target);
+        *extra_nodes = extra_nodes.saturating_add(self.solver.nodes());
         if self.solver.aborted() || !ok {
             self.solver.finish_hint_tx(solo_tx, false);
             self.lines[idx].hint_overlay = saved_overlay;
             self.solver
                 .apply_hint_overlay(&self.lines[idx].hint_overlay);
             return false;
+        }
+        let mut commit_st = sh_st;
+        if family_generalize {
+            // Fast hint-guided multi-shape harvest across `(pe, pw)`: when a line bootstrapped on
+            // a narrow `>= 2`-pin sliver (`old_lb` > single shape `sh_w`) and a strictly more
+            // general `0/1`-pin family `(pe, pw)` solves cleanly on `sh_st`, harvest compatible
+            // sibling shapes under `sh_st`'s clean strategy and certify the combined single `State`
+            // directly so the entire `0/1`-pin core supersedes the sliver in one pass.
+            let mut cert_sh = sh_st.valid_shapes;
+            let mut cert_w = sh_w;
+            let live_sh = self.root.valid_shapes.and_not(self.dead_shapes);
+            let mut sibs: Vec<(u128, usize, State)> = Vec::new();
+            let mut max_w = sh_w;
+            for si in live_sh.iter_ones() {
+                if cert_sh.contains(si) {
+                    continue;
+                }
+                let mut one = ShapeSet::EMPTY;
+                one.set(si);
+                let Some(sst) = build_state_with_explicit_pins(&self.root, self.ctx, one, &pe, &pw)
+                else {
+                    continue;
+                };
+                let Some(sp) = apply_root_lead(&sst, self.ctx, first_lead) else {
+                    continue;
+                };
+                if self.has_cached_dd_loss(first_lead, si, &sp) {
+                    continue;
+                }
+                let sw = count_layouts(&sst, self.ctx);
+                if sw > 0 {
+                    max_w = max_w.saturating_add(sw);
+                    sibs.push((sw, si, sp));
+                }
+            }
+            if max_w > old_lb {
+                sibs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let follow_b = (probe_b / 12).max(25_000);
+                let fail_cap = probe_b.saturating_mul(3) / 2;
+                let mut fail_nodes = 0u64;
+                let mut ordered_hits: Vec<(u128, usize)> = Vec::new();
+                for (sw, si, sp) in sibs {
+                    if fail_nodes >= fail_cap {
+                        break;
+                    }
+                    let htx = self.solver.begin_hint_tx();
+                    self.solver.reset_search_limits(Some(follow_b));
+                    let hok = self
+                        .solver
+                        .can_make_following_hints(&sp, self.ctx, self.target);
+                    let hused = self.solver.nodes();
+                    self.solver.finish_hint_tx(htx, hok);
+                    if hok {
+                        cert_sh.set(si);
+                        cert_w = cert_w.saturating_add(sw);
+                        ordered_hits.push((sw, si));
+                    } else {
+                        fail_nodes = fail_nodes.saturating_add(hused);
+                        *extra_nodes = extra_nodes.saturating_add(hused / 2);
+                    }
+                }
+                // Certify the single combined `State` (falling back to the minimal `> old_lb`
+                // heaviest-first prefix if a tail shape's empty-slot fill conflicted).
+                let certify = |shapes: ShapeSet, this: &mut Self| -> Option<State> {
+                    let cst =
+                        build_state_with_explicit_pins(&this.root, this.ctx, shapes, &pe, &pw)?;
+                    let ca = apply_root_lead(&cst, this.ctx, first_lead)?;
+                    let ctx_tx = this.solver.begin_hint_tx();
+                    this.solver.reset_search_limits(Some(probe_b));
+                    let cok = this
+                        .solver
+                        .can_make_following_hints(&ca, this.ctx, this.target);
+                    this.solver.finish_hint_tx(ctx_tx, cok);
+                    cok.then_some(cst)
+                };
+                if cert_w > old_lb {
+                    if let Some(cst) = certify(cert_sh, self) {
+                        commit_st = cst;
+                    } else {
+                        let mut pref_sh = sh_st.valid_shapes;
+                        let mut pref_w = sh_w;
+                        for (sw, si) in ordered_hits {
+                            pref_sh.set(si);
+                            pref_w = pref_w.saturating_add(sw);
+                            if pref_w > old_lb {
+                                break;
+                            }
+                        }
+                        if pref_w > old_lb {
+                            if let Some(cst) = certify(pref_sh, self) {
+                                commit_st = cst;
+                            }
+                        }
+                    }
+                }
+            }
         }
         let mut new_combo = SingleDummyCombination {
             layouts: 0,
@@ -104,7 +212,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             self.ctx,
             self.total_layouts,
             &mut new_combo,
-            sh_st,
+            commit_st,
         );
         if new_combo.layouts <= old_lb {
             self.solver.finish_hint_tx(solo_tx, false);
@@ -128,12 +236,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         self.commit_upgraded_line_combo(
             idx,
             new_combo,
-            std::slice::from_ref(&sh_st),
+            std::slice::from_ref(&commit_st),
             returned,
             probe_b,
             old_ub,
-            Some((pe, pw)),
+            (!family_generalize).then_some((pe, pw)),
         );
+        if family_generalize && new_npins == 1 {
+            self.enqueue_1pin_complement_fallbacks(idx, first_lead, pe, pw, probe_b);
+        }
         true
     }
 
@@ -288,16 +399,21 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             return false;
         }
         let mut seed_pair_sh = pair[0].valid_shapes;
+        let old_states = self.lines[idx].combo.states.clone();
+        let old_lb = self.lines[idx].lb();
+        // Allow single-family chunked core synthesis even when `combo` still carries minor
+        // residual/bootstrap parasite states (`<= 1/4` of `old_lb`, e.g. a narrow multi-pin seed
+        // before a dominant 1-pin merged): any dropped parasite returns cleanly to `pending_live`
+        // with exact `UB` preservation, and commit requires strict `new_combo.layouts > old_lb`.
+        let same_fam_w: u128 = old_states
+            .iter()
+            .filter(|s| explicit_pins_relative_to_root(s, &self.root, self.ctx) == (pe, pw))
+            .map(|s| count_layouts(s, self.ctx))
+            .sum();
         let can_chunk_core = same_fam
             && r_npins <= 1
             && !self.lines[idx].has_vc_unmergeable
-            && self.lines[idx]
-                .combo
-                .states
-                .iter()
-                .all(|s| explicit_pins_relative_to_root(s, &self.root, self.ctx) == (pe, pw));
-        let old_states = self.lines[idx].combo.states.clone();
-        let old_lb = self.lines[idx].lb();
+            && same_fam_w.saturating_mul(4) >= old_lb.saturating_mul(3);
         // Capture the true pre-upgrade UB: when called from Case B (`sweep_after == true`), `r_st`
         // was already popped from `pending_live` (decrementing `pending_layouts` by `r_w`).
         let old_ub = self.lines[idx]

@@ -2864,8 +2864,18 @@ impl Solver {
                 let pt_ruffs = !is_trump
                     && pt == 0
                     && trump_idx.is_some_and(|ti| state.ns_cards[1 - li][ti] != 0);
+                let hd = state.ns_cards[li][s];
                 if (opp_s == 0 || c.bit() > opp_s) && !pt_ruffs {
-                    1_500 + rr * 10
+                    // Defer cashing a non-trump master directly out of a same-hand tenace (e.g.
+                    // `A` from `AQ` while `K` is still held by opponents) behind clean cashers
+                    // and trump extraction, keeping all master winners above non-master leads.
+                    let breaks_own_tenace =
+                        !is_trump && opp_s != 0 && ((hd | pt) ^ c.bit()) < opp_s && {
+                            let opp_rest = opp_s ^ (1u16 << (15 - opp_s.leading_zeros() as u8));
+                            (hd ^ c.bit()) > opp_rest
+                        };
+                    let base = if breaks_own_tenace { 1_440 } else { 1_580 };
+                    base + rr * 10
                 } else if pt != 0 && (opp_s == 0 || pt > opp_s) && pt > c.bit() {
                     // Low card crossing to partner's immediate master winner.
                     1_400 - rr * 10

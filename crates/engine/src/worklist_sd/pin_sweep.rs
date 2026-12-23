@@ -1518,16 +1518,20 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             let min_charge = (per_probe_b / rej_div).max(20_000);
                             let charge = warm_nodes.clamp(min_charge, per_probe_b);
                             spent = spent.saturating_add(charge);
-                            if swept_n_pins <= 1
-                                && !self.lines[idx].has_vc_unmergeable
-                                && uncov_r > self.lines[idx].lb()
-                            {
+                            if swept_n_pins <= 1 && !self.lines[idx].has_vc_unmergeable {
+                                let mut sup_nodes = 0u64;
                                 if self.try_supersede_tiny_combo(
-                                    idx, first_lead, pe, pw, sh_st, per_probe_b,
+                                    idx,
+                                    first_lead,
+                                    pe,
+                                    pw,
+                                    sh_st,
+                                    per_probe_b,
+                                    &mut sup_nodes,
                                 ) {
                                     return;
                                 }
-                                spent = spent.saturating_add(self.solver.nodes() / 2);
+                                spent = spent.saturating_add(sup_nodes / 2);
                             }
                             if compat_with_core0 && uncov_r > core0_upgrade_w {
                                 core0_upgrade_seed = Some(sh_st);
@@ -1561,16 +1565,20 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                     failed_len_mask[s] |= 1u16 << sh[s];
                                 }
                             }
-                            if swept_n_pins <= 1
-                                && !self.lines[idx].has_vc_unmergeable
-                                && uncov_r > self.lines[idx].lb()
-                            {
+                            if swept_n_pins <= 1 && !self.lines[idx].has_vc_unmergeable {
+                                let mut sup_nodes = 0u64;
                                 if self.try_supersede_tiny_combo(
-                                    idx, first_lead, pe, pw, sh_st, per_probe_b,
+                                    idx,
+                                    first_lead,
+                                    pe,
+                                    pw,
+                                    sh_st,
+                                    per_probe_b,
+                                    &mut sup_nodes,
                                 ) {
                                     return;
                                 }
-                                spent = spent.saturating_add(self.solver.nodes() / 2);
+                                spent = spent.saturating_add(sup_nodes / 2);
                             }
                             if compat_with_core0
                                 && swept_n_pins <= 1
@@ -2941,7 +2949,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
     /// heaviest uncovered live shape (~0.5ms concrete DD) to discover disjunctive fallback chances
     /// when `x` is offside (second-level double-finesse cards, alternative suit finesses, and
     /// `¬x ∧ y` fallback conjunctions), promoting clean standalone 1-pins `y` at top priority.
-    fn enqueue_1pin_complement_fallbacks(
+    pub(super) fn enqueue_1pin_complement_fallbacks(
         &mut self,
         idx: usize,
         first_lead: Option<Card>,
