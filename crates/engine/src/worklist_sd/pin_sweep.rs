@@ -465,8 +465,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 3
             } else if q_np <= 1 {
                 0
-            } else {
+            } else if q_np == 2 {
                 1
+            } else {
+                2
             };
             consider(0, q_pb, w2, pe2, pw2);
         }
@@ -516,11 +518,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     .saturating_mul(2)
                     .min(u64::MAX / 2)
             };
+            let is_dom_mirror_1pin = count_pins(&pe, &pw) == 1
+                && pe != pw
+                && self.lines[bi].combo.states.iter().any(|s| {
+                    count_layouts(s, self.ctx).saturating_mul(2) > self.lines[bi].lb()
+                        && explicit_pins_relative_to_root(s, &self.root, self.ctx) == (pw, pe)
+                });
             let allow_resweep_spawn = (was_queued_2pin
                 && cand_w.saturating_mul(4) >= self.lines[bi].lb().max(1))
                 || (count_pins(&pe, &pw) == 1
                     && self.lines[bi].forbidden.is_empty()
-                    && self.lines[bi].combo.states.len() == 1
+                    && (self.lines[bi].combo.states.len() == 1 || is_dom_mirror_1pin)
                     && cand_w.saturating_mul(4) >= self.lines[bi].lb().max(1))
                 || {
                     // When an unforbidden low-coverage line (`< 1/16`) already set
@@ -1675,13 +1683,33 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                     return;
                                 }
                                 spent = spent.saturating_add(sup_nodes / 2);
-                            } else if allow_spawn
+                            }
+                            if allow_spawn
                                 && incompat_seed.is_none()
                                 && total_fails == 1
-                                && swept_n_pins == 2
-                                && self.lines[idx].has_vc_unmergeable
                                 && self.lines[idx].forbidden.is_empty()
-                                && self.lines[idx].lb().saturating_mul(16) < self.total_layouts
+                                && ((swept_n_pins == 1
+                                    && pe != pw
+                                    && uncov_r > win_weight
+                                    && self.lines[idx].combo.states.iter().any(|s| {
+                                        count_layouts(s, self.ctx).saturating_mul(2)
+                                            > self.lines[idx].lb()
+                                            && explicit_pins_relative_to_root(
+                                                s, &self.root, self.ctx,
+                                            ) == (pw, pe)
+                                    }))
+                                    || (swept_n_pins == 2
+                                        && self.lines[idx].has_vc_unmergeable
+                                        && self.lines[idx].lb().saturating_mul(16)
+                                            < self.total_layouts))
+                                && !self.lines.iter().any(|ol| {
+                                    ol.root_lead == first_lead
+                                        && ol.combo.states.iter().any(|ost| {
+                                            explicit_pins_relative_to_root(
+                                                ost, &self.root, self.ctx,
+                                            ) == (pe, pw)
+                                        })
+                                })
                             {
                                 let seed_tx = self.solver.begin_hint_tx();
                                 self.solver.reset_search_limits(Some(per_probe_b));
@@ -2582,6 +2610,18 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             })
         {
             self.enqueue_1pin_factor_relaxations_and_pivots(idx, first_lead, pe, pw, budget);
+        }
+        // Shannon decision-list cofactor fallback (`A ∪ B = A ⊔ (B ∧ ¬(A \ B))`): whenever a
+        // `1..=2`-pin sweep `B = (pe, pw)` proved substantial Phase A winners (`> 2 * merged_w`)
+        // that failed to merge over a shape-overlapping active `1..=2`-pin `A` (differing in a
+        // single unpinned card `x ∈ A \ B`), enqueue the strictly disjoint `2..=3`-pin cofactor
+        // `B ∧ ¬x` (e.g. `W:♥Q ⊔ (E:♥Q ∧ E:♠Q) ⊔ (E:♥Q ∧ W:♠Q ∧ E:♦A)`): pinning `¬x` halves
+        // search depth and splits public histories immediately when `¬x` shows up.
+        if (swept_n_pins == 1 || swept_n_pins == 2)
+            && win_weight > merged_w.saturating_mul(2)
+            && win_weight.saturating_sub(merged_w).saturating_mul(32) >= pre_merge_lb.max(1)
+        {
+            self.enqueue_shannon_fallback_cofactors(idx, pe, pw, pre_merge_lb);
         }
         // Whenever a 1-pin `x` merges substantial new weight (`>= pre_lb / 64`), bump its recorded
         // `swept_pins` version slightly above any stale cross-suit conjunction `A ∧ B`, and probe
@@ -4122,6 +4162,68 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             if w2 > 0 {
                 let e = self.lines[idx].queued_2pins.entry((dpe, dpw)).or_insert(0);
                 *e = (*e).max(w2);
+            }
+        }
+    }
+
+    /// Enqueues strictly disjoint Shannon cofactors `B ∧ ¬(A \ B)` (`2..=3` pins) when a
+    /// `1..=2`-pin sweep `B = (pe, pw)` overlapped an active `1..=2`-pin `A` with `|A \ B| == 1`.
+    fn enqueue_shannon_fallback_cofactors(
+        &mut self,
+        idx: usize,
+        pe: [u16; 4],
+        pw: [u16; 4],
+        pre_merge_lb: u128,
+    ) {
+        let mut cofactors: Vec<([u16; 4], [u16; 4])> = Vec::new();
+        for st in &self.lines[idx].combo.states {
+            if count_layouts(st, self.ctx).saturating_mul(8) < pre_merge_lb.max(1) {
+                continue;
+            }
+            let (ape, apw) = explicit_pins_relative_to_root(st, &self.root, self.ctx);
+            let anp = count_pins(&ape, &apw);
+            if anp == 0 || anp > 2 {
+                continue;
+            }
+            let de = [
+                ape[0] & !pe[0],
+                ape[1] & !pe[1],
+                ape[2] & !pe[2],
+                ape[3] & !pe[3],
+            ];
+            let dw = [
+                apw[0] & !pw[0],
+                apw[1] & !pw[1],
+                apw[2] & !pw[2],
+                apw[3] & !pw[3],
+            ];
+            if count_pins(&de, &dw) != 1
+                || (0..4).any(|s| ((pe[s] | pw[s]) & (de[s] | dw[s])) != 0)
+            {
+                continue;
+            }
+            let cfe = [pe[0] | dw[0], pe[1] | dw[1], pe[2] | dw[2], pe[3] | dw[3]];
+            let cfw = [pw[0] | de[0], pw[1] | de[1], pw[2] | de[2], pw[3] | de[3]];
+            let cnp = count_pins(&cfe, &cfw);
+            if cnp <= 3
+                && !self.lines[idx].swept_pins.contains_key(&(cfe, cfw))
+                && !cofactors.contains(&(cfe, cfw))
+            {
+                cofactors.push((cfe, cfw));
+            }
+        }
+        if cofactors.is_empty() {
+            return;
+        }
+        let live_shapes = self.root.valid_shapes.and_not(self.dead_shapes);
+        for (cfe, cfw) in cofactors {
+            let uw = build_state_with_explicit_pins(&self.root, self.ctx, live_shapes, &cfe, &cfw)
+                .map_or(0, |cst| {
+                    uncovered_weight_vs_combo(&self.root, self.ctx, &cst, &self.lines[idx].combo)
+                });
+            if uw.saturating_mul(16) >= pre_merge_lb.max(1) {
+                let e = self.lines[idx].queued_2pins.entry((cfe, cfw)).or_insert(0);
+                *e = (*e).max(uw);
             }
         }
     }

@@ -588,11 +588,13 @@ mod pub_stop {
 
     #[inline]
     fn top_r(m: SuitMask) -> u8 {
+        debug_assert!(m != 0 && (m & !0x1FFF) == 0);
         15 - m.leading_zeros() as u8
     }
 
     #[inline]
     fn low_r(m: SuitMask) -> u8 {
+        debug_assert!(m != 0 && (m & !0x1FFF) == 0);
         m.trailing_zeros() as u8
     }
 
@@ -664,7 +666,11 @@ mod pub_stop {
             }
         }
         let ti = tr_idx.unwrap_or(0);
-        Card::new(Suit::from_usize(ti), low_r(ns[p][ti]))
+        if ns[p][ti] != 0 {
+            Card::new(Suit::from_usize(ti), low_r(ns[p][ti]))
+        } else {
+            Card(0)
+        }
     }
 
     /// Deterministic declarer lead (`tl == 0`) for `li`.
@@ -1110,6 +1116,9 @@ mod pub_stop {
             }
             // Deduct `extra_pi_disc` strictly-beaten non-trump discards from `pre_r[pi]`.
             for _ in 0..extra_pi_disc {
+                if pre_r[pi] == [0; 4] {
+                    return false;
+                }
                 let dc = pick_idle_discard(pi, &pre_r, &pre_opp, tr_idx);
                 let ds = dc.suit_idx();
                 let other = pre_o[li][ds] | pre_opp[ds];
@@ -1154,6 +1163,10 @@ mod pub_stop {
                         } else {
                             if tmp_o[pi][s] != 0 {
                                 tmp_o[pi][s] &= tmp_o[pi][s] - 1;
+                            }
+                            if tmp_r[pi] == [0; 4] {
+                                ok_lw = false;
+                                break;
                             }
                             let dc = pick_idle_discard(pi, &tmp_r, &pre_opp, tr_idx);
                             let ds = dc.suit_idx();
@@ -1418,6 +1431,9 @@ mod pub_stop {
             |r: &mut [[SuitMask; 4]; 2], o: &[[SuitMask; 4]; 2], p: usize, cnt: u8| -> bool {
                 let q = 1 - p;
                 for _ in 0..cnt {
+                    if r[p] == [0; 4] {
+                        return false;
+                    }
                     // Since a defender could discard from a short opp suit, require `p` to hold a
                     // strictly-beaten non-trump card in a suit whose `opp[ds]` cannot be exhausted
                     // (or is already beaten by `o[q][ds]`), and deduct conservatively from EVERY

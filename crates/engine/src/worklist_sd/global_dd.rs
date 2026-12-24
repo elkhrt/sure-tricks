@@ -339,10 +339,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         let bit = 1u16 << r;
                         m ^= bit;
                         let in_e = (w_ew[s] & bit) != 0;
-                        cand_cards.push((r, s, bit, in_e));
+                        cand_cards.push((state.higher_live_count(s, r), s, bit, in_e));
                     }
                 }
-                cand_cards.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                cand_cards.sort_unstable_by_key(|c| (c.0, c.1));
                 for &(_, s, bit, in_e) in &cand_cards {
                     let Some((e2, w2)) =
                         swap_floating_card(w_ew, w_ww, state.floating[s], s, bit, in_e)
@@ -1188,7 +1188,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 suit_active[rl.suit_idx()] = true;
             }
         }
-        let mut chosen: Option<(Card, (bool, bool, u64))> = None;
+        let mut chosen: Option<(Card, (bool, u64, bool))> = None;
         for c in root_plays {
             let c = self.root.canonicalize_touching_card(c);
             if self.is_root_lead_active_or_retired(c) {
@@ -1196,14 +1196,15 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             }
             let deprio = self.preferred_lower_mid_trick_root_play(c).is_some();
             let prev = self.unspawned_lead_budgets.get(&c).copied().unwrap_or(0);
-            // Explore unrepresented suits before secondary cards of an already-active suit on the
-            // initial pass (`prev == 0`), while preserving round-robin budget escalation thereafter.
-            let key = (deprio, prev == 0 && suit_active[c.suit_idx()], prev);
+            // Explore unrepresented suits before secondary cards of an already-active suit within
+            // each budget tier (`prev`), so every unprobed primary card (`prev == 0`) gets a pass
+            // before dead unrepresented suits escalate (`300K -> 600K -> 1.2M -> ...`).
+            let key = (deprio, prev, suit_active[c.suit_idx()]);
             if chosen.is_none_or(|(_, best_k)| key < best_k) {
                 chosen = Some((c, key));
             }
         }
-        let Some((lead, (_, _, prev_b))) = chosen else {
+        let Some((lead, (_, prev_b, _))) = chosen else {
             return false;
         };
         let base_b = self.cfg.initial_leaf_budget.max(300_000);
@@ -1322,6 +1323,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
 
         let max_depth = 3usize.saturating_add(sat_usize(budget / 500_000));
         for depth in 0..=max_depth {
+            let mut sd_refuted_dd_taut = false;
             if cur_loss.is_none() {
                 if let Some(after) = cur_st.apply_move(self.ctx, lead) {
                     self.solver.clear_hint_tt();
@@ -1332,14 +1334,28 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         self.spawn_line(gen, vec![lead]);
                         return true;
                     }
+                    sd_refuted_dd_taut = !self.solver.aborted() && !ok;
                 }
             }
             if depth == max_depth {
                 break;
             }
-            let Some((win_c, _, _)) =
-                self.split_region_causal(&cur_st, Some(lead), &cur_wins, cur_loss)
-            else {
+            let split = self.split_region_causal(&cur_st, Some(lead), &cur_wins, cur_loss);
+            // When `cur_st` is DD-tautological (`cur_loss == None`, zero DD-causal flips) yet
+            // unpinned SD was definitely refuted (e.g. a high-ruff or two-way finesse root play
+            // whose 1-card locate is invisible to concrete DD), probe each suit's top floating
+            // stopper candidate on both sides before falling back to blind structural splitting.
+            if sd_refuted_dd_taut
+                && !split.as_ref().is_some_and(|s| s.2)
+                && cur_st.valid_shapes.iter_ones().count() == 1
+            {
+                if let Some(pin_seed) = self.find_dd_taut_1pin_seed(&cur_st, lead, budget) {
+                    let gen = self.unpin_seed(pin_seed, Some(lead), budget.min(300_000));
+                    self.spawn_line(gen, vec![lead]);
+                    return true;
+                }
+            }
+            let Some((win_c, _, _)) = split else {
                 break;
             };
             let Some(wc_after) = win_c.apply_move(self.ctx, lead) else {
@@ -1354,6 +1370,51 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             cur_loss = loss;
         }
         false
+    }
+
+    /// Probes single-card pins of each suit's top floating stopper candidate (`W` and `E`) on a
+    /// DD-tautological, SD-refuted 1-shape state `cur_st` for `lead` (strictly rank-relabeling
+    /// invariant). Returns the first 1-pin refinement that is exact-SD makeable.
+    fn find_dd_taut_1pin_seed(&mut self, cur_st: &State, lead: Card, budget: u64) -> Option<State> {
+        let one_sh = cur_st.valid_shapes;
+        let (base_pe, base_pw) = explicit_pins_relative_to_root(cur_st, &self.root, self.ctx);
+        let probe_b = (budget / 2).max(150_000);
+        for s in 0..4 {
+            let cm = cur_st.floating_stopper_candidates(s);
+            if cm == 0 {
+                continue;
+            }
+            let bit = 1u16 << (15 - cm.leading_zeros() as u8);
+            for is_e in [false, true] {
+                let (mut pe, mut pw) = (base_pe, base_pw);
+                if is_e {
+                    pe[s] |= bit;
+                } else {
+                    pw[s] |= bit;
+                }
+                let Some(pst) =
+                    build_state_with_explicit_pins(&self.root, self.ctx, one_sh, &pe, &pw)
+                else {
+                    continue;
+                };
+                let Some(pa) = pst.apply_move(self.ctx, lead) else {
+                    continue;
+                };
+                let xsv = self.xor_solver.get_or_insert_with(|| {
+                    Box::new(Solver::new(SolveConfig {
+                        tt_mb: 2,
+                        ..SolveConfig::default()
+                    }))
+                });
+                xsv.clear_hint_tt();
+                xsv.reset_search_limits(Some(probe_b));
+                let (ok, _) = xsv.can_make(&pa, self.ctx, self.target);
+                if !xsv.aborted() && ok {
+                    return Some(pst);
+                }
+            }
+        }
+        None
     }
 
     pub(super) fn sample_lead_witnesses(

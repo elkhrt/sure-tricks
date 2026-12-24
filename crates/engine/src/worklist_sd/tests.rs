@@ -2167,3 +2167,87 @@
         );
         assert!(t3.elapsed() < Duration::from_millis(250));
     }
+
+    #[test]
+    fn club_trump_empty_hand_and_profile_bounds_never_oob() {
+        // Exercises `pub_stop` cash-out verification (including `tr_idx = Some(3)` Clubs when a
+        // hand's non-trump/trump reservation masks drain to `[0; 4]` under multiple defender
+        // discards) across all five strains.
+        for trump in [
+            Some(Suit::Clubs),
+            Some(Suit::Diamonds),
+            Some(Suit::Hearts),
+            Some(Suit::Spades),
+            None,
+        ] {
+            let n = crate::parse_hand("AKQ.32.32.AKQJT9").unwrap();
+            let s = crate::parse_hand("543.AK654.AK654.").unwrap();
+            let mut o = [0u16; 4];
+            for i in 0..4 {
+                o[i] = 0x1FFF & !(n[i] | s[i]);
+            }
+            let (ctx, r0) = RootContext::build(&DealProblem {
+                north: n,
+                south: s,
+                opp_cards: o,
+                trump,
+                lead: Player::North,
+                pinned_east: [0; 4],
+                pinned_west: [0; 4],
+                allowed_east_shapes: None,
+            })
+            .unwrap();
+            // Specifically stress `stop_r` + `drop_strict_idle` + `verify_bounded_cash_no_trump`
+            // on a club-void partner hand where `r[p]` drains to `[0; 4]`.
+            let (lb, ub) = crate::certify_following_hints_profile_bounds(
+                &r0,
+                &ctx,
+                &[],
+                1,
+                13,
+                std::time::Instant::now() + std::time::Duration::from_millis(80),
+            );
+            for k in 1..=13usize {
+                assert_eq!(lb[k].and_not(ub[k]), ShapeSet::EMPTY);
+                if k > 1 {
+                    assert_eq!(lb[k].and_not(lb[k - 1]), ShapeSet::EMPTY);
+                    assert_eq!(ub[k].and_not(ub[k - 1]), ShapeSet::EMPTY);
+                }
+            }
+            // Small exact 5-card club-trump deal where South holds zero clubs and only top cards
+            // (so `r[1]` after reserving top winners is `[0; 4]` while North pulls/runs winners).
+            let (ctx2, rs) = RootContext::build(&DealProblem {
+                north: [0b1_1000, 0, 0, 0b1_1100],
+                south: [0, 0b1_1000, 0b1_1100, 0],
+                opp_cards: [0b0_0111, 0b0_0111, 0b0_0011, 0b0_0011],
+                trump,
+                lead: Player::West,
+                pinned_east: [0; 4],
+                pinned_west: [0; 4],
+                allowed_east_shapes: None,
+            })
+            .unwrap();
+            let (lb2, ub2) = crate::certify_following_hints_profile_bounds(
+                &rs,
+                &ctx2,
+                &[],
+                1,
+                5,
+                std::time::Instant::now() + std::time::Duration::from_millis(80),
+            );
+            for k in 1..=5usize {
+                assert_eq!(lb2[k].and_not(ub2[k]), ShapeSet::EMPTY);
+                for si in lb2[k].iter_ones() {
+                    let mut one = rs;
+                    one.valid_shapes = ShapeSet::EMPTY;
+                    one.valid_shapes.set(si);
+                    one.propagate_forced_pins(&ctx2);
+                    let mut sv = Solver::new(SolveConfig::default());
+                    assert!(
+                        sv.can_make(&one, &ctx2, k as u8).0,
+                        "unsound lb[{k}] on strain {trump:?} shape {si}"
+                    );
+                }
+            }
+        }
+    }

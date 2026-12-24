@@ -621,8 +621,9 @@ pub(crate) fn generalize_merged_state(
             pinned.push((s, r, false));
         }
     }
-    // Try dropping lowest-rank cards first so spot/intermediate cards drop before key honors!
-    pinned.sort_unstable_by_key(|&(_, r, _)| r);
+    // Try dropping deepest-in-suit cards first (strictly rank-relabeling invariant across suits)
+    // so spot/intermediate cards peel before top suit stoppers.
+    pinned.sort_unstable_by_key(|&(s, r, _)| (std::cmp::Reverse(root.higher_live_count(s, r)), s));
 
     let l_base: Vec<State> = combo
         .states
