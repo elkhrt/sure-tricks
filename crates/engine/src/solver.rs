@@ -1724,6 +1724,19 @@ impl Solver {
         self.deadline = deadline;
     }
 
+    #[inline]
+    pub(crate) fn deadline_reached(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.deadline
+                .is_some_and(|dl| std::time::Instant::now() >= dl)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn clear_tt_only(&mut self) {
@@ -2101,7 +2114,9 @@ impl Solver {
                         }
                         return (true, None, [13; 4], false);
                     }
-                    if self.config.max_nodes.is_some_and(|lim| self.nodes >= lim) {
+                    if self.config.max_nodes.is_some_and(|lim| self.nodes >= lim)
+                        || (h_used > 0 && self.deadline_reached())
+                    {
                         self.aborted = true;
                         return (false, None, [0; 4], true);
                     }
@@ -2548,7 +2563,7 @@ impl Solver {
             loop {
                 let outer_rem =
                     saved_limit.map_or(u64::MAX, |lim| lim.saturating_sub(self.nodes));
-                if use_id && outer_rem == 0 {
+                if use_id && (outer_rem == 0 || self.deadline_reached()) {
                     self.config.max_nodes = saved_limit;
                     self.aborted = true;
                     return (false, None, [0; 4], true);
@@ -2559,13 +2574,12 @@ impl Solver {
                     if use_id && !survived[mi] {
                         continue;
                     }
-                    if use_id {
-                        if let Some(lim) = saved_limit {
-                            if self.nodes >= lim {
-                                any_aborted_pass = true;
-                                break;
-                            }
-                        }
+                    if use_id
+                        && (saved_limit.is_some_and(|lim| self.nodes >= lim)
+                            || self.deadline_reached())
+                    {
+                        any_aborted_pass = true;
+                        break;
                     }
                     let mut sib_cat: Option<(usize, bool)> = None;
                     if let Some((led_suit, best_card, partner_winning, best_s_multi)) =
@@ -2768,6 +2782,11 @@ impl Solver {
                         }
                         self.pending_hints.truncate(hint_mark);
                         if !final_pass {
+                            if self.deadline_reached() {
+                                self.config.max_nodes = saved_limit;
+                                self.aborted = true;
+                                return (false, None, [0; 4], true);
+                            }
                             any_aborted_pass = true;
                             continue;
                         }

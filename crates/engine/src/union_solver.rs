@@ -568,7 +568,7 @@ fn push_refined_def_moves_suit<S: crate::state::CardSink>(
 /// shape-overlapping, e.g. `[♥J(E), ♥J(W)]`, `[♣Q(W), ♦K(E)]`, or `[∅, ♣QJ(W)]`), returns the
 /// exact equivalent native 2-branch `State` so `Solver::can_make` solves `S_1 ∪ S_2` with full
 /// winning-ranks `PartitionTT` and defender equivalence collapsing!
-fn try_build_native_cond_union(states: &[State], ctx: &RootContext) -> Option<State> {
+pub(crate) fn try_build_native_cond_union(states: &[State], ctx: &RootContext) -> Option<State> {
     if states.len() != 2 {
         return None;
     }
@@ -2382,7 +2382,22 @@ pub(crate) fn certify_following_hints_profile_bounds_with_solver(
     let mut round: u32 = 0;
     'escalate: while Instant::now() < deadline {
         let mut any_truncated = false;
-        let active_rungs: Vec<u8> = (lo..=max_possible)
+        // Round 0 sweeps all active rungs top-down so cold high rungs certify lower rungs in one
+        // pass. On escalated rounds, cap the top probed rung at `max_cert + 1` (by monotonicity
+        // `can_make(k+1) => can_make(k)`, if zero shapes certified `k` at the prior budget,
+        // probing `k+1..` first only starves `k`; as soon as `k` certifies any shape, `k+1` opens
+        // immediately on the next round, preserving 100% anytime exactness).
+        let rung_hi = if round == 0 {
+            max_possible
+        } else {
+            let max_cert = cert_k.iter().copied().max().unwrap_or(0);
+            if max_cert < lo {
+                lo
+            } else {
+                max_cert.saturating_add(1).min(max_possible)
+            }
+        };
+        let active_rungs: Vec<u8> = (lo..=rung_hi)
             .rev()
             .filter(|&k| {
                 cert_k
@@ -2436,7 +2451,41 @@ pub(crate) fn certify_following_hints_profile_bounds_with_solver(
                     continue;
                 }
             }
-            let lead_i = elig[0];
+            // Screen leading shapes with fast concrete DD on escalated rounds so a mixed heavy
+            // shape (e.g. a 4-1 break failing `k`) tightens `dd_ub` in ~0.05ms instead of aborting
+            // `lead_cap` and fast-skipping a winnable rung.
+            let mut lead_pos = 0usize;
+            if round >= 1 && node_cap >= 65_536 {
+                let dd_c = (node_cap / 4).max(16_384);
+                while lead_pos < elig.len() {
+                    if Instant::now() >= rung_deadline {
+                        rung_timed_out = true;
+                        break;
+                    }
+                    let i = elig[lead_pos];
+                    dd_ub[i] = screen_dd_ub(
+                        &mut dd_seq,
+                        &items[i].2,
+                        items[i].1,
+                        k,
+                        dd_ub[i],
+                        dd_c,
+                        rung_deadline,
+                    );
+                    if dd_ub[i] >= k {
+                        break;
+                    }
+                    lead_pos += 1;
+                }
+            }
+            if rung_timed_out {
+                any_truncated = true;
+                continue;
+            }
+            if lead_pos >= elig.len() {
+                continue;
+            }
+            let lead_i = elig[lead_pos];
             let lead_cap = node_cap;
             let tx = solver.begin_hint_tx();
             solver.reset_search_limits(Some(lead_cap));
@@ -2451,7 +2500,7 @@ pub(crate) fn certify_following_hints_profile_bounds_with_solver(
             } else {
                 any_truncated = true;
             }
-            let wave_slice = &elig[1..];
+            let wave_slice = &elig[(lead_pos + 1)..];
             if lead_won && wave_slice.len() >= 4 {
                 let t_now = Instant::now();
                 if t_now >= deadline {
@@ -2471,7 +2520,7 @@ pub(crate) fn certify_following_hints_profile_bounds_with_solver(
                     rung_timed_out = true;
                 }
             } else if lead_aborted && round <= 2 {
-                // Fast-skip to the next rung so impossible/deep top rungs never starve fast `< T` rungs!
+                // Fast-skip to the next lower rung so unmakeable/deep top rungs never starve `< T`!
                 continue;
             } else if !hints.is_empty()
                 && lead_exact_dead
@@ -3418,7 +3467,7 @@ fn can_make_union_inner(
     if s0.tricks_ns + rem < target {
         return Some(false);
     }
-    if *nodes >= node_budget {
+    if *nodes >= node_budget || ((*nodes & 0x3F) == 0 && solver.deadline_reached()) {
         return None;
     }
     *nodes += 1;
@@ -3670,7 +3719,7 @@ fn can_make_union_inner(
         let n_cur = end - start;
 
         for &c in &*moves {
-            if *nodes >= node_budget {
+            if *nodes >= node_budget || solver.deadline_reached() {
                 aborted_moves.push(c);
                 continue;
             }
@@ -3748,8 +3797,17 @@ fn can_make_union_inner(
         // moves until one wins, all are refuted, or `node_budget` is exhausted; for `use_two_pass`,
         // run one fair-share second pass over the remaining budget.
         let mut saw_abort = !aborted_moves.is_empty();
-        if !found && use_follow_id && !aborted_moves.is_empty() && *nodes < node_budget {
-            while !found && !aborted_moves.is_empty() && *nodes < node_budget {
+        if !found
+            && use_follow_id
+            && !aborted_moves.is_empty()
+            && *nodes < node_budget
+            && !solver.deadline_reached()
+        {
+            while !found
+                && !aborted_moves.is_empty()
+                && *nodes < node_budget
+                && !solver.deadline_reached()
+            {
                 follow_slice = if follow_slice >= u64::MAX / 8 {
                     u64::MAX
                 } else {
@@ -3758,7 +3816,7 @@ fn can_make_union_inner(
                 let mut next_ab = crate::state::MoveBuf::new();
                 let n_ab = aborted_moves.len();
                 for (idx_ab, &c) in aborted_moves.iter().enumerate() {
-                    if *nodes >= node_budget {
+                    if *nodes >= node_budget || solver.deadline_reached() {
                         next_ab.push(c);
                         continue;
                     }
@@ -3832,11 +3890,16 @@ fn can_make_union_inner(
                 aborted_moves = next_ab;
             }
             saw_abort = !found && !aborted_moves.is_empty();
-        } else if !found && use_two_pass && !aborted_moves.is_empty() && *nodes < node_budget {
+        } else if !found
+            && use_two_pass
+            && !aborted_moves.is_empty()
+            && *nodes < node_budget
+            && !solver.deadline_reached()
+        {
             saw_abort = false;
             let n_ab = aborted_moves.len();
             for (idx_ab, &c) in aborted_moves.iter().enumerate() {
-                if *nodes >= node_budget {
+                if *nodes >= node_budget || solver.deadline_reached() {
                     saw_abort = true;
                     break;
                 }

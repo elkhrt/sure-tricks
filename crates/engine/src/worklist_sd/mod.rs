@@ -538,6 +538,7 @@ pub struct WorklistSymbolicSuitPlay<'a> {
 
     // Shared solvers (WASM-safe memory footprint: one TT, one concrete DD solver, one dead TT)
     solver: Solver,
+    xor_solver: Option<Box<Solver>>,
     dd_concrete: DdSolver,
     dead_tt: TranspositionTable,
 
@@ -623,6 +624,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             retired_root_leads: FastHashSet::default(),
             strictly_pruned_count: 0,
             sched: SchedulerState::default(),
+            xor_solver: None,
         }
     }
 
@@ -1455,7 +1457,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
                 if !full_resweep
                     && (l.lb().saturating_mul(4) < best_lb
-                        || !self.has_unswept_core_1pin(i, false))
+                        || !self.has_unswept_core_1pin(i, true))
                 {
                     continue;
                 }

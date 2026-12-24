@@ -2072,3 +2072,98 @@
             assert_eq!(wl.step_count(), steps);
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn solver_and_profile_respect_tight_wall_clock_deadlines() {
+        use std::time::{Duration, Instant};
+
+        // Full 13-card deal with iterative deepening active (`use_id` + `use_follow_id` + `σ_hull`):
+        // every entry point must abort cleanly when the deadline expires without runaway retries.
+        let north = parse_hand("J873.Q3.KQ.QT976").unwrap();
+        let south = parse_hand("KQ2.KJ9872.A8.A3").unwrap();
+        let mut opp = [0x1FFFu16; 4];
+        for s in 0..4 {
+            opp[s] &= !(north[s] | south[s]);
+        }
+        let (ctx, root0) = RootContext::build(&DealProblem {
+            north,
+            south,
+            opp_cards: opp,
+            trump: Some(Suit::Hearts),
+            lead: Player::West,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        })
+        .unwrap();
+        let root = root0
+            .apply_move(&ctx, Card::parse("C5").unwrap())
+            .unwrap()
+            .apply_move(&ctx, Card::parse("CQ").unwrap())
+            .unwrap();
+
+        let mut sv = Solver::new(SolveConfig {
+            tt_mb: 2,
+            ..SolveConfig::default()
+        });
+        let mut sub = root;
+        sub.valid_shapes = root
+            .valid_shapes
+            .and(ctx.mask_ge[1][2])
+            .and(ctx.mask_le[1][3])
+            .and(ctx.mask_ge[3][2])
+            .and(ctx.mask_le[3][3]);
+        let t0 = Instant::now();
+        sv.set_deadline(Some(t0 + Duration::from_millis(10)));
+        sv.reset_search_limits(Some(50_000_000));
+        let _ = sv.can_make(&sub, &ctx, 10);
+        assert!(t0.elapsed() < Duration::from_millis(250));
+        // Already-expired deadline must deterministically abort on entry.
+        sv.set_deadline(Some(t0));
+        sv.reset_search_limits(Some(50_000_000));
+        assert!(!sv.can_make(&sub, &ctx, 10).0 && sv.aborted());
+
+        // Build a 3-state overlapping union to exercise `can_make_union_inner` deadline guards.
+        let mut sts = Vec::new();
+        for (s, bit) in [(3usize, 1u16 << 11), (1, 1u16 << 12), (0, 1u16 << 12)] {
+            let mut st = sub;
+            st.floating[s] &= !bit;
+            st.pinned_w[s] |= bit;
+            st.propagate_forced_pins(&ctx);
+            sts.push(st);
+        }
+        let t1 = Instant::now();
+        sv.set_deadline(Some(t1 + Duration::from_millis(20)));
+        let _ = can_make_union(&sts, &ctx, 10, &mut sv, 50_000_000);
+        assert!(t1.elapsed() < Duration::from_millis(250));
+        sv.set_deadline(Some(t1));
+        assert_eq!(can_make_union(&sts, &ctx, 10, &mut sv, 50_000_000), None);
+        sv.set_deadline(None);
+
+        let t2 = Instant::now();
+        let (lb, ub) = crate::certify_following_hints_profile_bounds(
+            &root,
+            &ctx,
+            &[],
+            7,
+            11,
+            t2 + Duration::from_millis(30),
+        );
+        assert!(t2.elapsed() < Duration::from_millis(250));
+        for k in 7..=11usize {
+            assert_eq!(lb[k].and_not(ub[k]), ShapeSet::EMPTY);
+        }
+
+        let t3 = Instant::now();
+        let _ = crate::certify_following_hints_combo_top(
+            &sts,
+            root.valid_shapes,
+            &ctx,
+            &[],
+            10,
+            11,
+            t3 + Duration::from_millis(30),
+        );
+        assert!(t3.elapsed() < Duration::from_millis(250));
+    }

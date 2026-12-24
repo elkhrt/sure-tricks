@@ -2595,29 +2595,63 @@ impl StrictProfileGuard {
                 return (false, used);
             }
         }
-        // 2. Compact multi-shape endgame `ph` solve (`rem <= 5`, memoized so a failing public state
-        //    is probed at most once across all 200 shapes; preserves cross-shape ruffing endgames!).
+        // 2. Instant O(1) shape-independent `σ_pstop` over private `state` (zero nodes; handles
+        //    arbitrary-slack defender runs, 2-2/3-1 trump draws, and 3-3/4-2 length cashouts even
+        //    when 7-0/5-0 outlier shapes remain in `hull`!). Keep `rem <= 5` cross-shape ruffing
+        //    endgames eligible for `σ_hull` first so outlier shapes aren't locked out by `σ_pstop`.
+        if rem > 5
+            && !self.overlaps_hull(&dom, cph, oc)
+            && pub_stop::verify_makes(state, ctx, need_rem)
+        {
+            self.push_pstop_root(dom);
+            return (true, 0);
+        }
+        // 3. Anytime public-hull `ph` solve at any remaining depth (no fixed cap — scales linearly
+        //    with `rem_budget` and memoizes misses per `(ph, target, cap_bucket)` so a failing
+        //    public state is probed once instead of per shape; when `ph` wins, one `free_solver`
+        //    search certifies every public-consistent shape in `hull` simultaneously!).
         if let Some(ref ph) = ph_opt {
-            if rem <= 5 && rem_budget >= 64 {
-                let mk = (
-                    public_strategy_key(ph, ctx.trump) ^ ((pub_void as u64) << 1),
-                    target_total_ns,
-                );
-                if !self.hull_miss.contains(&mk) {
-                    let cap = (rem_budget / 16).clamp(64, 512).min(rem_budget);
+            if rem_budget >= 64 {
+                let div: u64 = if self.read_only { 16 } else { 8 };
+                let cap = (rem_budget / div).max(64).min(rem_budget);
+                #[cfg(not(target_arch = "wasm32"))]
+                let dl_cap = if let Some(dl) = deadline {
+                    let us = dl.saturating_duration_since(std::time::Instant::now()).as_micros();
+                    if us == 0 {
+                        return (false, rem_budget.max(1));
+                    }
+                    (us.saturating_mul(2)).min(cap as u128) as u64
+                } else {
+                    cap
+                };
+                #[cfg(target_arch = "wasm32")]
+                let dl_cap = cap;
+                let pk = public_strategy_key(ph, ctx.trump) ^ ((pub_void as u64) << 1);
+                let exact_mk = (pk, target_total_ns);
+                let cap_bucket = (cap.leading_zeros() as u8) | 0x80;
+                let cap_mk = (pk, target_total_ns.wrapping_mul(17) ^ cap_bucket);
+                if !self.hull_miss.contains(&exact_mk) && !self.hull_miss.contains(&cap_mk) {
                     #[cfg(not(target_arch = "wasm32"))]
                     self.free_solver.set_deadline(deadline);
-                    self.free_solver.reset_search_limits(Some(cap));
+                    self.free_solver.reset_search_limits(Some(dl_cap.max(1)));
                     let (ok, _) = self.free_solver.can_make(ph, ctx, target_total_ns);
+                    let ab = self.free_solver.aborted();
                     #[cfg(not(target_arch = "wasm32"))]
                     self.free_solver.set_deadline(None);
                     let used = self.free_solver.nodes();
-                    if ok && !self.free_solver.aborted() {
+                    if ok && !ab {
                         self.push_hull_root(dom);
                         return (true, used);
                     }
-                    if !self.read_only && self.hull_miss.len() < 16_384 {
-                        self.hull_miss.insert(mk);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if ab && (dl_cap < cap || deadline.is_some_and(|dl| std::time::Instant::now() >= dl)) {
+                        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                            return (false, rem_budget.max(1));
+                        }
+                        return (false, used);
+                    }
+                    if self.hull_miss.len() < 32_768 {
+                        self.hull_miss.insert(if ab { cap_mk } else { exact_mk });
                     }
                     if rem_budget <= used {
                         return (false, used);
@@ -2625,10 +2659,10 @@ impl StrictProfileGuard {
                 }
             }
         }
-        // 3. Instant O(1) shape-independent `σ_pstop` over private `state` (zero nodes; handles
-        //    arbitrary-slack defender runs, 2-2/3-1 trump draws, and 3-3/4-2 length cashouts even
-        //    when 7-0/5-0 outlier shapes remain in `hull`!).
-        if !self.overlaps_hull(&dom, cph, oc) && pub_stop::verify_makes(state, ctx, need_rem) {
+        if rem <= 5
+            && !self.overlaps_hull(&dom, cph, oc)
+            && pub_stop::verify_makes(state, ctx, need_rem)
+        {
             self.push_pstop_root(dom);
             return (true, 0);
         }
