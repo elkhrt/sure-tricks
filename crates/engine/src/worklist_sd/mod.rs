@@ -352,6 +352,11 @@ struct CandidateLine {
     /// True once any layout was excluded from `pending` via `C`-conditional (`V_C`) refutation
     /// rather than `C`-independent post-lead DD refutation.
     has_vc_unmergeable: bool,
+    /// Bitmask / parallel flags of `forbidden` entries already split down to pointwise `V_C`
+    /// conflicts (`R(L)`); `false` entries are coarse anti-cells (`U_f(L)`) refined lazily only if
+    /// same-lead B&B `ub(L) <= lb(peer)` is reached. Every spawn strictly increases `|R ∪ U_f|`
+    /// and every refinement strictly increases `|R|`, guaranteeing finite termination.
+    forb_refined: Vec<bool>,
     /// Last `warm_b` at which `try_same_family_chunked_core_upgrade` failed to improve `LB`;
     /// retries escalate strictly (`warm_b >= prev * 2`, reset to `0` on improvement).
     core_synth_fail_budget: u64,
@@ -1426,12 +1431,28 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             .max_by_key(|&(_, l)| l.lb() / (l.swept_pins.len() as u128 + 1))
             .map(|(i, _)| i);
 
+        let has_fresh_core = |ll: &CandidateLine| -> bool {
+            ll.combo.states.iter().any(|st| {
+                let (spe, spw) = explicit_pins_relative_to_root(st, &self.root, self.ctx);
+                count_pins(&spe, &spw) <= 1
+                    && ll.swept_pins.get(&(spe, spw)).copied().unwrap_or(0) <= fresh_cap
+            })
+        };
         let prefer_same = full_resweep
             && self.sched.challenger_resweep_ticks.is_multiple_of(2)
             && same_pick.is_some_and(|si| {
                 let sl = &self.lines[si];
-                sl.lb().saturating_mul(5) >= best_lb.saturating_mul(2)
-                    || (sl.swept_pins.len() <= 3 && sl.lb().saturating_mul(4) >= best_lb)
+                let photo_finish_distinct = self.lines.iter().enumerate().any(|(i, dl)| {
+                    i != bi
+                        && dl.root_lead != best_lead
+                        && dl.has_work()
+                        && dl.lb() > sl.lb()
+                        && dl.lb().saturating_mul(8) >= best_lb.saturating_mul(7)
+                        && has_fresh_core(dl)
+                });
+                !photo_finish_distinct
+                    && (sl.lb().saturating_mul(5) >= best_lb.saturating_mul(2)
+                        || (sl.swept_pins.len() <= 3 && sl.lb().saturating_mul(4) >= best_lb))
             });
 
         let allow_distinct = !prefer_same
@@ -1440,14 +1461,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         if allow_distinct {
             let score = |li: usize| -> u128 {
                 let ll = &self.lines[li];
-                let has_fresh = full_resweep
-                    && ll.combo.states.iter().any(|st| {
-                        let (spe, spw) =
-                            explicit_pins_relative_to_root(st, &self.root, self.ctx);
-                        count_pins(&spe, &spw) <= 1
-                            && ll.swept_pins.get(&(spe, spw)).copied().unwrap_or(0) <= fresh_cap
-                    });
-                let mult = if has_fresh { 2u128 } else { 1u128 };
+                let mult = if full_resweep && has_fresh_core(ll) {
+                    2u128
+                } else {
+                    1u128
+                };
                 ll.lb().saturating_mul(mult) / (ll.swept_pins.len() as u128 + 1)
             };
             let mut best_per_lead: Vec<(Option<Card>, usize, u128)> = Vec::new();

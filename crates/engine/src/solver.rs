@@ -2533,15 +2533,19 @@ impl Solver {
             let id_depth: u8 = if high_slack && rem >= 8 { 3 } else { 2 };
             let saved_limit = self.config.max_nodes;
             // Under `follow_hints_only`, hinted plies have branching factor 1, so the first
-            // unhinted declarer OR-node (`or_id_depth == 0` at `>= 750K`, e.g. after a lost
-            // finesse or new show-out; second unhinted ply `or_id_depth == 1` at `>= 1.5M`) gets
-            // escalating fair slices even deep after `root_rem` without adding slice re-search
-            // overhead to tight Phase A or short-deadline profile probes.
+            // unhinted declarer OR-node (`or_id_depth == 0`, e.g. after a lost finesse or new
+            // show-out: `>= 750K` on single-branch trick-starts, `>= 1.0M` on multi-branch
+            // conditional unions or high-slack mid-trick; second unhinted ply `or_id_depth == 1`
+            // at `>= 1.5M`) gets escalating fair slices even deep after `root_rem` without adding
+            // slice re-search overhead to tight Phase A or short-deadline profile probes.
             let follow_unhinted_id = self.follow_hints_only
                 && !strict_follow
                 && ((self.or_id_depth == 0
-                    && saved_limit.map_or(true, |lim| lim >= 1_000_000)
-                    && (state.trick_len == 0 || high_slack))
+                    && ((state.trick_len == 0
+                        && state.cond_shapes.is_empty()
+                        && saved_limit.map_or(true, |lim| lim >= 750_000))
+                        || ((state.trick_len == 0 || high_slack)
+                            && saved_limit.map_or(true, |lim| lim >= 1_000_000))))
                     || (self.or_id_depth == 1
                         && state.trick_len == 0
                         && saved_limit.map_or(true, |lim| lim >= 1_500_000)));

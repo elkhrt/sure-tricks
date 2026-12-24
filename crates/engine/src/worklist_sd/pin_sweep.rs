@@ -237,8 +237,34 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             })
             .collect();
         swept_compact.sort_unstable_by_key(|&((pe, pw), pb)| (pb, pe, pw));
+        let bi_lead = self.lines[bi].root_lead;
+        let bi_lb_now = self.lines[bi].lb();
+        let bi_unforb = self.lines[bi].forbidden.is_empty();
         for ((pe, pw), pb) in swept_compact {
             let np: u32 = pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum();
+            // When an unforbidden dominant-1-pin line only probed its symmetric mirror `(pe, pw)`
+            // once during initial spawn (`pb < base_floor`, with `allow_spawn = false`) and no
+            // same-lead line yet covers `(pe, pw)`, schedule one spawn-enabled mirror sweep right
+            // after initial 1/2-pin families (`tier = 0, prev_b = 2`) so two-way finesses/guesses
+            // promptly materialize both symmetric branches instead of hiding behind 2-pin queues.
+            if np == 1
+                && bi_unforb
+                && pe != pw
+                && pb < base_floor
+                && self.lines[bi].combo.states.iter().any(|s| {
+                    count_layouts(s, self.ctx).saturating_mul(2) > bi_lb_now
+                        && explicit_pins_relative_to_root(s, &self.root, self.ctx) == (pw, pe)
+                })
+                && !self.lines.iter().any(|ol| {
+                    ol.root_lead == bi_lead
+                        && ol.combo.states.iter().any(|os| {
+                            explicit_pins_relative_to_root(os, &self.root, self.ctx) == (pe, pw)
+                        })
+                })
+            {
+                consider(0, 2, bi_lb_now, pe, pw);
+                continue;
+            }
             // Deterministic tie-break favoring 1-pin before 2-pin at equal `prev_b`.
             let w_tie = if np == 1 { 2 } else { 1 };
             consider(1, pb, w_tie, pe, pw);
@@ -497,7 +523,16 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             {
                 return;
             }
-            let pace_mult = (2u64).saturating_add(self.lines[bi].steps_taken / 8);
+            let is_challenger = Some(bi) != self.best_line_idx();
+            let step_prog = if is_challenger {
+                // Distinct-lead challengers expand via challenger resweep ticks without consuming
+                // incumbent residual steps (`steps_taken == 0`), so advance their escalation cap
+                // smoothly with `challenger_resweep_ticks` to prevent a fixed `2 * base_floor` stall.
+                (self.lines[bi].steps_taken / 8).max(self.sched.challenger_resweep_ticks / 6)
+            } else {
+                self.lines[bi].steps_taken / 8
+            };
+            let pace_mult = (2u64).saturating_add(step_prog);
             if prev_b > base_floor.saturating_mul(pace_mult) {
                 return;
             }
@@ -528,8 +563,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 && cand_w.saturating_mul(4) >= self.lines[bi].lb().max(1))
                 || (count_pins(&pe, &pw) == 1
                     && self.lines[bi].forbidden.is_empty()
-                    && (self.lines[bi].combo.states.len() == 1 || is_dom_mirror_1pin)
-                    && cand_w.saturating_mul(4) >= self.lines[bi].lb().max(1))
+                    && (is_dom_mirror_1pin
+                        || (self.lines[bi].combo.states.len() == 1
+                            && cand_w.saturating_mul(4) >= self.lines[bi].lb().max(1))))
                 || {
                     // When an unforbidden low-coverage line (`< 1/16`) already set
                     // `has_vc_unmergeable` on a `>= 3`-pin bootstrap sliver, in-place supersede is
@@ -644,7 +680,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // fast to the joint warm probe on mobile, and `800K -> 1.6M -> 3.2M` anytime re-sweeps
         // automatically widen to `100K -> 200K -> 400K` to sweep every remaining corner shape.
         let guided_a_b = if budget >= 800_000 {
-            (budget / 5).max(160_000)
+            budget / 4
         } else {
             (budget / 8).max(60_000)
         };

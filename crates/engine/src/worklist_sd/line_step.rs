@@ -550,10 +550,6 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             if line.root_lead != target_lead {
                 continue;
             }
-            // A conflict-constrained branch `line` (`!line.forbidden.is_empty()`) that has already
-            // been pruned/capped at `UB(line) <= same_lead_best_lb` with forbidden regions outside
-            // `src`'s forbidden set must NOT block `src` from branching onto an unconstrained
-            // combination containing `seed_st`.
             if li != src_idx
                 && self.lines[src_idx].forbidden.is_empty()
                 && !line.forbidden.is_empty()
@@ -946,12 +942,23 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         }
                         rem_states.sort_unstable_by(|a, b| b.0.cmp(&a.0));
                         let split_shapes_half = |st: &State| -> Option<(State, State)> {
-                            let ones: Vec<usize> = st.valid_shapes.iter_ones().collect();
+                            let mut ones: Vec<usize> = st.valid_shapes.iter_ones().collect();
                             if ones.len() <= 1 {
                                 return None;
                             }
                             let (ope, opw) =
                                 explicit_pins_relative_to_root(st, &self.root, self.ctx);
+                            // Group heavier shapes in `h1` and lighter fringe shapes in `h2` so a
+                            // conflict against a fringe shape keeps all major shapes together in `h1`.
+                            ones.sort_unstable_by_key(|&si| {
+                                let mut single = ShapeSet::EMPTY;
+                                single.set(si);
+                                let w = build_state_with_explicit_pins(
+                                    &self.root, self.ctx, single, &ope, &opw,
+                                )
+                                .map_or(0, |x| count_layouts(&x, self.ctx));
+                                (std::cmp::Reverse(w), si)
+                            });
                             let mid = ones.len() / 2;
                             let mut s1 = ShapeSet::EMPTY;
                             let mut s2 = ShapeSet::EMPTY;
@@ -1049,14 +1056,25 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                                                     Some(false) => cur = h2,
                                                     Some(true) => {
                                                         // 3-way conflict across `h1` and `h2`:
-                                                        // commit `h1` so `active' ∪ {h2}` is false.
+                                                        // keep the heavier compatible half and
+                                                        // isolate the conflict in the lighter half
+                                                        // (never discard a major break to keep a
+                                                        // lower-index fringe shape).
+                                                        let (keep, keep_a, drop_h) =
+                                                            if count_layouts(&h2, self.ctx)
+                                                                > count_layouts(&h1, self.ctx)
+                                                            {
+                                                                (h2, h2_after, h1)
+                                                            } else {
+                                                                (h1, h1_after, h2)
+                                                            };
                                                         let (ope, opw) =
                                                             explicit_pins_relative_to_root(
-                                                                &h1, &self.root, self.ctx,
+                                                                &keep, &self.root, self.ctx,
                                                             );
-                                                        compat_reps.push((h1, ope, opw));
-                                                        active_reps_after.push(h1_after);
-                                                        cur = h2;
+                                                        compat_reps.push((keep, ope, opw));
+                                                        active_reps_after.push(keep_a);
+                                                        cur = drop_h;
                                                     }
                                                     None => break false,
                                                 }
@@ -1315,12 +1333,19 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         if combo.layouts == 0 {
             return;
         }
-        // Keep `forbidden_d` strictly disjoint from `combo` (`C ∩ D = ∅`).
+        // Keep `forbidden_d` strictly disjoint from `combo` (`C ∩ D = ∅`), preserving each
+        // inherited entry's pointwise-refinement flag across sub-pieces.
         let mut clean_forbidden: Vec<State> = Vec::new();
-        for f in forbidden_d {
+        let mut forb_refined: Vec<bool> = Vec::new();
+        for (fi, f) in forbidden_d.into_iter().enumerate() {
+            let is_ref = conflict_parent
+                .filter(|&p| p < self.lines.len())
+                .and_then(|p| self.lines[p].forb_refined.get(fi).copied())
+                .unwrap_or(false);
             for piece in subtract_combo_from_state(&self.root, self.ctx, &f, &combo) {
                 if count_layouts(&piece, self.ctx) > 0 {
                     clean_forbidden.push(piece);
+                    forb_refined.push(is_ref);
                 }
             }
         }
@@ -1371,6 +1396,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             hint_overlay: FastHashMap::default(),
             vc_pruned_moves: FastHashSet::default(),
             has_vc_unmergeable: false,
+            forb_refined,
             core_synth_fail_budget: 0,
         };
         // Initialize exact per-shape disjoint partition of `U = root \ (C ∪ D)` (excluding known
@@ -1663,6 +1689,247 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             for (ope, opw) in peer_pins {
                 self.sweep_pin_with_hints(idx, ope, opw, sweep_b, false, false, false);
             }
+        }
+        // Exact lazy forbidden-set refinement before same-lead B&B: coarse anti-cells in
+        // `forbidden` (`forb_refined[fi] == false`, `|f| > 1`) were only proven *existentially*
+        // incompatible with a seed, not *pointwise* incompatible. If the coarse exclusion already
+        // dropped `ub()` to or below `cur_same_lead_lb`, split with existential `V_C` so only
+        // pointwise-conflicting sub-cells stay forbidden while compatible sub-cells merge or
+        // return to `pending_live`.
+        if self.lines[idx].ub() <= cur_same_lead_lb
+            && self.lines[idx]
+                .forbidden
+                .iter()
+                .enumerate()
+                .any(|(fi, f)| {
+                    !self.lines[idx].forb_refined.get(fi).copied().unwrap_or(false)
+                        && count_layouts(f, self.ctx) > 1
+                })
+        {
+            self.refine_overbroad_forbidden(idx, cur_same_lead_lb, sweep_b, false);
+        }
+    }
+
+    fn refine_overbroad_forbidden(
+        &mut self,
+        idx: usize,
+        cur_same_lead_lb: u128,
+        sweep_b: u64,
+        reassign_id_if_raised: bool,
+    ) {
+        let first_lead = self.lines[idx].root_lead;
+        let pre_ub = self.lines[idx].ub();
+        let Some(root_after) = apply_root_lead(&self.root, self.ctx, first_lead) else {
+            return;
+        };
+        let live_shapes = self.root.valid_shapes.and_not(self.dead_shapes);
+        // Keep all already-refined entries `R(L)` verbatim (never shrinking `|R(L)|`), and
+        // partition all coarse entries `U_f(L)` into disjoint sub-regions outside `combo ∪ R(L)`.
+        // Requiring at least one new entry into `R(L')` strictly increases `(|R|, |R ∪ U_f|)` in
+        // lexicographic order, guaranteeing finite termination.
+        let old_forb = std::mem::take(&mut self.lines[idx].forbidden);
+        let old_ref = std::mem::take(&mut self.lines[idx].forb_refined);
+        let mut raw_coarse: Vec<State> = Vec::new();
+        for (fi, f) in old_forb.into_iter().enumerate() {
+            let is_ref = old_ref.get(fi).copied().unwrap_or(false);
+            if is_ref || count_layouts(&f, self.ctx) <= 1 {
+                self.lines[idx].forbidden.push(f);
+                self.lines[idx].forb_refined.push(true);
+            } else {
+                raw_coarse.push(f);
+            }
+        }
+        let mut work: Vec<(u128, State)> = Vec::new();
+        for mut f in raw_coarse {
+            f.valid_shapes = f.valid_shapes.and(live_shapes);
+            if f.valid_shapes.is_empty() {
+                continue;
+            }
+            f.propagate_forced_pins(self.ctx);
+            let mut pieces =
+                subtract_combo_from_state(&self.root, self.ctx, &f, &self.lines[idx].combo);
+            for pf in &self.lines[idx].forbidden {
+                let mut nxt = Vec::new();
+                for p in pieces {
+                    nxt.extend(subtract_state_from_region(&self.root, self.ctx, &p, pf));
+                }
+                pieces = nxt;
+                if pieces.is_empty() {
+                    break;
+                }
+            }
+            for &(_, ref prev) in &work {
+                let mut nxt = Vec::new();
+                for p in pieces {
+                    nxt.extend(subtract_state_from_region(&self.root, self.ctx, &p, prev));
+                }
+                pieces = nxt;
+                if pieces.is_empty() {
+                    break;
+                }
+            }
+            for p in pieces {
+                let w = count_layouts(&p, self.ctx);
+                if w > 0 {
+                    work.push((w, p));
+                }
+            }
+        }
+        let build_c_comp = |states: &[State], ctx: &RootContext| -> Vec<State> {
+            let ca: Vec<State> = states
+                .iter()
+                .filter_map(|s| apply_root_lead(s, ctx, first_lead))
+                .collect();
+            compress_states_by_pins(&root_after, ctx, &ca)
+        };
+        self.solver.apply_hint_overlay(&self.lines[idx].hint_overlay);
+        self.solver.clear_hint_write_log();
+        let orig_c_comp = build_c_comp(&self.lines[idx].combo.states, self.ctx);
+        let mut c_comp = orig_c_comp.clone();
+        let vc_b = (sweep_b / 2).max(150_000);
+        let max_splits = 32usize.saturating_add(sat_usize(self.step_count / 8));
+        let mut splits = 0usize;
+        let mut kept_forb: Vec<(State, bool)> = Vec::new();
+        let mut released: Vec<(u128, State)> = Vec::new();
+        while !work.is_empty() {
+            let mut bi = 0usize;
+            for i in 1..work.len() {
+                if work[i].0 > work[bi].0 {
+                    bi = i;
+                }
+            }
+            let (w, f_st) = work.swap_remove(bi);
+            let Some(f_after) = apply_root_lead(&f_st, self.ctx, first_lead) else {
+                kept_forb.push((f_st, true));
+                continue;
+            };
+            let (ce, ab, _) = can_ever_make_fast_with_vc(
+                &f_after,
+                &orig_c_comp,
+                self.ctx,
+                self.target,
+                vc_b,
+                &mut self.solver,
+                &mut self.dd_concrete,
+                &mut self.dead_tt,
+                &mut self.lines[idx].vc_pruned_moves,
+            );
+            if !ab && !ce {
+                kept_forb.push((f_st, true));
+                continue;
+            }
+            // Maintain `|R(L')| > |R(L)|` (`!kept_forb.is_empty()`) unless merging `f_st` itself
+            // already beats `cur_same_lead_lb` (strict global same-lead LB increase).
+            let can_merge = !kept_forb.is_empty()
+                || !work.is_empty()
+                || self.lines[idx].lb().saturating_add(w) > cur_same_lead_lb;
+            if splits < max_splits {
+                let ures = if can_merge || w == 1 {
+                    let mut trial = Vec::with_capacity(c_comp.len() + 1);
+                    trial.extend_from_slice(&c_comp);
+                    trial.push(f_after);
+                    let trial = compress_states_by_pins(&root_after, self.ctx, &trial);
+                    let tx = self.solver.begin_hint_tx();
+                    let r = can_make_union(&trial, self.ctx, self.target, &mut self.solver, vc_b);
+                    let accept = r == Some(true) && can_merge;
+                    self.solver.finish_hint_tx(tx, accept);
+                    if accept {
+                        insert_merged_state_into_combo(
+                            &self.root,
+                            self.ctx,
+                            self.total_layouts,
+                            &mut self.lines[idx].combo,
+                            f_st,
+                        );
+                        self.solver
+                            .drain_hint_writes_into(&mut self.lines[idx].hint_overlay);
+                        c_comp = build_c_comp(&self.lines[idx].combo.states, self.ctx);
+                        continue;
+                    }
+                    r
+                } else {
+                    None
+                };
+                if ures == Some(false) && w == 1 {
+                    let mut ot = Vec::with_capacity(orig_c_comp.len() + 1);
+                    ot.extend_from_slice(&orig_c_comp);
+                    ot.push(f_after);
+                    let ot = compress_states_by_pins(&root_after, self.ctx, &ot);
+                    let otx = self.solver.begin_hint_tx();
+                    let or = can_make_union(&ot, self.ctx, self.target, &mut self.solver, vc_b);
+                    self.solver.finish_hint_tx(otx, false);
+                    if or == Some(false) || (kept_forb.is_empty() && work.is_empty()) {
+                        kept_forb.push((f_st, true));
+                    } else {
+                        released.push((w, f_st));
+                    }
+                    continue;
+                }
+                if w > 1 {
+                    if let Some((_, l, r)) = split_dd_region_guided(&f_st, self.ctx, None) {
+                        let wl = count_layouts(&l, self.ctx);
+                        let wr = count_layouts(&r, self.ctx);
+                        if wl > 0 && wr > 0 && wl + wr == w {
+                            splits += 1;
+                            work.push((wl, l));
+                            work.push((wr, r));
+                            continue;
+                        }
+                    }
+                }
+            }
+            if !kept_forb.is_empty() {
+                released.push((w, f_st));
+            } else {
+                kept_forb.push((f_st, w <= 1));
+            }
+        }
+        let strictly_grew = kept_forb.iter().any(|&(_, rf)| rf);
+        for (st, rflag) in kept_forb {
+            self.lines[idx].forbidden.push(st);
+            self.lines[idx].forb_refined.push(rflag);
+        }
+        if strictly_grew {
+            // Re-subtract any still-pending live regions before re-queueing `released` (which is
+            // already pairwise-disjoint and disjoint from `combo ∪ forbidden ∪ dead_shapes`).
+            let init_b = self.cfg.initial_leaf_budget.max(300_000);
+            for (w, rel) in released {
+                let mut pieces = vec![rel];
+                for it in &self.lines[idx].pending_live {
+                    let mut nxt = Vec::new();
+                    for p in pieces {
+                        nxt.extend(subtract_state_from_region(&self.root, self.ctx, &p, &it.state));
+                    }
+                    pieces = nxt;
+                    if pieces.is_empty() {
+                        break;
+                    }
+                }
+                for it in &self.lines[idx].pending_dead {
+                    let mut nxt = Vec::new();
+                    for p in pieces {
+                        nxt.extend(subtract_state_from_region(&self.root, self.ctx, &p, &it.state));
+                    }
+                    pieces = nxt;
+                    if pieces.is_empty() {
+                        break;
+                    }
+                }
+                if pieces.len() == 1 && count_layouts(&pieces[0], self.ctx) == w {
+                    self.lines[idx].push_item(1, w, init_b, pieces.pop().unwrap());
+                } else {
+                    for p in pieces {
+                        let pw = count_layouts(&p, self.ctx);
+                        if pw > 0 {
+                            self.lines[idx].push_item(1, pw, init_b, p);
+                        }
+                    }
+                }
+            }
+        }
+        if reassign_id_if_raised && self.lines[idx].ub() > pre_ub {
+            self.lines[idx].id = self.next_line_id;
+            self.next_line_id += 1;
         }
     }
 
@@ -2868,6 +3135,22 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         || self.lines[a].forbidden.is_empty()
                         || self.lines[a].id < self.lines[b].id)
                 {
+                    let has_coarse_forb = self.lines[b]
+                        .forbidden
+                        .iter()
+                        .enumerate()
+                        .any(|(fi, f)| {
+                            !self.lines[b].forb_refined.get(fi).copied().unwrap_or(false)
+                                && count_layouts(f, self.ctx) > 1
+                        });
+                    if has_coarse_forb {
+                        let a_lb = self.lines[a].lb();
+                        let rb = self.cfg.initial_leaf_budget.max(300_000);
+                        self.refine_overbroad_forbidden(b, a_lb, rb, true);
+                        if self.lines[b].ub() > a_lb {
+                            continue;
+                        }
+                    }
                     dominated[b] = true;
                     self.strictly_pruned_count += 1;
                     break;

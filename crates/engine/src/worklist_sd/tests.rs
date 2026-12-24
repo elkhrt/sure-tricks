@@ -879,6 +879,7 @@
             hint_overlay: FastHashMap::default(),
             vc_pruned_moves: FastHashSet::default(),
             has_vc_unmergeable: false,
+            forb_refined: Vec::new(),
             core_synth_fail_budget: 0,
         });
         wl.lines.push(CandidateLine {
@@ -904,6 +905,7 @@
             hint_overlay: FastHashMap::default(),
             vc_pruned_moves: FastHashSet::default(),
             has_vc_unmergeable: true,
+            forb_refined: Vec::new(),
             core_synth_fail_budget: 0,
         });
 
@@ -2250,4 +2252,61 @@
                 }
             }
         }
+    }
+
+    #[test]
+    fn lazy_forbidden_refinement_preserves_exact_optimum_and_ub_monotonicity() {
+        // Coarse anti-cell exclusion in conflict branching used to prune the 38/70 optimal branch
+        // via same-lead B&B `UB <= LB(36/70)`; lazy `V_C` refinement recovers `38/70 == exact_sd`
+        // while keeping global LB, dead layouts, and per-`line_id` UB strictly monotone and sound.
+        let prob = DealProblem {
+            north: [0x1080, 0x0840, 0, 0],
+            south: [0x0920, 0x0020, 0, 0],
+            opp_cards: [0x0650, 0x0710, 0, 0],
+            trump: None,
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx, root) = RootContext::build(&prob).unwrap();
+        let ex = crate::exact_sd::solve_exact_sd(
+            &root,
+            &ctx,
+            4,
+            &crate::exact_sd::ExactSdConfig::default(),
+        );
+        assert!(!ex.aborted && ex.best_win_layouts == 38 && ex.total_layouts == 70);
+        let mut wl =
+            WorklistSymbolicSuitPlay::new(&root, &ctx, 4, AnytimeSuitPlayConfig::default());
+        let mut prev_ub = std::collections::HashMap::<usize, f64>::new();
+        let (mut prev_lb, mut prev_dead) = (0u128, 0u128);
+        for _ in 0..120 {
+            if wl.is_done() {
+                break;
+            }
+            wl.step();
+            assert!(wl.best_layouts() >= prev_lb && wl.dd_dead_layouts() >= prev_dead);
+            prev_lb = wl.best_layouts();
+            prev_dead = wl.dd_dead_layouts();
+            for (id, lb, ub, _, _) in wl.lines_summary() {
+                assert!(lb <= ub + 1e-12);
+                if let Some(&old_ub) = prev_ub.get(&id) {
+                    assert!(ub <= old_ub + 1e-12, "line #{id} UB rose: {old_ub} -> {ub}");
+                }
+                prev_ub.insert(id, ub);
+            }
+        }
+        assert!(wl.is_done());
+        let snap = wl.snapshot();
+        assert_eq!(snap.best_combination.layouts, ex.best_win_layouts);
+        let lead = snap.best_combination.leads[0];
+        let after: Vec<State> = snap
+            .best_combination
+            .states
+            .iter()
+            .map(|s| s.apply_move(&ctx, lead).unwrap())
+            .collect();
+        let mut sv = Solver::new(SolveConfig::default());
+        assert_eq!(can_make_union(&after, &ctx, 4, &mut sv, 500_000), Some(true));
     }
