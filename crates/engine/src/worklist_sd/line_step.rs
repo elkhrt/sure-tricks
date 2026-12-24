@@ -399,7 +399,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     seed_w,
                     seed_st,
                     c,
-                    probe_b.saturating_mul(2).min(u64::MAX / 2),
+                    escalate_budget(probe_b),
                 ));
             } else if ok {
                 self.spawn_line(seed_st, vec![c]);
@@ -2026,6 +2026,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         self.solver.clear_hint_write_log();
         let first_lead = self.lines[idx].root_lead;
         let Some(root_after) = apply_root_lead(&self.root, self.ctx, first_lead) else {
+            self.lines[idx].pending_live.clear();
+            self.lines[idx].pending_dead.clear();
+            self.lines[idx].pending_layouts = 0;
             return;
         };
 
@@ -2105,7 +2108,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         self.lines[idx].push_item(
                             0,
                             it.weight,
-                            it.budget.saturating_mul(2).min(u64::MAX / 2),
+                            escalate_budget(it.budget),
                             it.state,
                         );
                     }
@@ -2254,7 +2257,11 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     return;
                 }
             }
-            self.lines[idx].push_item(0, w, item.budget.saturating_mul(2).min(u64::MAX / 2), r_st);
+            if ab && item.budget < u64::MAX {
+                self.lines[idx].push_item(0, w, escalate_budget(item.budget), r_st);
+            } else if ce {
+                self.lines[idx].push_item(1, w, escalate_budget(item.budget), r_st);
+            }
             return;
         }
 
@@ -2383,12 +2390,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         }
                     }
                 }
-                self.lines[idx].push_item(
-                    1,
-                    w,
-                    item.budget.saturating_mul(2).min(u64::MAX / 2),
-                    r_st,
-                );
+                if item.budget < u64::MAX {
+                    self.lines[idx].push_item(1, w, escalate_budget(item.budget), r_st);
+                }
                 return;
             }
             let r_individually_ok = r_ok;
@@ -2444,12 +2448,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         return;
                     }
                 }
-                self.lines[idx].push_item(
-                    1,
-                    w,
-                    item.budget.saturating_mul(2).min(u64::MAX / 2),
-                    r_st,
-                );
+                // Unsplittable (`w <= 1`) and proven individually unwinnable (`!r_aborted && !r_ok`).
+                for oi in 0..self.lines.len() {
+                    if oi != idx && self.lines[oi].root_lead == first_lead {
+                        self.lines[oi].subtract_from_pending(&self.root, self.ctx, &r_st);
+                    }
+                }
                 return;
             }
 
@@ -2620,12 +2624,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             return;
                         }
                     }
-                    self.lines[idx].push_item(
-                        child_tier,
-                        w,
-                        item.budget.saturating_mul(2).min(u64::MAX / 2),
-                        r_st,
-                    );
+                    // Unsplittable (`w <= 1`) and proven incompatible (`Some(false)`).
+                    self.lines[idx].has_vc_unmergeable = true;
                     return;
                 }
                 None => {
@@ -2737,12 +2737,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             }
                         }
                     }
-                    self.lines[idx].push_item(
-                        2,
-                        w,
-                        item.budget.saturating_mul(2).min(u64::MAX / 2),
-                        r_st,
-                    );
+                    if item.budget < u64::MAX {
+                        self.lines[idx].push_item(2, w, escalate_budget(item.budget), r_st);
+                    }
                     return;
                 }
             }
@@ -2770,7 +2767,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 return;
             }
         }
-        self.lines[idx].push_item(1, w, item.budget.saturating_mul(2).min(u64::MAX / 2), r_st);
+        if item.budget < u64::MAX {
+            self.lines[idx].push_item(1, w, escalate_budget(item.budget), r_st);
+        }
     }
 
     /// Sweeps `win_child`'s explicit pin family plus all causally decisive `(r_n_pins + 1)`-pin

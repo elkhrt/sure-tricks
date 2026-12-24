@@ -677,8 +677,11 @@ fn can_make_union_tx(
         if cond_st.has_cond() && node_budget >= 80_000 && initial.len() == 2 {
             if is_two_sided && has_hints {
                 let h_cap = (node_budget / 8).max(20_000).min(rem_b);
+                let prev_ce = solver.set_commit_multi_follow_hints();
                 solver.reset_search_limits(Some(h_cap));
-                if solver.can_make_following_hints(&cond_st, ctx, target) {
+                let h_ok = solver.can_make_following_hints(&cond_st, ctx, target);
+                solver.restore_commit_follow_hints(prev_ce);
+                if h_ok {
                     return Some(true);
                 }
                 rem_b = rem_b.saturating_sub(solver.nodes());
@@ -739,11 +742,11 @@ fn can_make_union_tx(
                     let mut sib_tx: Option<(usize, usize)> = None;
                     if sib_cap >= 8_000 {
                         let stx = solver.begin_hint_tx();
-                        let prev_ce = solver.set_commit_empty_follow_hints(true);
+                        let prev_ce = solver.set_commit_multi_follow_hints();
                         solver.reset_search_limits(Some(sib_cap));
                         let sib_ok =
                             solver.can_make_following_hints(&initial[sib_idx], ctx, target);
-                        solver.set_commit_empty_follow_hints(prev_ce);
+                        solver.restore_commit_follow_hints(prev_ce);
                         rem_b = rem_b.saturating_sub(solver.nodes());
                         if sib_ok {
                             sib_tx = Some(stx);
@@ -761,8 +764,11 @@ fn can_make_union_tx(
                     if let Some(stx) = sib_tx {
                         let fast_cap = (ext_raw / 2).min(rem_b);
                         if fast_cap >= 8_000 {
+                            let prev_ce = solver.set_commit_multi_follow_hints();
                             solver.reset_search_limits(Some(fast_cap));
-                            if solver.can_make_following_hints(&cond_st, ctx, target) {
+                            let f_ok = solver.can_make_following_hints(&cond_st, ctx, target);
+                            solver.restore_commit_follow_hints(prev_ce);
+                            if f_ok {
                                 solver.finish_hint_tx(stx, true);
                                 solver.finish_hint_tx(pre_tx, true);
                                 return Some(true);
@@ -780,8 +786,11 @@ fn can_make_union_tx(
                     }
                     let ext_cap = ext_raw.min(rem_b);
                     if !sib_dead && ext_cap >= 8_000 {
+                        let prev_ce = solver.set_commit_multi_follow_hints();
                         solver.reset_search_limits(Some(ext_cap));
-                        if solver.can_make_following_hints(&cond_st, ctx, target) {
+                        let e_ok = solver.can_make_following_hints(&cond_st, ctx, target);
+                        solver.restore_commit_follow_hints(prev_ce);
+                        if e_ok {
                             solver.finish_hint_tx(pre_tx, true);
                             return Some(true);
                         }
@@ -863,13 +872,16 @@ fn can_make_union_tx(
             arena.clear();
             arena.extend_from_slice(&initial);
             let end = arena.len();
-            if can_make_union_inner(
+            let h_tx = solver.begin_hint_tx();
+            let prev_ce = solver.set_commit_multi_follow_hints();
+            let h_res = can_make_union_inner(
                 &mut arena,
                 0,
                 end,
                 ctx,
                 target,
                 root_tricks,
+                0,
                 solver,
                 hint_cap,
                 &mut h_nodes,
@@ -877,13 +889,14 @@ fn can_make_union_tx(
                 &mut h_pending,
                 &mut h_killers,
                 true,
-            ) == Some(true)
-            {
-                for (k, c) in h_pending {
-                    solver.record_strategy_hint_key(k, c);
-                }
+            );
+            solver.restore_commit_follow_hints(prev_ce);
+            if h_res == Some(true) {
+                solver.commit_unanimous_empty_hints(&mut h_pending);
+                solver.finish_hint_tx(h_tx, true);
                 return Some(true);
             }
+            solver.finish_hint_tx(h_tx, false);
             nodes = nodes.saturating_add(h_nodes);
         }
 
@@ -1048,13 +1061,16 @@ fn can_make_union_tx(
                 arena.clear();
                 arena.extend_from_slice(&initial);
                 let end = arena.len();
-                if can_make_union_inner(
+                let h2_tx = solver.begin_hint_tx();
+                let prev_ce = solver.set_commit_multi_follow_hints();
+                let h2_res = can_make_union_inner(
                     &mut arena,
                     0,
                     end,
                     ctx,
                     target,
                     root_tricks,
+                    0,
                     solver,
                     hint_cap2,
                     &mut h2_nodes,
@@ -1062,16 +1078,19 @@ fn can_make_union_tx(
                     &mut h2_pending,
                     &mut h2_killers,
                     true,
-                ) == Some(true)
-                {
-                    for (k, c) in h2_pending {
-                        solver.record_strategy_hint_key(k, c);
-                    }
+                );
+                solver.restore_commit_follow_hints(prev_ce);
+                if h2_res == Some(true) {
+                    solver.commit_unanimous_empty_hints(&mut h2_pending);
+                    solver.finish_hint_tx(h2_tx, true);
                     solver.finish_hint_tx(active_tx, true);
                     return Some(true);
                 }
+                solver.finish_hint_tx(h2_tx, false);
                 nodes = nodes.saturating_add(h2_nodes);
-                solver.finish_hint_tx(active_tx, true);
+                // Roll back unverified single/pair MRV overwrites before full union search so a
+                // failed MRV strategy never leaks into `solver.hints` on abort or `union_cache` hits!
+                solver.finish_hint_tx(active_tx, false);
             } else {
                 solver.finish_hint_tx(mrv_tx, false);
             }
@@ -1091,6 +1110,7 @@ fn can_make_union_tx(
         ctx,
         target,
         root_tricks,
+        0,
         solver,
         node_budget,
         &mut nodes,
@@ -1747,7 +1767,6 @@ impl HintWalkPolicy for ExtendLocked<'_> {
                 }
             }
         } else if let Some(h) = single_forced_equiv_move(st, ctx) {
-            tried_hint = Some(h);
             if let Some(next) = st.apply_move(ctx, h) {
                 if was_locked {
                     ok = walk_strict_state(
@@ -1780,6 +1799,7 @@ impl HintWalkPolicy for ExtendLocked<'_> {
                     }
                 }
             }
+            return ok;
         }
 
         // Synthesize or repair on an unlocked key without modifying any locked key.
@@ -2082,6 +2102,12 @@ fn run_strict_ro_wave<F, G>(
         static RO_PROF_SOLVER: RefCell<(u64, Option<Solver>)> = const { RefCell::new((0, None)) };
     }
     let eval_chunk = |chunk: &[usize]| -> Vec<(usize, bool, bool, ReadOnlyCommitLog)> {
+        if Instant::now() >= hard_dl {
+            return chunk
+                .iter()
+                .map(|&i| (i, false, false, ReadOnlyCommitLog::default()))
+                .collect();
+        }
         RO_PROF_SOLVER.with(|cell| {
             let mut slot = cell.borrow_mut();
             let (ref mut last_id, ref mut wsv_opt) = *slot;
@@ -2099,9 +2125,12 @@ fn run_strict_ro_wave<F, G>(
                 wsv.load_read_only_strict_profile(&cur_hints, &gsnap);
                 *last_id = snap_id;
             }
-            chunk
+            let out = chunk
                 .iter()
                 .map(|&i| {
+                    if Instant::now() >= hard_dl {
+                        return (i, false, false, ReadOnlyCommitLog::default());
+                    }
                     let st = get_state(i);
                     wsv.reset_read_only_strict_guard(&gsnap);
                     wsv.reset_search_limits(Some(ro_cap));
@@ -2114,7 +2143,9 @@ fn run_strict_ro_wave<F, G>(
                         (i, false, in_dead, ReadOnlyCommitLog::default())
                     }
                 })
-                .collect()
+                .collect();
+            wsv.set_deadline(None);
+            out
         })
     };
     for wave in idxs.chunks(32) {
@@ -2674,7 +2705,7 @@ pub(crate) fn certify_following_hints_combo_top_with_solver(
             for pst in probes.into_iter().flatten() {
                 let shared = crate::exact_oracle::SharedState::from_state(&pst, ctx);
                 for (ew, ww) in crate::exact_oracle::extract_up_to_two_witnesses(&pst, ctx) {
-                    let rem_us = dl.saturating_duration_since(Instant::now()).as_micros() / 8;
+                    let rem_us = dl.saturating_duration_since(Instant::now()).as_micros() / 32;
                     if rem_us == 0 {
                         return false;
                     }
@@ -3033,7 +3064,7 @@ fn can_make_union_following_hints_impl(
     let mut pending_hints: Vec<(u64, Card)> = Vec::new();
     let mut decl_killers: [[Option<Card>; 2]; 52] = [[None; 2]; 52];
     let hint_tx = solver.begin_hint_tx();
-    let prev_commit = solver.set_commit_empty_follow_hints(true);
+    let prev_commit = solver.set_commit_multi_follow_hints();
     let root_tricks = initial.first().map_or(0, |s| s.tricks_played);
     let end = initial.len();
     let mut arena = initial;
@@ -3045,6 +3076,7 @@ fn can_make_union_following_hints_impl(
         ctx,
         target,
         root_tricks,
+        0,
         solver,
         node_budget,
         &mut nodes,
@@ -3053,12 +3085,10 @@ fn can_make_union_following_hints_impl(
         &mut decl_killers,
         true,
     );
-    solver.set_commit_empty_follow_hints(prev_commit);
+    solver.restore_commit_follow_hints(prev_commit);
     let ok = res == Some(true);
     if ok {
-        for (k, c) in pending_hints {
-            solver.record_strategy_hint_key(k, c);
-        }
+        solver.commit_unanimous_empty_hints(&mut pending_hints);
     }
     solver.finish_hint_tx(hint_tx, ok);
     (ok, nodes)
@@ -3368,6 +3398,7 @@ fn can_make_union_inner(
     ctx: &RootContext,
     target: u8,
     root_tricks: u8,
+    or_depth: u8,
     solver: &mut Solver,
     node_budget: u64,
     nodes: &mut u64,
@@ -3532,6 +3563,7 @@ fn can_make_union_inner(
                     ctx,
                     target,
                     root_tricks,
+                    or_depth,
                     solver,
                     node_budget,
                     nodes,
@@ -3604,12 +3636,30 @@ fn can_make_union_inner(
             }
         }
 
-        // Two-pass fair-budget search ONLY at the top 2 tricks (`tricks_played <= root_tricks + 1`)
-        // to avoid exponential O(2^depth) re-search blowup deeper in the tree!
+        // Fair-budget search at the top 2 tricks (`tricks_played <= root_tricks + 1`) AND
+        // escalating iterative-deepening slices (`2K -> 8K -> 32K -> ... -> rem_total`) at the
+        // first 2 unhinted declarer OR-nodes (`or_depth <= 1`) of high-budget `follow_hints_only`
+        // calls — prevents a single slow unhinted branch from starving a fast winning sibling even
+        // when `node_budget` is `u64::MAX`, without O(2^depth) re-search blowup deeper in the tree!
         let rem_total = node_budget.saturating_sub(*nodes);
-        let use_two_pass =
-            s0.tricks_played <= root_tricks.saturating_add(1) && moves.len() >= 2 && rem_total >= 4_000;
-        let pass1_slice = if use_two_pass {
+        let use_follow_id = follow_hints_only
+            && or_depth <= 2
+            && moves.len() >= 2
+            && node_budget >= 1_500_000
+            && rem_total >= 16_384;
+        let use_two_pass = !use_follow_id
+            && moves.len() >= 2
+            && rem_total >= 4_000
+            && s0.tricks_played <= root_tricks.saturating_add(1);
+        let next_or_depth = if moves.len() >= 2 {
+            or_depth.saturating_add(1)
+        } else {
+            or_depth
+        };
+        let mut follow_slice: u64 = if or_depth == 0 { 2_048 } else { 1_024 };
+        let pass1_slice = if use_follow_id {
+            follow_slice.min(rem_total)
+        } else if use_two_pass {
             (rem_total / (moves.len() as u64)).max(2_000)
         } else {
             rem_total
@@ -3635,7 +3685,7 @@ fn can_make_union_inner(
             }
             let c_end = arena.len();
             // Declarer moves never alter pins or `valid_shapes`, so `c_start..c_end` stays compressed.
-            let child_budget = if use_two_pass {
+            let child_budget = if use_follow_id || use_two_pass {
                 (*nodes).saturating_add(pass1_slice).min(node_budget)
             } else {
                 node_budget
@@ -3649,6 +3699,7 @@ fn can_make_union_inner(
                 ctx,
                 target,
                 root_tricks,
+                next_or_depth,
                 solver,
                 child_budget,
                 nodes,
@@ -3693,9 +3744,95 @@ fn can_make_union_inner(
             }
         }
 
-        // Pass 2: if no move won on Pass 1 and budget remains, retry aborted moves with fair slices.
+        // Escalating retry passes: for `use_follow_id`, quadruple `follow_slice` across surviving
+        // moves until one wins, all are refuted, or `node_budget` is exhausted; for `use_two_pass`,
+        // run one fair-share second pass over the remaining budget.
         let mut saw_abort = !aborted_moves.is_empty();
-        if !found && use_two_pass && !aborted_moves.is_empty() && *nodes < node_budget {
+        if !found && use_follow_id && !aborted_moves.is_empty() && *nodes < node_budget {
+            while !found && !aborted_moves.is_empty() && *nodes < node_budget {
+                follow_slice = if follow_slice >= u64::MAX / 8 {
+                    u64::MAX
+                } else {
+                    follow_slice.saturating_mul(4)
+                };
+                let mut next_ab = crate::state::MoveBuf::new();
+                let n_ab = aborted_moves.len();
+                for (idx_ab, &c) in aborted_moves.iter().enumerate() {
+                    if *nodes >= node_budget {
+                        next_ab.push(c);
+                        continue;
+                    }
+                    let c_start = arena.len();
+                    arena.reserve(n_cur);
+                    for idx in start..end {
+                        let ns = arena[idx].apply_declarer_card_unchecked(ctx, c);
+                        arena.push(ns);
+                    }
+                    let c_end = arena.len();
+                    let rem_left = node_budget.saturating_sub(*nodes);
+                    let slice_now = if n_ab == 1 && idx_ab == 0 {
+                        rem_left
+                    } else {
+                        follow_slice.min(rem_left)
+                    };
+                    let p_budget = (*nodes).saturating_add(slice_now).min(node_budget);
+                    let hint_mark = pending_hints.len();
+                    let child_tx = solver.begin_hint_tx();
+                    let child_res = can_make_union_inner(
+                        arena,
+                        c_start,
+                        c_end,
+                        ctx,
+                        target,
+                        root_tricks,
+                        next_or_depth,
+                        solver,
+                        p_budget,
+                        nodes,
+                        memo,
+                        pending_hints,
+                        decl_killers,
+                        follow_hints_only,
+                    );
+                    arena.truncate(c_start);
+                    match child_res {
+                        Some(true) => {
+                            solver.finish_hint_tx(child_tx, true);
+                            if decl_killers[ply][0] != Some(c) {
+                                decl_killers[ply][1] = decl_killers[ply][0];
+                                decl_killers[ply][0] = Some(c);
+                            }
+                            let k = *decl_key.get_or_insert_with(|| {
+                                crate::solver::public_strategy_key(&s0, ctx.trump)
+                            });
+                            pending_hints.push((k, c));
+                            chosen_decl_card = Some(c);
+                            found = true;
+                            break;
+                        }
+                        Some(false) => {
+                            let mutated = solver.hint_tx_mutated(child_tx);
+                            solver.finish_hint_tx(child_tx, false);
+                            if mutated {
+                                memo.clear();
+                            }
+                            pending_hints.truncate(hint_mark);
+                        }
+                        None => {
+                            let mutated = solver.hint_tx_mutated(child_tx);
+                            solver.finish_hint_tx(child_tx, false);
+                            if mutated {
+                                memo.clear();
+                            }
+                            pending_hints.truncate(hint_mark);
+                            next_ab.push(c);
+                        }
+                    }
+                }
+                aborted_moves = next_ab;
+            }
+            saw_abort = !found && !aborted_moves.is_empty();
+        } else if !found && use_two_pass && !aborted_moves.is_empty() && *nodes < node_budget {
             saw_abort = false;
             let n_ab = aborted_moves.len();
             for (idx_ab, &c) in aborted_moves.iter().enumerate() {
@@ -3724,6 +3861,7 @@ fn can_make_union_inner(
                     ctx,
                     target,
                     root_tricks,
+                    next_or_depth,
                     solver,
                     p2_budget,
                     nodes,
@@ -3874,6 +4012,7 @@ fn can_make_union_inner(
                 ctx,
                 target,
                 root_tricks,
+                or_depth,
                 solver,
                 node_budget,
                 nodes,

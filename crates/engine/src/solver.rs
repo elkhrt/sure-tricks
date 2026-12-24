@@ -639,7 +639,8 @@ pub struct Solver {
     /// When true alongside `follow_hints_only`, commits newly solved empty `hint_tt` slots when a
     /// verified joint union leaf succeeds (keeping per-line `hint_overlay` total without ever
     /// overwriting existing hints or leaking unverified single-shape Phase A probes).
-    commit_empty_follow_hints: bool,
+    /// `0` = off, `1` = all unhinted nodes, `2` = multi-move (`moves.len() > 1`) unhinted nodes.
+    commit_empty_follow_hints: u8,
     /// Strict fixed-strategy profiling mode (`follow_hints_only`): disables pre-hint positive
     /// shortcuts (`floating == [0;4]` DD handoff, `quick_tricks_ns_makes`, `ns_stop_cashout`),
     /// keys `PartitionTT` by exact `public_strategy_key`, commits unhinted declarer choices
@@ -649,6 +650,7 @@ pub struct Solver {
     /// When false, `can_make` leaves `hints` and `pending_hints` completely untouched.
     record_hints: bool,
     strict_follow_no_pos_shortcuts: bool,
+    or_id_depth: u8,
     #[cfg(not(target_arch = "wasm32"))]
     deadline: Option<std::time::Instant>,
     strict_pub_void: u8,
@@ -678,9 +680,10 @@ impl Solver {
             root_target: 0,
             follow_hints_only: false,
             last_hint_restricted: false,
-            commit_empty_follow_hints: false,
+            commit_empty_follow_hints: 0,
             record_hints: true,
             strict_follow_no_pos_shortcuts: false,
+            or_id_depth: 0,
             #[cfg(not(target_arch = "wasm32"))]
             deadline: None,
             strict_pub_void: 0,
@@ -742,7 +745,7 @@ impl Solver {
         let prev_fh = self.follow_hints_only;
         let prev_commit = self.commit_empty_follow_hints;
         self.follow_hints_only = true;
-        self.commit_empty_follow_hints = true;
+        self.commit_empty_follow_hints = 1;
         self.root_rem = state.remaining_tricks();
         self.reset_search_limits(Some(node_budget));
         let mut chosen: Option<Card> = None;
@@ -883,6 +886,27 @@ impl Solver {
         self.hints.retain_only_writes_since(cp);
     }
 
+    #[inline]
+    pub(crate) fn commit_unanimous_empty_hints(&mut self, pending: &mut [(u64, Card)]) {
+        pending.sort_unstable_by_key(|&(k, _)| k);
+        let mut i = 0;
+        while i < pending.len() {
+            let (k, c0) = pending[i];
+            let mut j = i + 1;
+            let mut same = true;
+            while j < pending.len() && pending[j].0 == k {
+                if pending[j].1 != c0 {
+                    same = false;
+                }
+                j += 1;
+            }
+            if same {
+                self.write_hint_slot_if_empty(k, c0);
+            }
+            i = j;
+        }
+    }
+
     pub fn clear_hint_write_log(&mut self) {
         self.hints.clear_write_log();
     }
@@ -902,9 +926,21 @@ impl Solver {
     /// reached after defender play leaves the existing hint tree. Returns the previous setting.
     #[inline]
     pub fn set_commit_empty_follow_hints(&mut self, enable: bool) -> bool {
-        let prev = self.commit_empty_follow_hints;
-        self.commit_empty_follow_hints = enable;
+        let prev = self.commit_empty_follow_hints != 0;
+        self.commit_empty_follow_hints = u8::from(enable);
         prev
+    }
+
+    #[inline]
+    pub(crate) fn set_commit_multi_follow_hints(&mut self) -> u8 {
+        let prev = self.commit_empty_follow_hints;
+        self.commit_empty_follow_hints = 2;
+        prev
+    }
+
+    #[inline]
+    pub(crate) fn restore_commit_follow_hints(&mut self, prev: u8) {
+        self.commit_empty_follow_hints = prev;
     }
 
     /// Replays upsert entries strictly into unlocked empty keys (never modifying or evicting any
@@ -1253,6 +1289,13 @@ impl Solver {
         ctx: &RootContext,
         target_total_ns: u8,
     ) -> (bool, Option<Card>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dl) = self.deadline {
+            if std::time::Instant::now() >= dl {
+                self.aborted = true;
+                return (false, None);
+            }
+        }
         // Fast concrete DD witness pre-check + fair root-move slicing on deep symbolic roots:
         // 1. If ANY sampled concrete witness fails DD, `can_make` is 100%-soundly `false` in ~1ms!
         // 2. If `max_nodes` is set on a declarer lead with `rem >= 6`, prune any root move that
@@ -1269,7 +1312,7 @@ impl Solver {
         // that already ran `phase_a_dd_loss`.
         if self.follow_hints_only
             && self.config.use_quick_tricks
-            && (state.has_cond() || self.commit_empty_follow_hints)
+            && (state.has_cond() || self.commit_empty_follow_hints != 0)
             && rem >= 5
             && state.tricks_ns < target_total_ns
             && state.tricks_ns + rem >= target_total_ns
@@ -1496,7 +1539,7 @@ impl Solver {
                         let (k, card) = self.pending_hints[i];
                         self.write_hint_slot(k, card);
                     }
-                } else if self.commit_empty_follow_hints {
+                } else if self.commit_empty_follow_hints != 0 {
                     for i in 0..self.pending_hints.len() {
                         let (k, card) = self.pending_hints[i];
                         self.write_hint_slot_if_empty(k, card);
@@ -1508,6 +1551,7 @@ impl Solver {
             return (ok, legal_mv);
         }
         self.pending_hints.clear();
+        self.or_id_depth = 0;
         self.strict_pub_void = 0;
         if let Some(g) = self.strict_guard.as_mut() {
             g.reset_call_flags();
@@ -1536,7 +1580,7 @@ impl Solver {
                     let (k, card) = self.pending_hints[i];
                     self.write_hint_slot(k, card);
                 }
-            } else if self.commit_empty_follow_hints {
+            } else if self.commit_empty_follow_hints != 0 {
                 for i in 0..self.pending_hints.len() {
                     let (k, card) = self.pending_hints[i];
                     self.write_hint_slot_if_empty(k, card);
@@ -1746,7 +1790,7 @@ impl Solver {
         hints: &[(u64, Card)],
     ) {
         self.strict_follow_no_pos_shortcuts = true;
-        self.commit_empty_follow_hints = true;
+        self.commit_empty_follow_hints = 1;
         self.apply_hint_slice(hints);
         self.strict_guard = Some(Box::new(StrictProfileGuard::new(hull, hints)));
     }
@@ -1764,7 +1808,7 @@ impl Solver {
         snap: &StrictGuardSnapshot,
     ) {
         self.strict_follow_no_pos_shortcuts = true;
-        self.commit_empty_follow_hints = false;
+        self.commit_empty_follow_hints = 0;
         self.hints.load_entries(hints);
         if let Some(g) = self.strict_guard.as_mut() {
             g.reset_from_snapshot(snap);
@@ -1843,7 +1887,7 @@ impl Solver {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if (self.nodes & 0xFFF) == 0 {
+        if (self.nodes & 0x3F) == 0 {
             if let Some(dl) = self.deadline {
                 if std::time::Instant::now() >= dl {
                     self.aborted = true;
@@ -2003,7 +2047,7 @@ impl Solver {
                         && self.record_hints
                         && !strict_follow
                         && state.lead.is_declarer_side()
-                        && (!self.follow_hints_only || self.commit_empty_follow_hints)
+                        && (!self.follow_hints_only || self.commit_empty_follow_hints != 0)
                     {
                         if let Some(c) = best {
                             // Partition-TT hits may come from rank-isomorphic positions; only
@@ -2440,21 +2484,9 @@ impl Solver {
         if player.is_declarer_side() {
             if strict_follow {
                 if let Some(g) = self.strict_guard.as_mut() {
-                    if g.read_only {
-                        let hand = state.ns_cards[player.ns_index()];
-                        let n_legal = match state.led_suit() {
-                            Some(ls) if hand[ls.index()] != 0 => hand[ls.index()].count_ones(),
-                            _ => {
-                                hand[0].count_ones()
-                                    + hand[1].count_ones()
-                                    + hand[2].count_ones()
-                                    + hand[3].count_ones()
-                            }
-                        };
-                        if n_legal > 1 {
-                            g.ro_unhinted_stop = true;
-                            return (false, None, [0; 4], true);
-                        }
+                    if g.read_only && moves.len() > 1 {
+                        g.ro_unhinted_stop = true;
+                        return (false, None, [0; 4], true);
                     }
                     if g.is_locked_for_new_hint(state) {
                         g.lock_stop = true;
@@ -2485,17 +2517,29 @@ impl Solver {
             let high_slack = need_rem.saturating_add(2) <= rem;
             let id_depth: u8 = if high_slack && rem >= 8 { 3 } else { 2 };
             let saved_limit = self.config.max_nodes;
+            // Under `follow_hints_only` with a large verification budget (`>= 1.5M` or unbounded),
+            // hinted plies have branching factor 1, so the first two unhinted declarer OR-nodes
+            // (`or_id_depth < 2`) still get escalating fair slices even deep after `root_rem`
+            // without adding slice re-search overhead to tight Phase A shape probes.
+            let follow_unhinted_id = self.follow_hints_only
+                && !strict_follow
+                && self.or_id_depth < 2
+                && saved_limit.map_or(true, |lim| lim >= 1_500_000)
+                && (state.trick_len == 0 || (self.or_id_depth == 0 && high_slack));
             let use_id = self.config.use_quick_tricks
-                && (state.trick_len == 0 || self.nodes == 1)
                 && rem >= 5
-                && rem.saturating_add(id_depth) >= self.root_rem
+                && (follow_unhinted_id
+                    || ((state.trick_len == 0 || self.nodes == 1)
+                        && rem.saturating_add(id_depth) >= self.root_rem))
                 && moves.len() >= 2
                 && moves.len() <= 16
                 && saved_limit.map_or(true, |lim| lim.saturating_sub(self.nodes) >= 16_384);
             let mut survived = [true; 16];
             let mut slice: u64 = if !use_id {
                 u64::MAX
-            } else if rem.saturating_add(1) >= self.root_rem {
+            } else if rem.saturating_add(1) >= self.root_rem
+                || (follow_unhinted_id && self.or_id_depth == 0)
+            {
                 2_048
             } else {
                 1_024
@@ -2701,8 +2745,14 @@ impl Solver {
                             Some(self.nodes.saturating_add(slice.min(rem_now)));
                         self.aborted = false;
                     }
+                    if use_id {
+                        self.or_id_depth = self.or_id_depth.saturating_add(1);
+                    }
                     let (ok, _, mut child_min_rank, child_restr) =
                         self.can_make_inner(&next, ctx, target_total_ns);
+                    if use_id {
+                        self.or_id_depth = self.or_id_depth.saturating_sub(1);
+                    }
                     let child_ab = self.aborted;
                     if !final_pass {
                         self.config.max_nodes = saved_limit;
@@ -2737,7 +2787,9 @@ impl Solver {
                         self.record_killer(ply, player.index(), c);
                         if self.record_hints
                             && !strict_follow
-                            && (!self.follow_hints_only || self.commit_empty_follow_hints)
+                            && (!self.follow_hints_only
+                                || self.commit_empty_follow_hints == 1
+                                || (self.commit_empty_follow_hints == 2 && moves.len() > 1))
                         {
                             let k = *decl_key
                                 .get_or_insert_with(|| public_strategy_key(state, ctx.trump));

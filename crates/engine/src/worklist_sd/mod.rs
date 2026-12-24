@@ -184,6 +184,15 @@ fn leads_for_root_lead(root_lead: Option<Card>) -> Vec<Card> {
 }
 
 #[inline]
+pub(super) fn escalate_budget(budget: u64) -> u64 {
+    if budget >= u64::MAX / 2 {
+        u64::MAX
+    } else {
+        budget.saturating_mul(2).max(1)
+    }
+}
+
+#[inline]
 pub(super) fn count_pins(pe: &[u16; 4], pw: &[u16; 4]) -> u32 {
     pe.iter().chain(pw.iter()).map(|m| m.count_ones()).sum()
 }
@@ -1044,13 +1053,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 return false;
             }
             self.do_global_dd_step();
+            if self.lines.is_empty() {
+                self.check_done();
+            }
             return true;
         }
 
         let did_work = self.dispatch_primary_work();
         self.run_post_step_maintenance();
         self.check_done();
-        did_work
+        debug_assert!(did_work || self.done || !self.lines.is_empty());
+        did_work || !self.done
     }
 
     /// Dispatches one primary work item using Smooth Weighted Round-Robin across all ready queues.
@@ -1144,7 +1157,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 if !self.deferred_spawns.is_empty() && self.pop_deferred_spawn(None) {
                     return true;
                 }
-                return false;
+                // Non-empty `pending_alt_leads` here means `pop_pending_alt_lead` already ran and
+                // re-queued an escalated retry this step.
+                return !self.pending_alt_leads.is_empty();
             };
             match class {
                 WorkClass::AltLead => {

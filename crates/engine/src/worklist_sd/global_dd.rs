@@ -809,7 +809,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         self.push_global_item(
                             0,
                             it.weight,
-                            it.budget.saturating_mul(2).min(u64::MAX / 2),
+                            escalate_budget(it.budget),
                             it.state,
                         );
                     }
@@ -960,8 +960,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     return;
                 }
             }
-            // Unsplittable: re-queue at 2x budget (iterative deepening).
-            self.push_global_item(0, w, item.budget.saturating_mul(2).min(u64::MAX / 2), st);
+            // Unsplittable: if aborted, escalate to exact unbounded; otherwise it is live.
+            if ab && item.budget < u64::MAX {
+                self.push_global_item(0, w, escalate_budget(item.budget), st);
+            } else if ce {
+                self.push_global_item(1, w, escalate_budget(item.budget), st);
+            } else {
+                self.record_dd_dead(&st, w);
+            }
             return;
         }
 
@@ -985,7 +991,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // Case 2: All sampled witnesses won DD -> try certifying SD-live, else escalate/split.
         if any_win && !any_lose {
             let n_sh = st.valid_shapes.iter_ones().count();
-            if n_sh <= 4 {
+            let mut exact_refuted = false;
+            if n_sh <= 4 || w <= 1 {
                 // Fast unpinned bootstrap: if no line exists yet and an unpinned single shape has
                 // all sampled witnesses winning DD, check single-card counterfactual flips first.
                 // If any flip loses DD, split immediately (zero wasted symbolic solve); if every
@@ -1050,9 +1057,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     self.route_global_live_block(st, leads);
                     return;
                 }
-                if !self.solver.aborted() && !ok && w == 1 {
-                    self.record_dd_dead(&st, w);
-                    return;
+                if !self.solver.aborted() && !ok {
+                    exact_refuted = true;
+                    if w <= 1 {
+                        self.record_dd_dead(&st, w);
+                        return;
+                    }
                 }
                 // If a 1-shape region with 2/2 winning witnesses aborted, first test counterfactual
                 // flips: if a concrete DD-losing layout exists inside `st`, split immediately!
@@ -1098,7 +1108,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                         self.push_global_item(
                             item.win_tier,
                             w,
-                            item.budget.saturating_mul(2).min(u64::MAX / 2),
+                            escalate_budget(item.budget),
                             st,
                         );
                         return;
@@ -1131,10 +1141,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     return;
                 }
             }
+            if exact_refuted || item.budget == u64::MAX {
+                self.record_dd_dead(&st, w);
+                return;
+            }
             self.push_global_item(
                 item.win_tier.max(2),
                 w,
-                item.budget.saturating_mul(2).min(u64::MAX / 2),
+                escalate_budget(item.budget),
                 st,
             );
             return;
@@ -1154,7 +1168,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 return;
             }
         }
-        self.push_global_item(1, w, item.budget.saturating_mul(2).min(u64::MAX / 2), st);
+        if item.budget < u64::MAX {
+            self.push_global_item(1, w, escalate_budget(item.budget), st);
+        }
     }
 
     /// Anytime root-play coverage: periodically picks the least-explored legal root move not yet

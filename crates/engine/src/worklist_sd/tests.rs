@@ -1985,3 +1985,90 @@
         assert!(total_nonempty_rungs >= 150);
         assert!(total_checked_layouts >= 2_000);
     }
+
+    #[test]
+    fn worklist_step_return_matches_is_done_and_escalates_cleanly() {
+        assert_eq!(escalate_budget(0), 1);
+        assert_eq!(escalate_budget(250_000), 500_000);
+        assert_eq!(escalate_budget(u64::MAX / 2), u64::MAX);
+        assert_eq!(escalate_budget(u64::MAX), u64::MAX);
+
+        let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let cfg = AnytimeSuitPlayConfig {
+            initial_dd_win_budget: 8_000,
+            initial_dd_dead_budget: 4_000,
+            initial_leaf_budget: 8_000,
+            ..AnytimeSuitPlayConfig::default()
+        };
+        for case in 0..40usize {
+            let n_cards = 4 + (case % 2);
+            let mut deck: Vec<(usize, u8)> = (0..4)
+                .flat_map(|s| ((13 - n_cards as u8 - 1)..13).map(move |r| (s, r)))
+                .collect();
+            for i in (1..deck.len()).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                deck.swap(i, j);
+            }
+            let (mut north, mut south, mut opp) = ([0u16; 4], [0u16; 4], [0u16; 4]);
+            for &(s, r) in &deck[..n_cards] {
+                north[s] |= 1 << r;
+            }
+            for &(s, r) in &deck[n_cards..2 * n_cards] {
+                south[s] |= 1 << r;
+            }
+            for &(s, r) in &deck[2 * n_cards..4 * n_cards] {
+                opp[s] |= 1 << r;
+            }
+            let trump = (case % 5 < 4).then(|| Suit::from_usize(case % 5));
+            let lead = [Player::West, Player::North, Player::East, Player::South][case % 4];
+            let full_dp = DealProblem {
+                north,
+                south,
+                opp_cards: opp,
+                trump,
+                lead,
+                pinned_east: [0; 4],
+                pinned_west: [0; 4],
+                allowed_east_shapes: None,
+            };
+            let allowed_east_shapes = if case % 3 == 0 {
+                let (fctx, _) = RootContext::build(&full_dp).unwrap();
+                Some(fctx.shapes.iter().copied().step_by(2).collect())
+            } else {
+                None
+            };
+            let (ctx, mut root) = RootContext::build(&DealProblem {
+                allowed_east_shapes,
+                ..full_dp
+            })
+            .unwrap();
+            // Exercise p=0, p=1, p=2, and p=3 (4th-seat follow-suit) roots.
+            for _ in 0..(case % 4) {
+                let mut mvs = Vec::new();
+                root.legal_moves_equiv(&ctx, &mut mvs);
+                if let Some(&c) = mvs.first() {
+                    root = root.apply_move(&ctx, c).unwrap();
+                }
+            }
+            let target = ((n_cards as u8) / 2 + (case as u8 % 3)).clamp(1, n_cards as u8);
+            let mut wl = WorklistSymbolicSuitPlay::new(&root, &ctx, target, cfg.clone());
+            let mut steps = 0u64;
+            while !wl.is_done() {
+                let did = wl.step();
+                steps += 1;
+                assert!(
+                    did || wl.is_done(),
+                    "case={case} step={steps}: step() returned false while !is_done()!"
+                );
+                assert!(steps < 5_000, "case={case}: non-terminating step() spin!");
+            }
+            assert!(!wl.step());
+            assert_eq!(wl.step_count(), steps);
+        }
+    }
