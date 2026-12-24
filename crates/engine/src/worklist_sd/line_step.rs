@@ -1502,13 +1502,17 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 })
                 .map(|s| s.valid_shapes.count_ones())
                 .sum();
+            let cur_lb = self.lines[idx].lb();
+            let low_cov_core = cur_lb.saturating_mul(8) < self.total_layouts;
+            let max_esc_shapes = if low_cov_core { 3 } else { 2 };
+            let max_esc_mult = if low_cov_core { 3 } else { 2 };
             if conflict_parent.is_none()
                 && (seed_npins == 1 || esc_2pin)
                 && seed_w > 1
                 && seed_w.saturating_mul(256) >= self.total_layouts
                 && !self.lines[idx].has_vc_unmergeable
-                && core_shapes <= 2
-                && self.lines[idx].lb() <= seed_w.saturating_mul(2)
+                && core_shapes <= max_esc_shapes
+                && cur_lb <= seed_w.saturating_mul(max_esc_mult)
             {
                 let esc_b = sweep_b.max(500_000);
                 let saved_overlay = std::mem::take(&mut self.lines[idx].hint_overlay);
@@ -2636,7 +2640,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             rpe.iter().chain(rpw.iter()).map(|m| m.count_ones()).sum();
                         rnp <= 1
                             && self.lines[idx].combo.states.iter().any(|s| {
-                                s.valid_shapes.count_ones() > 1
+                                (s.valid_shapes.count_ones() > 1
+                                    || self.lines[idx].combo.states.len() == 1)
                                     && explicit_pins_relative_to_root(s, &self.root, self.ctx)
                                         == (rpe, rpw)
                             })

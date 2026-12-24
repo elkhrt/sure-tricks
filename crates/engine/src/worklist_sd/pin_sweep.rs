@@ -516,8 +516,12 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     .saturating_mul(2)
                     .min(u64::MAX / 2)
             };
-            let spawn_2pin = (was_queued_2pin
+            let allow_resweep_spawn = (was_queued_2pin
                 && cand_w.saturating_mul(4) >= self.lines[bi].lb().max(1))
+                || (count_pins(&pe, &pw) == 1
+                    && self.lines[bi].forbidden.is_empty()
+                    && self.lines[bi].combo.states.len() == 1
+                    && cand_w.saturating_mul(4) >= self.lines[bi].lb().max(1))
                 || {
                     // When an unforbidden low-coverage line (`< 1/16`) already set
                     // `has_vc_unmergeable` on a `>= 3`-pin bootstrap sliver, in-place supersede is
@@ -535,7 +539,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             count_pins(&se, &sw) > n_pe.max(1)
                         })
                 };
-            self.sweep_pin_with_hints(bi, pe, pw, next_b, false, spawn_2pin, true);
+            self.sweep_pin_with_hints(bi, pe, pw, next_b, false, allow_resweep_spawn, true);
         }
     }
 

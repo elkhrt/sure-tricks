@@ -510,6 +510,14 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
             .copied()
             .filter(|s| s.valid_shapes.count_ones() > 1)
             .max_by_key(|s| count_layouts(s, self.ctx))
+            .or_else(|| {
+                self.lines[idx]
+                    .combo
+                    .states
+                    .iter()
+                    .copied()
+                    .max_by_key(|s| count_layouts(s, self.ctx))
+            })
         else {
             return false;
         };
@@ -1301,7 +1309,18 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 if !try_synth(cand_sh, &mut self.solver, synth_b, &mut cert_nodes) {
                     // Logarithmic binary search in `(last_ok_k, kk)` (at most 3 probes) to capture
                     // the maximal compatible heavy-shape prefix right up to the first outlier.
-                    if last_ok_k >= 8 {
+                    if last_ok_k == 0 && kk > 4 {
+                        // Top-8 hit an early outlier or budget cliff: probe the top-4 mainstream
+                        // shapes jointly so `1`-pin/low-coverage cores still synthesize a shape-
+                        // oblivious strategy and warm mainstream suit lengths before Stage 2.
+                        let (m_sh, m_w) = prefix_with_cert(4, cert_sh, cert_w);
+                        if m_sh != cert_sh
+                            && try_synth(m_sh, &mut self.solver, synth_b, &mut cert_nodes)
+                        {
+                            cert_sh = m_sh;
+                            cert_w = m_w;
+                        }
+                    } else if last_ok_k >= 8 {
                         let (mut lo, mut hi) = (last_ok_k, kk);
                         while hi > lo + 2 {
                             let mid = (lo + hi) / 2;

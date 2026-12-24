@@ -1220,7 +1220,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         // when the initial global-DD seed shape was specific to Line 0's entry order (e.g. `4♠` T2
         // `♣A` vs `♥K`), a sibling shape or primary family already merged into `L*` spawns `lead`
         // directly without repeating a cold multi-ply causal drill-down from `root`.
-        if !suit_active[lead.suit_idx()] || prev_b > 0 {
+        if !suit_active[lead.suit_idx()] || prev_b > 0 || self.root.trick_len > 0 {
         if let Some(bi) = self.best_line_idx() {
             let mut peer_seeds: Vec<(u128, State)> = Vec::new();
             for st in &self.lines[bi].combo.states {
