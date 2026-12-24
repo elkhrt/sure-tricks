@@ -1999,10 +1999,37 @@ pub fn certify_following_hints_profile(
     k_max: u8,
     deadline: std::time::Instant,
 ) -> [ShapeSet; 14] {
-    certify_following_hints_profile_with_solver(after, ctx, hints, k_min, k_max, deadline).0
+    certify_following_hints_profile_bounds_with_solver(after, ctx, hints, k_min, k_max, deadline).0
 }
 
+/// Exact zero-fusion multi-rung shape profiler with certified lower and upper bounds.
+///
+/// Returns `(cert_lb, poss_ub)` across all trick targets `k ∈ k_min..=k_max.min(13)` (entries
+/// outside that range are `ShapeSet::EMPTY`):
+/// - `cert_lb[k]`: shapes in `after.valid_shapes` proven to make `>= k` tricks across all layouts
+///   under one single universal public strategy `σ*` strictly extending `hints` (`σ*|_dom(hints) =
+///   hints`), with zero fusion across shapes or rungs (`cert_lb[k + 1] ⊆ cert_lb[k]`).
+/// - `poss_ub[k]`: universal upper bound over all completions of `hints` — every non-empty shape
+///   `s ∈ after.valid_shapes \ poss_ub[k]` is proven without truncation to have at least one layout
+///   where *every* public strategy `σ` extending `hints` (including `σ*`) wins `< k` tricks. Always
+///   satisfies `cert_lb[k] ⊆ poss_ub[k] ⊆ after.valid_shapes` and `poss_ub[k + 1] ⊆ poss_ub[k]`.
+/// - Deterministic across runs and thread counts on completion; smoothly escalates budgets with no
+///   fixed node cap.
 #[cfg(not(target_arch = "wasm32"))]
+pub fn certify_following_hints_profile_bounds(
+    after: &State,
+    ctx: &RootContext,
+    hints: &[(u64, Card)],
+    k_min: u8,
+    k_max: u8,
+    deadline: std::time::Instant,
+) -> ([ShapeSet; 14], [ShapeSet; 14]) {
+    let (lb, ub, _) =
+        certify_following_hints_profile_bounds_with_solver(after, ctx, hints, k_min, k_max, deadline);
+    (lb, ub)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn certify_following_hints_profile_with_solver(
     after: &State,
     ctx: &RootContext,
@@ -2011,6 +2038,118 @@ pub(crate) fn certify_following_hints_profile_with_solver(
     k_max: u8,
     deadline: std::time::Instant,
 ) -> ([ShapeSet; 14], Solver) {
+    let (lb, _, sv) =
+        certify_following_hints_profile_bounds_with_solver(after, ctx, hints, k_min, k_max, deadline);
+    (lb, sv)
+}
+
+/// Deterministic branching-factor-1 read-only strict-hint + cashout/`σ_hull`/`σ_pstop` wave
+/// across `idxs` (parallel on `PHASE_A_POOL` when multi-core, bit-identical across thread counts).
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn run_strict_ro_wave<F, G>(
+    solver: &mut Solver,
+    get_state: G,
+    idxs: &[usize],
+    ctx: &RootContext,
+    k: u8,
+    ro_cap: u64,
+    wave_dl: std::time::Instant,
+    hard_dl: std::time::Instant,
+    mut on_item: F,
+) where
+    G: Fn(usize) -> State + Sync,
+    F: FnMut(usize, bool, bool) -> bool,
+{
+    use crate::strict_profile::ReadOnlyCommitLog;
+    use rayon::prelude::*;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    if idxs.len() < 4 {
+        return;
+    }
+    let Some((cur_hints, gsnap)) = solver.snapshot_strict_profile() else {
+        return;
+    };
+    if cur_hints.is_empty() {
+        return;
+    }
+    static RO_SNAP_ID: AtomicU64 = AtomicU64::new(1);
+    let snap_id = RO_SNAP_ID.fetch_add(1, Ordering::Relaxed);
+    thread_local! {
+        static RO_PROF_SOLVER: RefCell<(u64, Option<Solver>)> = const { RefCell::new((0, None)) };
+    }
+    let eval_chunk = |chunk: &[usize]| -> Vec<(usize, bool, bool, ReadOnlyCommitLog)> {
+        RO_PROF_SOLVER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let (ref mut last_id, ref mut wsv_opt) = *slot;
+            let wsv = wsv_opt.get_or_insert_with(|| {
+                Solver::new(crate::solver::SolveConfig {
+                    tt_mb: 1,
+                    max_nodes: Some(ro_cap),
+                    use_quick_tricks: true,
+                    use_dd_upper_bound: true,
+                })
+            });
+            wsv.clear_tt_only();
+            wsv.set_deadline(Some(hard_dl));
+            if *last_id != snap_id {
+                wsv.load_read_only_strict_profile(&cur_hints, &gsnap);
+                *last_id = snap_id;
+            }
+            chunk
+                .iter()
+                .map(|&i| {
+                    let st = get_state(i);
+                    wsv.reset_read_only_strict_guard(&gsnap);
+                    wsv.reset_search_limits(Some(ro_cap));
+                    let ok = wsv.can_make_following_hints(&st, ctx, k);
+                    if ok {
+                        let log = wsv.take_read_only_qt_log();
+                        (i, true, false, log)
+                    } else {
+                        let in_dead = wsv.last_strict_exact_refuted();
+                        (i, false, in_dead, ReadOnlyCommitLog::default())
+                    }
+                })
+                .collect()
+        })
+    };
+    for wave in idxs.chunks(32) {
+        if Instant::now() >= hard_dl {
+            break;
+        }
+        let chunks: Vec<Vec<(usize, bool, bool, ReadOnlyCommitLog)>> =
+            if crate::worklist_sd::parallel::parallel_phase_a::is_parallel() {
+                crate::worklist_sd::parallel::parallel_phase_a::install_in_pool(|| {
+                    wave.par_chunks(8).map(eval_chunk).collect()
+                })
+            } else {
+                wave.chunks(8).map(eval_chunk).collect()
+            };
+        for (i, ok, in_dead, log) in chunks.into_iter().flatten() {
+            let committed = ok && solver.merge_read_only_qt_log(&log, ctx);
+            if !on_item(i, committed, !ok && in_dead) {
+                return;
+            }
+        }
+        if Instant::now() >= wave_dl {
+            break;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn certify_following_hints_profile_bounds_with_solver(
+    after: &State,
+    ctx: &RootContext,
+    hints: &[(u64, Card)],
+    k_min: u8,
+    k_max: u8,
+    deadline: std::time::Instant,
+) -> ([ShapeSet; 14], [ShapeSet; 14], Solver) {
     use rayon::prelude::*;
     use std::time::Instant;
 
@@ -2021,30 +2160,18 @@ pub(crate) fn certify_following_hints_profile_with_solver(
         use_dd_upper_bound: true,
     });
     let mut out = [ShapeSet::EMPTY; 14];
+    let mut poss = [ShapeSet::EMPTY; 14];
     let hi = k_max.min(13);
     if k_min > hi || after.valid_shapes.is_empty() || after.has_cond() {
-        return (out, solver);
+        return (out, poss, solver);
     }
     let hull = after.valid_shapes;
     solver.enable_strict_profile(hull, hints);
-    let floor_tricks = after.tricks_ns.min(hi);
-    if k_min <= floor_tricks {
-        for slot in &mut out[k_min as usize..=floor_tricks as usize] {
-            *slot = hull;
-        }
-    }
-    let max_possible = after
-        .tricks_ns
-        .saturating_add(after.remaining_tricks_ctx(ctx))
-        .min(hi);
-    let lo = k_min.max(after.tricks_ns.saturating_add(1));
-    if lo > max_possible {
-        return (out, solver);
-    }
 
     // Build deterministic per-shape states with exact shape-forced pins propagated, ordered by
     // descending layout weight (`(Reverse(weight), shape_idx)`).
     let mut items: Vec<(u128, usize, State)> = Vec::new();
+    let mut valid_hull = ShapeSet::EMPTY;
     for si in hull.iter_ones() {
         let mut one = ShapeSet::EMPTY;
         one.set(si);
@@ -2053,25 +2180,50 @@ pub(crate) fn certify_following_hints_profile_with_solver(
         st.propagate_forced_pins(ctx);
         let w = crate::count::count_layouts(&st, ctx);
         if w > 0 {
+            valid_hull.set(si);
             items.push((w, si, st));
         }
     }
     if items.is_empty() {
-        return (out, solver);
+        return (out, poss, solver);
+    }
+    let floor_tricks = after.tricks_ns.min(hi);
+    if k_min <= floor_tricks {
+        for k in k_min as usize..=floor_tricks as usize {
+            out[k] = valid_hull;
+            poss[k] = valid_hull;
+        }
+    }
+    let max_possible = after
+        .tricks_ns
+        .saturating_add(after.remaining_tricks_ctx(ctx))
+        .min(hi);
+    let lo = k_min.max(after.tricks_ns.saturating_add(1));
+    if lo > max_possible {
+        return (out, poss, solver);
     }
     items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let n = items.len();
     let mut cert_k = vec![lo - 1; n];
     let mut dd_ub = vec![max_possible; n];
 
-    // 1. Fast parallel multi-polarity concrete double-dummy upper-bound screen per shape so
-    //    unmakeable high overtrick rungs are eliminated immediately without wasting symbolic budget.
+    // 1. Fast parallel concrete double-dummy upper-bound screen per shape so impossible top
+    //    overtrick rungs drop in ~2ms (bit-identical across thread counts, deadline-safe).
+    let dl_dd_cap = |want: u64, dl: Instant| -> u64 {
+        let rem_us = dl.saturating_duration_since(Instant::now()).as_micros() / 8;
+        if rem_us == 0 {
+            0
+        } else {
+            want.min(rem_us.min(u64::MAX as u128) as u64)
+        }
+    };
     let screen_dd_ub = |dd: &mut crate::dd::DdSolver,
                         st: &State,
                         si: usize,
                         cur_lo: u8,
                         cur_hi: u8,
-                        dd_cap: u64|
+                        dd_cap: u64,
+                        dl: Instant|
      -> u8 {
         if cur_hi < cur_lo {
             return cur_hi;
@@ -2087,7 +2239,11 @@ pub(crate) fn certify_following_hints_profile_with_solver(
         for (ew, ww) in ws {
             let dd_st = shared.to_dd_state(ew, ww);
             while ub >= cur_lo {
-                dd.reset_search_limits(Some(dd_cap));
+                let eff = dl_dd_cap(dd_cap, dl);
+                if eff == 0 {
+                    return ub;
+                }
+                dd.reset_search_limits(Some(eff));
                 let (ok, _) = dd.can_make(&dd_st, ub);
                 if dd.aborted() || ok {
                     break;
@@ -2102,10 +2258,11 @@ pub(crate) fn certify_following_hints_profile_with_solver(
     };
 
     if Instant::now() < deadline {
-        // Lightweight multi-polarity DD upper-bound screen (identical per-shape result regardless
-        // of thread count; eliminates impossible top overtrick rungs in ~3ms).
-        let init_dd_cap = 4_096u64;
+        let init_dd_cap = 2_048u64;
         let screen_one = |dd: &mut crate::dd::DdSolver, i: usize| -> u8 {
+            if Instant::now() >= deadline {
+                return max_possible;
+            }
             let shared = crate::exact_oracle::SharedState::from_state(&items[i].2, ctx);
             let mut ws = crate::exact_oracle::extract_up_to_two_witnesses(&items[i].2, ctx);
             ws.truncate(1);
@@ -2162,9 +2319,6 @@ pub(crate) fn certify_following_hints_profile_with_solver(
         st
     };
 
-    // Deterministic branching-factor-1 read-only strict-hint + `σ_QT` wave across `idxs` for
-    // rung `k` (parallel on `PHASE_A_POOL` when multi-core, identical per-chunk evaluation on 1c;
-    // writes zero new hints and merges validated cashout locks strictly in canonical index order).
     let run_ro_wave = |solver: &mut Solver,
                        cert_k: &mut [u8],
                        dd_ub: &mut [u8],
@@ -2172,80 +2326,28 @@ pub(crate) fn certify_following_hints_profile_with_solver(
                        k: u8,
                        ro_cap: u64,
                        rung_dl: Instant| {
-        if idxs.len() < 4 {
-            return;
-        }
-        let Some((cur_hints, gsnap)) = solver.snapshot_strict_profile() else {
-            return;
-        };
-        if cur_hints.is_empty() {
-            return;
-        }
-        use crate::strict_profile::ReadOnlyCommitLog;
-        use std::cell::RefCell;
-        thread_local! {
-            static RO_PROF_SOLVER: RefCell<Option<Solver>> = const { RefCell::new(None) };
-        }
-        let eval_chunk = |chunk: &[usize]| -> Vec<(usize, bool, bool, ReadOnlyCommitLog)> {
-            RO_PROF_SOLVER.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                let wsv = slot.get_or_insert_with(|| {
-                    Solver::new(crate::solver::SolveConfig {
-                        tt_mb: 1,
-                        max_nodes: Some(ro_cap),
-                        use_quick_tricks: true,
-                        use_dd_upper_bound: true,
-                    })
-                });
-                wsv.clear();
-                wsv.load_read_only_strict_profile(&cur_hints, &gsnap);
-                chunk
-                    .iter()
-                    .map(|&i| {
-                        wsv.reset_read_only_strict_guard(&gsnap);
-                        wsv.reset_search_limits(Some(ro_cap));
-                        let ok = wsv.can_make_following_hints(&items[i].2, ctx, k);
-                        if ok {
-                            let log = wsv.take_read_only_qt_log();
-                            (i, true, false, log)
-                        } else {
-                            let uncond_dead = !wsv.aborted() && !wsv.last_hint_restricted();
-                            (i, false, uncond_dead, ReadOnlyCommitLog::default())
-                        }
-                    })
-                    .collect()
-            })
-        };
-        // Process fixed 32-shape deterministic waves so `1c == 3c == 8c` and `rung_deadline` is respected.
-        for wave in idxs.chunks(32) {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let chunks: Vec<Vec<(usize, bool, bool, ReadOnlyCommitLog)>> =
-                if crate::worklist_sd::parallel::parallel_phase_a::is_parallel() {
-                    crate::worklist_sd::parallel::parallel_phase_a::install_in_pool(|| {
-                        wave.par_chunks(8).map(eval_chunk).collect()
-                    })
-                } else {
-                    wave.chunks(8).map(eval_chunk).collect()
-                };
-            for (i, ok, uncond_dead, log) in chunks.into_iter().flatten() {
-                if ok {
-                    if solver.merge_read_only_qt_log(&log) {
-                        cert_k[i] = cert_k[i].max(k);
-                    }
-                } else if uncond_dead {
+        run_strict_ro_wave(
+            solver,
+            |i| items[i].2,
+            idxs,
+            ctx,
+            k,
+            ro_cap,
+            rung_dl,
+            deadline,
+            |i, made, in_dead| {
+                if made {
+                    cert_k[i] = cert_k[i].max(k);
+                } else if in_dead {
                     dd_ub[i] = dd_ub[i].min(k - 1);
                 }
-            }
-            if Instant::now() >= rung_dl {
-                break;
-            }
-        }
+                true
+            },
+        );
     };
 
     let mut dd_seq = crate::dd::DdSolver::new(2);
-    let mut node_cap: u64 = 16_384;
+    let mut node_cap: u64 = 32_768;
     let mut round: u32 = 0;
     'escalate: while Instant::now() < deadline {
         let mut any_truncated = false;
@@ -2287,14 +2389,16 @@ pub(crate) fn certify_following_hints_profile_with_solver(
                 continue;
             }
             let mut rung_timed_out = false;
-            // Full-core shortcut for unhinted profiling: certifies all cold shapes in one pass.
-            if round == 0 && hints.is_empty() && elig.len() >= 2 && Instant::now() < rung_deadline {
-                let all_st = build_subset_state(&elig);
+            solver.set_deadline(Some(rung_deadline));
+            // For empty-hint (pure sure-tricks) profiles, certify cold rungs across the whole union
+            // in a single symbolic solve before splitting per shape.
+            if round == 0 && hints.is_empty() && elig.len() >= 4 && Instant::now() < rung_deadline {
+                let bst = build_subset_state(&elig);
                 let tx = solver.begin_hint_tx();
-                solver.reset_search_limits(Some(node_cap.saturating_mul(8)));
-                let all_ok = solver.can_make_following_hints(&all_st, ctx, k);
-                solver.finish_hint_tx(tx, all_ok);
-                if all_ok {
+                solver.reset_search_limits(Some(node_cap.saturating_mul(2)));
+                let bok = solver.can_make_following_hints(&bst, ctx, k);
+                solver.finish_hint_tx(tx, bok);
+                if bok {
                     for &i in &elig {
                         cert_k[i] = cert_k[i].max(k);
                     }
@@ -2302,72 +2406,65 @@ pub(crate) fn certify_following_hints_profile_with_solver(
                 }
             }
             let lead_i = elig[0];
-            let lead_cap = if round == 0 {
-                node_cap.saturating_mul(4)
+            let lead_cap = node_cap;
+            let tx = solver.begin_hint_tx();
+            solver.reset_search_limits(Some(lead_cap));
+            let lead_won = solver.can_make_following_hints(&items[lead_i].2, ctx, k);
+            let lead_aborted = solver.aborted();
+            let lead_exact_dead = !lead_won && solver.last_strict_exact_refuted();
+            solver.finish_hint_tx(tx, lead_won);
+            if lead_won {
+                cert_k[lead_i] = k;
+            } else if lead_exact_dead {
+                dd_ub[lead_i] = dd_ub[lead_i].min(k - 1);
             } else {
-                node_cap
-            };
-            let lead_aborted;
-            let lead_won = {
-                let tx = solver.begin_hint_tx();
-                solver.reset_search_limits(Some(lead_cap));
-                let ok = solver.can_make_following_hints(&items[lead_i].2, ctx, k);
-                lead_aborted = solver.aborted();
-                solver.finish_hint_tx(tx, ok);
-                if ok {
-                    cert_k[lead_i] = k;
-                } else if lead_aborted {
-                    any_truncated = true;
-                } else {
-                    dd_ub[lead_i] = dd_ub[lead_i].min(k - 1);
-                }
-                ok
-            };
-            if lead_won && elig.len() >= 3 {
-                let rest = &elig[1..];
+                any_truncated = true;
+            }
+            let wave_slice = &elig[1..];
+            if lead_won && wave_slice.len() >= 4 {
                 let t_now = Instant::now();
                 if t_now >= deadline {
                     break 'escalate;
                 }
                 if t_now < rung_deadline {
-                    let all_st = build_subset_state(rest);
-                    let tx = solver.begin_hint_tx();
-                    solver.reset_search_limits(Some(lead_cap.saturating_mul(2)));
-                    let all_ok = solver.can_make_following_hints(&all_st, ctx, k);
-                    solver.finish_hint_tx(tx, all_ok);
-                    if all_ok {
-                        for &i in rest {
-                            cert_k[i] = cert_k[i].max(k);
-                        }
-                        continue;
-                    }
-                    if Instant::now() < rung_deadline {
-                        run_ro_wave(
-                            &mut solver,
-                            &mut cert_k,
-                            &mut dd_ub,
-                            rest,
-                            k,
-                            lead_cap,
-                            rung_deadline,
-                        );
-                    }
+                    run_ro_wave(
+                        &mut solver,
+                        &mut cert_k,
+                        &mut dd_ub,
+                        wave_slice,
+                        k,
+                        lead_cap,
+                        rung_deadline,
+                    );
                 } else {
                     rung_timed_out = true;
                 }
-            } else if lead_aborted && round <= 1 {
+            } else if lead_aborted && round <= 2 {
+                // Fast-skip to the next rung so impossible/deep top rungs never starve fast `< T` rungs!
                 continue;
-            } else if round == 0
-                && !hints.is_empty()
-                && !lead_aborted
-                && elig.len() >= 8
+            } else if !hints.is_empty()
+                && lead_exact_dead
+                && wave_slice.len() >= 4
                 && Instant::now() < rung_deadline
             {
-                run_ro_wave(&mut solver, &mut cert_k, &mut dd_ub, &elig[1..], k, node_cap / 2, rung_deadline);
+                run_ro_wave(
+                    &mut solver,
+                    &mut cert_k,
+                    &mut dd_ub,
+                    wave_slice,
+                    k,
+                    node_cap,
+                    rung_deadline,
+                );
             }
 
             if !rung_timed_out {
-                for i in 0..n {
+                let seq_cap = if lead_won { lead_cap } else { node_cap };
+                let mut new_seq_wins = 0u32;
+                let mut rewave_thresh = 2u32;
+                solver.set_deadline(Some(rung_deadline));
+                for idx_pos in 0..elig.len() {
+                    let i = elig[idx_pos];
                     if cert_k[i] >= k || dd_ub[i] < k {
                         continue;
                     }
@@ -2387,23 +2484,47 @@ pub(crate) fn certify_following_hints_profile_with_solver(
                             k,
                             dd_ub[i],
                             (node_cap / 4).max(16_384),
+                            rung_deadline,
                         );
                         if dd_ub[i] < k {
                             continue;
                         }
                     }
                     let tx = solver.begin_hint_tx();
-                    solver.reset_search_limits(Some(node_cap));
+                    solver.reset_search_limits(Some(seq_cap));
                     let ok = solver.can_make_following_hints(&items[i].2, ctx, k);
+                    let exact_dead = !ok && solver.last_strict_exact_refuted();
                     solver.finish_hint_tx(tx, ok);
                     if ok {
                         cert_k[i] = k;
-                    } else if solver.aborted() {
-                        any_truncated = true;
-                    } else {
-                        // Exact refutation under current locked `σ`; monotonic extensions only fill
-                        // absent keys and never override existing choices on the refuting path.
+                        new_seq_wins += 1;
+                        // Newly committed empty-slot hints often unlock 50-150 remaining sibling
+                        // shapes simultaneously; harvest them in parallel with geometric backoff!
+                        if new_seq_wins >= rewave_thresh && Instant::now() < rung_deadline {
+                            let rem_wave: Vec<usize> = elig[(idx_pos + 1)..]
+                                .iter()
+                                .copied()
+                                .filter(|&j| cert_k[j] < k && dd_ub[j] >= k)
+                                .collect();
+                            if rem_wave.len() >= 8 {
+                                run_ro_wave(
+                                    &mut solver,
+                                    &mut cert_k,
+                                    &mut dd_ub,
+                                    &rem_wave,
+                                    k,
+                                    seq_cap,
+                                    rung_deadline,
+                                );
+                                solver.set_deadline(Some(rung_deadline));
+                            }
+                            new_seq_wins = 0;
+                            rewave_thresh = rewave_thresh.saturating_mul(2);
+                        }
+                    } else if exact_dead {
                         dd_ub[i] = dd_ub[i].min(k - 1);
+                    } else {
+                        any_truncated = true;
                     }
                 }
             }
@@ -2418,13 +2539,410 @@ pub(crate) fn certify_following_hints_profile_with_solver(
         round += 1;
         node_cap = node_cap.saturating_mul(4);
     }
+    solver.set_deadline(None);
 
     for (i, &(_, si, _)) in items.iter().enumerate() {
-        for slot in &mut out[lo as usize..=cert_k[i] as usize] {
+        let ck = cert_k[i];
+        let uk = dd_ub[i].max(ck);
+        for slot in &mut out[lo as usize..=ck as usize] {
+            slot.set(si);
+        }
+        for slot in &mut poss[lo as usize..=uk as usize] {
             slot.set(si);
         }
     }
-    (out, solver)
+    (out, poss, solver)
+}
+
+/// Exact zero-fusion overtrick certifier across 100% of a pinned `after_states` union.
+///
+/// Finds the highest `k ∈ target..=k_max.min(13)` such that a single universal public strategy
+/// `σ*` strictly extending `hints` (and consistent across public shape hull `hull`) wins `>= k`
+/// tricks on every layout of every state in `after_states`, returning `0` if none is certified
+/// before `deadline`. Never mutates `hints` or caller state; smoothly escalates budgets with no
+/// fixed node cap; deterministic across runs and thread counts.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn certify_following_hints_combo_top(
+    after_states: &[State],
+    hull: ShapeSet,
+    ctx: &RootContext,
+    hints: &[(u64, Card)],
+    target: u8,
+    k_max: u8,
+    deadline: std::time::Instant,
+) -> u8 {
+    certify_following_hints_combo_top_with_solver(
+        after_states,
+        hull,
+        ctx,
+        hints,
+        target,
+        k_max,
+        deadline,
+    )
+    .0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn certify_following_hints_combo_top_with_solver(
+    after_states: &[State],
+    hull: ShapeSet,
+    ctx: &RootContext,
+    hints: &[(u64, Card)],
+    target: u8,
+    k_max: u8,
+    deadline: std::time::Instant,
+) -> (u8, Solver) {
+    use std::time::Instant;
+
+    let mut solver = Solver::new(crate::solver::SolveConfig {
+        tt_mb: 2,
+        max_nodes: None,
+        use_quick_tricks: true,
+        use_dd_upper_bound: true,
+    });
+    let hi_req = k_max.min(13);
+    if target > hi_req || after_states.is_empty() {
+        return (0, solver);
+    }
+
+    // Compress flat branches by pin signature (keeping wide same-pin states merged so whole-combo
+    // cashouts certify in 1 call instead of 200!), sorted in deterministic MRV order.
+    let mut raw: Vec<State> = Vec::with_capacity(after_states.len());
+    let mut eff_hull = hull;
+    for st in after_states {
+        if st.has_cond() {
+            let (b1, b2) = st.split_cond_branches(ctx);
+            for b in [b1, b2] {
+                if !b.valid_shapes.is_empty() {
+                    eff_hull = eff_hull.or(b.valid_shapes);
+                    raw.push(b);
+                }
+            }
+        } else if !st.valid_shapes.is_empty() {
+            eff_hull = eff_hull.or(st.valid_shapes);
+            raw.push(*st);
+        }
+    }
+    compress_union_states(&mut raw);
+    let mut flat: Vec<(u128, usize, State)> = Vec::with_capacity(raw.len());
+    for (idx, mut st) in raw.into_iter().enumerate() {
+        st.propagate_forced_pins(ctx);
+        let w = crate::count::count_layouts(&st, ctx);
+        if w > 0 {
+            flat.push((w, idx, st));
+        }
+    }
+    if flat.is_empty() {
+        return (0, solver);
+    }
+    flat.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let min_floor = flat.iter().map(|x| x.2.tricks_ns).min().unwrap_or(0);
+    let mut hi = flat
+        .iter()
+        .map(|x| x.2.tricks_ns.saturating_add(x.2.remaining_tricks_ctx(ctx)))
+        .min()
+        .unwrap_or(0)
+        .min(hi_req);
+    solver.enable_strict_profile(eff_hull, hints);
+    if hi < target {
+        return (0, solver);
+    }
+    if hi <= min_floor {
+        return (hi, solver);
+    }
+    let best_trivial = if min_floor >= target { min_floor } else { 0 };
+    let lo = target.max(min_floor.saturating_add(1));
+
+    // Fast deadline-safe concrete DD upper-bound check across every union branch (sampling both
+    // the tightest and last shape of each multi-shape branch so impossible overtricks drop in <1ms).
+    let mut dd = crate::dd::DdSolver::new(1);
+    let dd_refutes_k = |dd: &mut crate::dd::DdSolver, k: u8, dd_cap: u64, dl: Instant| -> bool {
+        for &(_, _, ref st) in &flat {
+            let mut probes: [Option<State>; 2] = [Some(*st), None];
+            if let Some(si_last) = st.valid_shapes.iter_ones().last() {
+                let mut one = ShapeSet::EMPTY;
+                one.set(si_last);
+                let mut s_last = *st;
+                s_last.valid_shapes = one;
+                s_last.propagate_forced_pins(ctx);
+                if s_last.valid_shapes != st.valid_shapes {
+                    probes[1] = Some(s_last);
+                }
+            }
+            for pst in probes.into_iter().flatten() {
+                let shared = crate::exact_oracle::SharedState::from_state(&pst, ctx);
+                for (ew, ww) in crate::exact_oracle::extract_up_to_two_witnesses(&pst, ctx) {
+                    let rem_us = dl.saturating_duration_since(Instant::now()).as_micros() / 8;
+                    if rem_us == 0 {
+                        return false;
+                    }
+                    let eff = dd_cap.min(rem_us.min(u64::MAX as u128) as u64);
+                    let dd_st = shared.to_dd_state(ew, ww);
+                    dd.reset_search_limits(Some(eff));
+                    let (ok, _) = dd.can_make(&dd_st, k);
+                    if !dd.aborted() && !ok {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    let total_shapes: usize = flat
+        .iter()
+        .map(|x| x.2.valid_shapes.count_ones() as usize)
+        .sum();
+    let mut units: Option<Vec<State>> = None;
+    let mut unit_idxs: Vec<usize> = Vec::new();
+
+    // Anytime ascending certification (`cur_lo..=hi`): confirms `target` (or `target + 1`) first
+    // so proven overtricks are banked immediately even on tight deadlines, and stops the instant
+    // any rung `k` is refuted (killing `k..=hi` in a single check!). Each rung rolls back cleanly
+    // before attempting `k + 1` (and preserves the winning `σ*` for `best_k`).
+    let mut best_k = best_trivial;
+    let mut best_solver: Option<Solver> = None;
+    let mut cur_lo = lo;
+    let mut per_state_cap: u64 = 65_536;
+    let mut round: u32 = 0;
+    while cur_lo <= hi && Instant::now() < deadline {
+        let mut any_truncated = false;
+        let mut k = cur_lo;
+        while k <= hi && Instant::now() < deadline {
+            let dd_cap = if round == 0 {
+                4_096
+            } else {
+                (per_state_cap / 4).max(16_384)
+            };
+            if dd_refutes_k(&mut dd, k, dd_cap, deadline) {
+                hi = k - 1;
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem_c = (hi - k + 1) as u32;
+            let k_slice = (deadline - now) / rem_c.max(1);
+            let k_dl = if k_slice.is_zero() {
+                deadline
+            } else {
+                now + k_slice
+            };
+            solver.set_deadline(Some(k_dl));
+
+            // 1. Fast compressed whole-branch pass (certifies pure cashout & tight pinned unions
+            //    in <1ms without splitting shapes).
+            if round == 0 || total_shapes <= flat.len() {
+                let comp_cap = if total_shapes > flat.len() {
+                    8_192
+                } else {
+                    per_state_cap
+                };
+                let grp = solver.begin_strict_group();
+                let mut all_ok = true;
+                let mut refuted = false;
+                for &(_, _, ref st) in &flat {
+                    if Instant::now() >= k_dl {
+                        all_ok = false;
+                        break;
+                    }
+                    solver.reset_search_limits(Some(comp_cap));
+                    if !solver.can_make_following_hints(st, ctx, k) {
+                        all_ok = false;
+                        if solver.last_strict_exact_refuted() {
+                            refuted = true;
+                        }
+                        break;
+                    }
+                }
+                if all_ok {
+                    solver.finish_strict_group(grp, true);
+                    best_k = k;
+                    cur_lo = k + 1;
+                    if cur_lo > hi {
+                        solver.set_deadline(None);
+                        return (best_k, solver);
+                    }
+                    let mut next_sv = Solver::new(crate::solver::SolveConfig {
+                        tt_mb: 2,
+                        max_nodes: None,
+                        use_quick_tricks: true,
+                        use_dd_upper_bound: true,
+                    });
+                    next_sv.enable_strict_profile(eff_hull, hints);
+                    best_solver = Some(std::mem::replace(&mut solver, next_sv));
+                    k += 1;
+                    continue;
+                }
+                solver.finish_strict_group(grp, false);
+                if refuted {
+                    hi = k - 1;
+                    break;
+                }
+                if total_shapes <= flat.len() {
+                    any_truncated = true;
+                    k += 1;
+                    continue;
+                }
+            }
+
+            // 2. Atomic per-shape parallel read-only wave + sequential straggler completion inside
+            //    a single `begin_strict_group` transaction (zero-fusion across all branches & shapes).
+            let us = units.get_or_insert_with(|| {
+                let mut v = Vec::with_capacity(total_shapes);
+                for &(_, _, ref st) in &flat {
+                    if st.valid_shapes.count_ones() <= 1 {
+                        v.push(*st);
+                        continue;
+                    }
+                    let mut sub: Vec<(u128, usize, State)> = Vec::new();
+                    for si in st.valid_shapes.iter_ones() {
+                        let mut one = ShapeSet::EMPTY;
+                        one.set(si);
+                        let mut s1 = *st;
+                        s1.valid_shapes = one;
+                        s1.propagate_forced_pins(ctx);
+                        let w = crate::count::count_layouts(&s1, ctx);
+                        if w > 0 {
+                            sub.push((w, si, s1));
+                        }
+                    }
+                    sub.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    for (_, _, s1) in sub {
+                        v.push(s1);
+                    }
+                }
+                unit_idxs = (0..v.len()).collect();
+                v
+            });
+            let nu = us.len();
+            if nu == 0 {
+                break;
+            }
+            let grp = solver.begin_strict_group();
+            let mut passed = vec![false; nu];
+            let mut refuted = false;
+            let mut truncated = false;
+            if !hints.is_empty() && nu >= 4 && Instant::now() < k_dl {
+                run_strict_ro_wave(
+                    &mut solver,
+                    |u| us[u],
+                    &unit_idxs,
+                    ctx,
+                    k,
+                    per_state_cap,
+                    k_dl,
+                    k_dl,
+                    |u, made, in_dead| {
+                        if made {
+                            passed[u] = true;
+                            true
+                        } else if in_dead {
+                            refuted = true;
+                            false
+                        } else {
+                            true
+                        }
+                    },
+                );
+            }
+            let mut new_wins = 0u32;
+            let mut rewave_at = 1u32;
+            if !refuted {
+                for u in 0..nu {
+                    if passed[u] {
+                        continue;
+                    }
+                    if Instant::now() >= k_dl {
+                        truncated = true;
+                        break;
+                    }
+                    solver.reset_search_limits(Some(per_state_cap));
+                    if solver.can_make_following_hints(&us[u], ctx, k) {
+                        passed[u] = true;
+                        new_wins += 1;
+                        if new_wins >= rewave_at && Instant::now() < k_dl {
+                            let rem_u: Vec<usize> =
+                                ((u + 1)..nu).filter(|&j| !passed[j]).collect();
+                            if rem_u.len() >= 8 {
+                                run_strict_ro_wave(
+                                    &mut solver,
+                                    |j| us[j],
+                                    &rem_u,
+                                    ctx,
+                                    k,
+                                    per_state_cap,
+                                    k_dl,
+                                    k_dl,
+                                    |j, made, in_dead| {
+                                        if made {
+                                            passed[j] = true;
+                                            true
+                                        } else if in_dead {
+                                            refuted = true;
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    },
+                                );
+                                solver.set_deadline(Some(k_dl));
+                                if refuted {
+                                    break;
+                                }
+                            }
+                            new_wins = 0;
+                            rewave_at = rewave_at.saturating_mul(2);
+                        }
+                    } else {
+                        if solver.last_strict_exact_refuted() {
+                            refuted = true;
+                        } else {
+                            truncated = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if !refuted && !truncated && passed.iter().all(|&p| p) {
+                solver.finish_strict_group(grp, true);
+                best_k = k;
+                cur_lo = k + 1;
+                if cur_lo > hi {
+                    solver.set_deadline(None);
+                    return (best_k, solver);
+                }
+                let mut next_sv = Solver::new(crate::solver::SolveConfig {
+                    tt_mb: 2,
+                    max_nodes: None,
+                    use_quick_tricks: true,
+                    use_dd_upper_bound: true,
+                });
+                next_sv.enable_strict_profile(eff_hull, hints);
+                best_solver = Some(std::mem::replace(&mut solver, next_sv));
+                k += 1;
+                continue;
+            }
+            solver.finish_strict_group(grp, false);
+            if refuted {
+                hi = k - 1;
+                break;
+            }
+            // If `k` couldn't certify yet at `per_state_cap`, don't waste this round on harder `k+1`.
+            any_truncated = true;
+            break;
+        }
+        if !any_truncated || per_state_cap > u64::MAX / 4 {
+            break;
+        }
+        round += 1;
+        per_state_cap = per_state_cap.saturating_mul(4);
+    }
+    solver.set_deadline(None);
+    (best_k, best_solver.unwrap_or(solver))
 }
 
 pub(crate) fn can_make_union_following_hints_nodes(

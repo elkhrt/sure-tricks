@@ -24,7 +24,10 @@ pub(crate) use crate::region_algebra::{
     subtract_state_from_region, uncovered_weight_vs_combo,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::union_solver::certify_following_hints_profile;
+pub use crate::union_solver::{
+    certify_following_hints_combo_top, certify_following_hints_profile,
+    certify_following_hints_profile_bounds,
+};
 pub use crate::union_solver::{can_make_union, can_make_union_following_hints};
 pub(crate) use crate::union_solver::{
     can_make_union_following_hints_no_strict, can_make_union_following_hints_nodes,

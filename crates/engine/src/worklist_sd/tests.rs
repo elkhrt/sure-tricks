@@ -1152,15 +1152,8 @@
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[derive(Clone, Copy)]
-    enum ActiveCashout {
-        Qt([(Card, Card); 13], usize, usize),
-        Stop([Option<crate::strict_profile::StopSuitPlan>; 4], u8),
-    }
-
     /// Simulates the exact worst-case NS tricks achieved from concrete layout `st` (`floating == 0`)
-    /// by ONE single universal public declarer strategy `(solver.hints, σ_QT, σ_stop_QT, σ_hull)`
+    /// by ONE single universal public declarer strategy `(solver.hints, qt_locked_ns, σ_pstop, σ_hull)`
     /// against omniscient minimax defense checking ALL legal defender moves (no equiv collapsing).
     /// Every decision depends strictly on public observations — zero private pins/shapes or rung `k`.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1170,7 +1163,7 @@
         ctx: &RootContext,
         solver: &Solver,
         hull_oracle: &mut Solver,
-        active_plan: Option<ActiveCashout>,
+        _unused: Option<()>,
     ) -> u8 {
         if st.remaining_tricks_ctx(ctx) == 0 {
             return st.tricks_ns;
@@ -1193,7 +1186,40 @@
         if p.is_declarer_side() {
             let pk = crate::solver::public_strategy_key(st, ctx.trump);
             let h = solver.probe_strategy_hint_key(pk);
-            // 1. Canonical public-hull sure-tricks policy `σ_hull(h)` on locked post-set subtrees.
+            // 1a. Canonical shape-independent public stop-and-cash policy `σ_pstop` on locked
+            //     input-free subtrees.
+            if guard.is_in_pstop_domain(st) {
+                let mut mvs = Vec::new();
+                st.legal_moves_all(ctx, &mut mvs);
+                if mvs.len() > 1 {
+                    assert!(
+                        h.is_none(),
+                        "zero-fusion violation: hint present inside committed σ_pstop subtree!"
+                    );
+                    assert!(
+                        !guard.is_in_hull_domain(st),
+                        "zero-fusion violation: σ_pstop overlapped committed σ_hull subtree!"
+                    );
+                    assert!(
+                        guard.probe_qt_only(&scrub_public(st)).is_none(),
+                        "zero-fusion violation: qt_locked_ns overlapped committed σ_pstop subtree!"
+                    );
+                }
+                let chosen =
+                    crate::strict_profile::canonical_pub_stop_move(&scrub_public(st), ctx.trump);
+                let next = st
+                    .apply_move(ctx, chosen)
+                    .expect("canonical_pub_stop_move must always be legal");
+                return sim_universal_public_strategy(
+                    &next,
+                    pub_void,
+                    ctx,
+                    solver,
+                    hull_oracle,
+                    None,
+                );
+            }
+            // 1b. Canonical public-hull sure-tricks policy `σ_hull(h)` on locked post-set subtrees.
             if guard.is_in_hull_domain(st) {
                 let mut mvs = Vec::new();
                 st.legal_moves_all(ctx, &mut mvs);
@@ -1205,8 +1231,8 @@
                         "zero-fusion violation: hint present inside committed σ_hull subtree!"
                     );
                     assert!(
-                        active_plan.is_none(),
-                        "zero-fusion violation: σ_QT/σ_stop_QT overlapped committed σ_hull subtree!"
+                        guard.probe_qt_only(&scrub_public(st)).is_none(),
+                        "zero-fusion violation: qt_locked_ns overlapped committed σ_hull subtree!"
                     );
                 }
                 let ph = crate::strict_profile::canonical_pub_hull(
@@ -1242,94 +1268,24 @@
                     None,
                 );
             }
-            // 2. Active trajectory-locked `σ_QT` / `σ_stop_QT` continuation.
-            if let Some(ap) = active_plan {
-                assert!(
-                    h.is_none(),
-                    "zero-fusion violation: hint fired inside committed cashout trajectory!"
-                );
-                let (c, next_ap) = match ap {
-                    ActiveCashout::Qt(plan, idx, end) => {
-                        if st.trick_len == 0 {
-                            (plan[idx].0, Some(ActiveCashout::Qt(plan, idx, end)))
-                        } else {
-                            assert_eq!(st.trick_len, 2);
-                            let na = (idx + 1 < end).then_some(ActiveCashout::Qt(plan, idx + 1, end));
-                            (plan[idx].1, na)
-                        }
-                    }
-                    ActiveCashout::Stop(per_suit, tot_q) => {
-                        let ls = st.trick_cards[0].suit_idx();
-                        let (c2, c4, _, q_after, plan) =
-                            per_suit[ls].expect("stop plan must cover every leadable suit");
-                        if st.trick_len == 1 {
-                            (c2, Some(ActiveCashout::Stop(per_suit, tot_q)))
-                        } else {
-                            assert_eq!(st.trick_len, 3);
-                            let rem_q = (tot_q as usize).saturating_sub(1).min(q_after);
-                            let na = (rem_q > 0).then_some(ActiveCashout::Qt(plan, 0, rem_q));
-                            (c4, na)
-                        }
-                    }
-                };
-                let next = st
-                    .apply_move(ctx, c)
-                    .expect("committed cashout card must always be legal");
-                return sim_universal_public_strategy(
-                    &next,
-                    pub_void,
-                    ctx,
-                    solver,
-                    hull_oracle,
-                    next_ap,
-                );
-            }
-            // 3. New `σ_QT` cashout trigger at unhinted declarer trick start.
-            if st.trick_len == 0 {
-                if let Some(&q_free) = guard.qt_exact.get(&pk) {
-                    assert!(
-                        h.is_none(),
-                        "zero-fusion violation: hint present at qt_exact root"
-                    );
-                    let pub_st = scrub_public(st);
-                    let (q_max, plan) =
-                        crate::strict_profile::canonical_hull_qt_plan(&pub_st, hull, pub_void, ctx);
-                    assert!(q_max >= q_free as usize && q_free > 0);
-                    let next = st
-                        .apply_move(ctx, plan[0].0)
-                        .expect("canonical_hull_qt_plan lead must be legal");
-                    return sim_universal_public_strategy(
-                        &next,
-                        pub_void,
-                        ctx,
-                        solver,
-                        hull_oracle,
-                        Some(ActiveCashout::Qt(plan, 0, q_free as usize)),
-                    );
-                }
-            }
-            // 4. Explicit public hint `H_final(pk)` (or canonical `mvs[0]` fallback).
+            // 2. Explicit public hint `H_final(pk)` and single-valued `qt_locked_ns` (which must
+            //    agree bit-for-bit whenever both are defined!), else canonical `mvs[0]` fallback.
             let mut mvs = Vec::new();
             st.legal_moves_all(ctx, &mut mvs);
-            let chosen = h.filter(|&c| mvs.contains(&c)).unwrap_or(mvs[0]);
+            let h_leg = h.filter(|&c| mvs.contains(&c));
+            let q_leg = guard
+                .probe_qt_only(&scrub_public(st))
+                .filter(|&c| mvs.contains(&c));
+            if let (Some(hc), Some(qc)) = (h_leg, q_leg) {
+                assert_eq!(
+                    hc, qc,
+                    "zero-fusion violation: hint {hc} disagreed with qt_locked_ns {qc}!"
+                );
+            }
+            let chosen = h_leg.or(q_leg).unwrap_or(mvs[0]);
             let next = st.apply_move(ctx, chosen).unwrap();
             sim_universal_public_strategy(&next, pub_void, ctx, solver, hull_oracle, None)
         } else {
-            let mut next_ap = active_plan;
-            if next_ap.is_none()
-                && st.trick_len == 0
-                && !guard.is_in_hull_domain(st)
-            {
-                let pk = crate::solver::public_strategy_key(st, ctx.trump);
-                if let Some(&q_tot) = guard.stop_exact.get(&pk) {
-                    let pub_st = scrub_public(st);
-                    let per_suit = crate::strict_profile::canonical_hull_stop_plan(
-                        &pub_st, hull, pub_void, ctx,
-                    )
-                    .expect("stop_exact root must have valid canonical_hull_stop_plan");
-                    next_ap = Some(ActiveCashout::Stop(per_suit, q_tot));
-                }
-            }
             let mut mvs = Vec::new();
             st.legal_moves_all(ctx, &mut mvs);
             let mut worst = 13u8;
@@ -1342,7 +1298,7 @@
                     ctx,
                     solver,
                     hull_oracle,
-                    next_ap,
+                    None,
                 ));
             }
             worst
@@ -1580,13 +1536,101 @@
         assert!(out_hi[3].is_empty());
         let out_hi2 = certify_following_hints_profile(&root_d, &ctx_d, &[], 1, 99, dl2);
         assert_eq!(out_hi, out_hi2);
+
+        // 4. `certify_following_hints_profile_bounds` expired-deadline soundness (`poss_ub` covers
+        //    all active shapes, `cert_lb` empty above `tricks_ns`) and `certify_following_hints_combo_top`
+        //    exact pinned overtrick (`W:♠K` finesse makes all 3 tricks, full shapes only `<= 2`):
+        let (lb_exp, ub_exp) = crate::certify_following_hints_profile_bounds(
+            &root_d,
+            &ctx_d,
+            &duck_hints,
+            1,
+            3,
+            Instant::now(),
+        );
+        for k in 1..=3usize {
+            assert_eq!(lb_exp[k], ShapeSet::EMPTY);
+            assert_eq!(ub_exp[k], root_d.valid_shapes);
+        }
+        assert_eq!(lb_exp[0], ShapeSet::EMPTY);
+        assert_eq!(ub_exp[0], ShapeSet::EMPTY);
+
+        let fin_prob = DealProblem {
+            north: parse_hand("AQ.A..").unwrap(),
+            south: parse_hand("32.2..").unwrap(),
+            opp_cards: parse_hand("K54.543..").unwrap(),
+            trump: None,
+            lead: Player::South,
+            pinned_east: [0; 4],
+            pinned_west: [0; 4],
+            allowed_east_shapes: None,
+        };
+        let (ctx_f, root_f) = RootContext::build(&fin_prob).unwrap();
+        let after_f = root_f.apply_move(&ctx_f, Card::parse("S2").unwrap()).unwrap();
+        let (lb_f, ub_f) = crate::certify_following_hints_profile_bounds(
+            &after_f,
+            &ctx_f,
+            &[],
+            1,
+            3,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert_eq!(lb_f[2], after_f.valid_shapes);
+        // Shape with East void in ♠ forces `W:♠K`, making 3; shapes where East may hold `♠K` drop from `ub_f[3]`.
+        assert!(ub_f[3] != after_f.valid_shapes && lb_f[3].and_not(ub_f[3]).is_empty());
+        // Pin `W:♠K` across all shapes where West holds >= 1 spade: `combo_top` must certify 3 (T+1 overtrick),
+        // while leaving `♠K` unpinned makes only 2!
+        let sk = Card::parse("SK").unwrap();
+        let mut pinned_wk = after_f;
+        pinned_wk.floating[0] &= !sk.bit();
+        pinned_wk.pinned_w[0] |= sk.bit();
+        pinned_wk.valid_shapes = pinned_wk.valid_shapes.and(ctx_f.mask_le[0][2]);
+        pinned_wk.propagate_forced_pins(&ctx_f);
+        assert_eq!(
+            crate::certify_following_hints_combo_top(
+                &[pinned_wk],
+                after_f.valid_shapes,
+                &ctx_f,
+                &[],
+                2,
+                3,
+                Instant::now() + Duration::from_secs(2),
+            ),
+            3
+        );
+        assert_eq!(
+            crate::certify_following_hints_combo_top(
+                &[after_f],
+                after_f.valid_shapes,
+                &ctx_f,
+                &[],
+                2,
+                3,
+                Instant::now() + Duration::from_secs(2),
+            ),
+            2
+        );
+        assert_eq!(
+            crate::certify_following_hints_combo_top(
+                &[],
+                after_f.valid_shapes,
+                &ctx_f,
+                &[],
+                2,
+                3,
+                Instant::now() + Duration::from_secs(2),
+            ),
+            0
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn test_certify_following_hints_profile_exhaustive_zero_fusion_random_deals() {
         use crate::union_solver::{
-            can_make_union_following_hints, certify_following_hints_profile_with_solver,
+            can_make_union_following_hints, certify_following_hints_combo_top,
+            certify_following_hints_combo_top_with_solver,
+            certify_following_hints_profile_bounds_with_solver,
         };
         use std::time::{Duration, Instant};
 
@@ -1779,7 +1823,7 @@
                 };
 
             let dl = Instant::now() + Duration::from_millis(500);
-            let (prof, sv) = certify_following_hints_profile_with_solver(
+            let (prof, poss, sv) = certify_following_hints_profile_bounds_with_solver(
                 &after,
                 &ctx,
                 &hints,
@@ -1795,13 +1839,14 @@
                     "case={case}: input hint mutated!"
                 );
             }
-            // 1b. Every concrete layout of `combo_after` must still achieve `>= target` under `σ*`,
-            //     AND when raw `line_hint_overlay` was passed (`combo_after` empty), `prof[k]` is
-            //     still 100% single-strategy sound across all shapes & rungs simultaneously.
-            // 2. Strict rung monotonicity `prof[k] ⊆ prof[k - 1] ⊆ after.valid_shapes`.
+            // 2. Strict bounds & rung monotonicity: `prof[k] ⊆ poss[k] ⊆ after.valid_shapes`,
+            //    `prof[k] ⊆ prof[k-1]`, `poss[k] ⊆ poss[k-1]`, and `prof[0] == poss[0] == EMPTY`.
+            assert_eq!(prof[0], ShapeSet::EMPTY);
+            assert_eq!(poss[0], ShapeSet::EMPTY);
             for k in 1..=(n_cards as u8) {
+                assert_eq!(prof[k as usize].and_not(poss[k as usize]), ShapeSet::EMPTY);
                 assert_eq!(
-                    prof[k as usize].and_not(after.valid_shapes),
+                    poss[k as usize].and_not(after.valid_shapes),
                     ShapeSet::EMPTY
                 );
                 if !prof[k as usize].is_empty() {
@@ -1811,36 +1856,52 @@
                     assert_eq!(
                         prof[k as usize].and_not(prof[(k - 1) as usize]),
                         ShapeSet::EMPTY,
-                        "case={case}: non-monotone rung {k}"
+                        "case={case}: non-monotone cert_lb rung {k}"
+                    );
+                    assert_eq!(
+                        poss[k as usize].and_not(poss[(k - 1) as usize]),
+                        ShapeSet::EMPTY,
+                        "case={case}: non-monotone poss_ub rung {k}"
                     );
                 }
             }
             // 3. Exhaustive concrete-layout simulation under the SINGLE final public strategy `σ*`:
-            //    - Every layout `ω` in `prof[k]` must achieve `tricks(σ*, ω) >= k` across ALL `k`!
-            //    - Every layout `ω` in `combo_after` (the pinned T-target region!) must ALSO achieve
-            //      `tricks(σ*, ω) >= target` under the EXACT SAME `σ*` (zero fusion with `hints`)!
+            //    - `si ∈ prof[k]` => `min_{ω ∈ si} tricks(σ*, ω) >= k` (zero fusion across shapes/rungs)!
+            //    - `si ∉ poss[k]` => `min_{ω ∈ si} tricks(σ*, ω) < k` (zero false refutations in `poss_ub`)!
+            //    - Every `ω ∈ combo_after` achieves `tricks(σ*, ω) >= target` under the SAME `σ*`!
             let mut hull_oracle = Solver::new(SolveConfig {
                 tt_mb: 1,
                 ..SolveConfig::default()
             });
+            let mut shape_min = vec![u8::MAX; ctx.shapes.len()];
             for c_st in enumerate_concrete_layouts(&after, &ctx) {
                 let si = c_st.valid_shapes.iter_ones().next().unwrap();
-                let mut req = 0u8;
+                total_checked_layouts += 1;
+                let tr = sim_universal_public_strategy(&c_st, 0, &ctx, &sv, &mut hull_oracle, None);
+                shape_min[si] = shape_min[si].min(tr);
                 for k in (1..=(n_cards as u8)).rev() {
                     if prof[k as usize].contains(si) {
-                        req = k;
+                        assert!(
+                            tr >= k,
+                            "case={case} (n={n_cards}, trump={trump:?}, target={target}): ZERO-FUSION FAILURE on shape {:?}: certified >={k}, actual tricks(σ*, ω)={tr}!",
+                            ctx.shapes[si]
+                        );
                         break;
                     }
                 }
-                if req > 0 {
-                    total_checked_layouts += 1;
-                    let tr =
-                        sim_universal_public_strategy(&c_st, 0, &ctx, &sv, &mut hull_oracle, None);
-                    assert!(
-                        tr >= req,
-                        "case={case} (n={n_cards}, trump={trump:?}, target={target}): ZERO-FUSION FAILURE on shape {:?}: certified >={req}, actual tricks(σ*, ω)={tr}!",
-                        ctx.shapes[si]
-                    );
+            }
+            for (si, &smin) in shape_min.iter().enumerate() {
+                if smin == u8::MAX {
+                    continue;
+                }
+                for k in 1..=(n_cards as u8) {
+                    if !poss[k as usize].contains(si) {
+                        assert!(
+                            smin < k,
+                            "case={case} (n={n_cards}, trump={trump:?}, target={target}): FALSE REFUTATION in poss_ub[{k}] on shape {:?}: actual min tricks(σ*, ω)={smin} >= {k}!",
+                            ctx.shapes[si]
+                        );
+                    }
                 }
             }
             for pst in &combo_after {
@@ -1852,6 +1913,72 @@
                         tr >= target,
                         "case={case}: ZERO-FUSION FAILURE on pinned combo state: expected >={target}, got {tr}!"
                     );
+                }
+            }
+            // 4. Exhaustive concrete-layout zero-fusion check on `certify_following_hints_combo_top`
+            //    (including edge cases `target > k_max`, empty slice, and `k_max = 99`).
+            if !combo_after.is_empty() {
+                assert_eq!(
+                    certify_following_hints_combo_top(
+                        &combo_after,
+                        after.valid_shapes,
+                        &ctx,
+                        &hints,
+                        target + 1,
+                        target,
+                        Instant::now() + Duration::from_millis(50),
+                    ),
+                    0
+                );
+                assert_eq!(
+                    certify_following_hints_combo_top(
+                        &[],
+                        after.valid_shapes,
+                        &ctx,
+                        &hints,
+                        target,
+                        n_cards as u8,
+                        Instant::now() + Duration::from_millis(50),
+                    ),
+                    0
+                );
+                let (ctop, csv) = certify_following_hints_combo_top_with_solver(
+                    &combo_after,
+                    after.valid_shapes,
+                    &ctx,
+                    &hints,
+                    target,
+                    (n_cards as u8) + 2,
+                    Instant::now() + Duration::from_millis(500),
+                );
+                assert!(
+                    ctop >= target && ctop <= n_cards as u8,
+                    "case={case}: combo_top={ctop} expected in {target}..={n_cards}"
+                );
+                for &(k, c) in &hints {
+                    assert_eq!(csv.probe_strategy_hint_key(k), Some(c));
+                }
+                let mut union_min = u8::MAX;
+                for pst in &combo_after {
+                    for c_st in enumerate_concrete_layouts(pst, &ctx) {
+                        let tr = sim_universal_public_strategy(
+                            &c_st,
+                            0,
+                            &ctx,
+                            &csv,
+                            &mut hull_oracle,
+                            None,
+                        );
+                        union_min = union_min.min(tr);
+                        assert!(
+                            tr >= ctop,
+                            "case={case}: combo_top ZERO-FUSION FAILURE: certified >={ctop}, actual={tr}!"
+                        );
+                    }
+                }
+                // Verify `ctop` captures genuine pinned overtricks strictly above `target` across the suite!
+                if ctop > target {
+                    assert!(union_min >= ctop);
                 }
             }
         }

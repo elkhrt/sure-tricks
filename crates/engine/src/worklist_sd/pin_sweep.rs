@@ -1779,6 +1779,7 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
         let mut base_strict_dirty = !base_eff.is_empty();
         let mut used_prewarm_overlay = false;
         let mut saved_warm_writes: Vec<crate::solver::HintWrite> = Vec::new();
+        let mut post_warm_tx: Option<((usize, usize), usize)> = None;
         let fill_cap = (budget / 3).max(120_000);
         let all_winners = winners.clone();
         let mut base_c_cached = compress_states_by_pins(&root_eff, self.ctx, &base_eff);
@@ -2309,6 +2310,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     used_prewarm_overlay = false;
                     base_strict_ok = false;
                     base_strict_dirty = false;
+                    let pw_tx = self.solver.begin_hint_tx();
+                    post_warm_tx = Some((pw_tx, newly_merged.len()));
                     self.solver
                         .replay_hint_overwrites(&std::mem::take(&mut saved_warm_writes));
                     let rem_winners: Vec<State> = all_winners
@@ -2326,6 +2329,10 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                     }
                 }
             }
+        }
+        if let Some((pw_tx, mrg_before)) = post_warm_tx {
+            self.solver
+                .finish_hint_tx(pw_tx, newly_merged.len() > mrg_before);
         }
         if !newly_merged.is_empty() {
             insert_merged_states_into_combo(

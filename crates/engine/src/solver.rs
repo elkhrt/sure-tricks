@@ -9,7 +9,7 @@ use crate::state::{MoveBuf, RootContext, State};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::strict_profile::{ReadOnlyCommitLog, StrictGuardSnapshot};
 use crate::strict_profile::{
-    advance_pub_void, ns_state_sig14, pack_lead_tl, strict_pos_rel_k, StrictProfileGuard,
+    advance_pub_void, ns_state_sig14, state_lead_tl_ls, strict_pos_rel_k, StrictProfileGuard,
 };
 use crate::tt::{
     compute_bucket_hash, encode_rel_owners_with_cond, hash_cond_state, min_rank_to_rel_k,
@@ -597,7 +597,7 @@ pub(crate) fn public_strategy_key(state: &State, trump: Option<Suit>) -> u64 {
     let sig14 = ns_state_sig14(
         tns,
         tew,
-        pack_lead_tl(state.lead, state.trick_len),
+        state_lead_tl_ls(state),
         &state.ns_cards,
     ) as u64;
     let tag = (h & 0x0000_03FF_FFFF_FF00)
@@ -649,7 +649,10 @@ pub struct Solver {
     /// When false, `can_make` leaves `hints` and `pending_hints` completely untouched.
     record_hints: bool,
     strict_follow_no_pos_shortcuts: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    deadline: Option<std::time::Instant>,
     strict_pub_void: u8,
+    strict_group_depth: u32,
     strict_tt_undo: Vec<(usize, TTEntry)>,
     strict_guard: Option<Box<StrictProfileGuard>>,
     /// Persistent cross-call exact transposition cache for overlapping multi-state unions
@@ -678,7 +681,10 @@ impl Solver {
             commit_empty_follow_hints: false,
             record_hints: true,
             strict_follow_no_pos_shortcuts: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            deadline: None,
             strict_pub_void: 0,
+            strict_group_depth: 0,
             strict_tt_undo: Vec::new(),
             strict_guard: None,
             union_cache: UnionCache::default(),
@@ -1503,19 +1509,25 @@ impl Solver {
         }
         self.pending_hints.clear();
         self.strict_pub_void = 0;
+        if let Some(g) = self.strict_guard.as_mut() {
+            g.reset_call_flags();
+        }
         let strict_tt_mark = self.strict_tt_undo.len();
         let strict_g_mark = self.strict_guard.as_ref().map(|g| g.marks());
         let (ok, mv, _, restr) = self.can_make_inner(state, ctx, target_total_ns);
         self.last_hint_restricted = restr;
         if self.follow_hints_only && self.strict_follow_no_pos_shortcuts {
             let won = !self.aborted && ok;
+            let top = self.strict_group_depth == 0;
             if won {
-                self.strict_tt_undo.truncate(strict_tt_mark);
+                if top {
+                    self.strict_tt_undo.truncate(strict_tt_mark);
+                }
             } else {
                 self.rollback_strict_tt_to(strict_tt_mark);
             }
             if let (Some(g), Some(gm)) = (self.strict_guard.as_mut(), strict_g_mark) {
-                g.finish(gm, won, true);
+                g.finish(gm, won, top);
             }
         }
         if !self.aborted && ok && self.record_hints {
@@ -1662,6 +1674,69 @@ impl Solver {
         self.last_hint_restricted
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.deadline = deadline;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn clear_tt_only(&mut self) {
+        self.tt.clear();
+        self.killers.fill([[None; 2]; 4]);
+        self.strict_tt_undo.clear();
+    }
+
+    /// True iff the last non-aborted `false` return under `enable_strict_profile` is an exact
+    /// refutation valid under every monotone extension of the pre-call locked strategy `σ`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn last_strict_exact_refuted(&self) -> bool {
+        !self.aborted
+            && self
+                .strict_guard
+                .as_ref()
+                .is_none_or(|g| g.exact_sigma_refuted())
+    }
+
+    /// Opens an atomic multi-state strict-profile transaction (rolling back hints, positive
+    /// `PartitionTT` entries, and all `StrictProfileGuard` commitments if `commit == false`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn begin_strict_group(
+        &mut self,
+    ) -> ((usize, usize), usize, Option<crate::strict_profile::GuardMarks>) {
+        self.strict_group_depth += 1;
+        (
+            self.begin_hint_tx(),
+            self.strict_tt_undo.len(),
+            self.strict_guard.as_ref().map(|g| g.marks()),
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn finish_strict_group(
+        &mut self,
+        grp: ((usize, usize), usize, Option<crate::strict_profile::GuardMarks>),
+        commit: bool,
+    ) {
+        self.strict_group_depth = self.strict_group_depth.saturating_sub(1);
+        let top = self.strict_group_depth == 0;
+        self.finish_hint_tx(grp.0, commit);
+        if commit {
+            if top {
+                self.strict_tt_undo.truncate(grp.1);
+            }
+        } else {
+            self.rollback_strict_tt_to(grp.1);
+        }
+        if let (Some(g), Some(gm)) = (self.strict_guard.as_mut(), grp.2) {
+            g.finish(gm, commit, top);
+        }
+    }
+
     /// Enables strict zero-fusion multi-rung profiling over public shape hull `hull` with initial
     /// locked strategy `hints`.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1699,9 +1774,10 @@ impl Solver {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     pub(crate) fn reset_read_only_strict_guard(&mut self, snap: &StrictGuardSnapshot) {
         if let Some(g) = self.strict_guard.as_mut() {
-            g.reset_from_snapshot(snap);
+            g.reset_within_ro_wave(snap);
         }
     }
 
@@ -1713,10 +1789,14 @@ impl Solver {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn merge_read_only_qt_log(&mut self, log: &ReadOnlyCommitLog) -> bool {
+    pub(crate) fn merge_read_only_qt_log(
+        &mut self,
+        log: &ReadOnlyCommitLog,
+        ctx: &RootContext,
+    ) -> bool {
         self.strict_guard
             .as_mut()
-            .is_some_and(|g| g.try_merge_ro_log(log))
+            .is_some_and(|g| g.try_merge_ro_log(log, ctx))
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1762,6 +1842,15 @@ impl Solver {
                 return (false, None, [0; 4], true);
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if (self.nodes & 0xFFF) == 0 {
+            if let Some(dl) = self.deadline {
+                if std::time::Instant::now() >= dl {
+                    self.aborted = true;
+                    return (false, None, [0; 4], true);
+                }
+            }
+        }
 
         // Direct O(1) last-trick evaluator (`rem == 1`, `need_rem == 1`): every hand has 1 card,
         // avoiding 4 plies of 168-byte `State` copies, move generation, and forced-pin scans.
@@ -1778,18 +1867,27 @@ impl Solver {
         // Under `strict_follow`, only exact DD refutations (`!ok`) may cut off.
         if self.config.use_quick_tricks && state.floating == [0; 4] && !state.has_cond() {
             let dd = DdState::from_concrete(state, ctx, state.pinned_e, state.pinned_w);
-            let rem_budget = self
+            let mut rem_budget = self
                 .config
                 .max_nodes
                 .map(|limit| limit.saturating_sub(self.nodes).max(1));
+            if strict_follow {
+                // Only exact DD refutations cut off under `strict_follow`; keep tight so winning
+                // concrete branches don't burn budget before fast branching-factor-1 hint replay.
+                let cap = rem_budget.map_or(64, |b| b.min(64));
+                rem_budget = Some(cap);
+            }
             self.dd_solver.reset_search_limits(rem_budget);
             let (ok, mv, mr) = self.dd_solver.can_make_full(&dd, target_total_ns);
             self.nodes = self.nodes.saturating_add(self.dd_solver.nodes());
             if self.dd_solver.aborted() {
-                self.aborted = true;
-                return (false, None, [0; 4], true);
-            }
-            if !strict_follow || !ok {
+                if !strict_follow
+                    || self.config.max_nodes.is_some_and(|lim| self.nodes >= lim)
+                {
+                    self.aborted = true;
+                    return (false, None, [0; 4], true);
+                }
+            } else if !strict_follow || !ok {
                 return (ok, mv, mr, false);
             }
         }
@@ -1933,17 +2031,28 @@ impl Solver {
                         .config
                         .max_nodes
                         .map_or(u64::MAX, |lim| lim.saturating_sub(self.nodes));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let dl = self.deadline;
                     let (h_ok, h_used) = self
                         .strict_guard
                         .as_mut()
                         .map_or((false, 0), |g| {
-                            g.try_commit_hull_sure_tricks(state, pv, ctx, target_total_ns, rem_b)
+                            g.try_commit_hull_sure_tricks(
+                                state,
+                                pv,
+                                ctx,
+                                target_total_ns,
+                                rem_b,
+                                #[cfg(not(target_arch = "wasm32"))]
+                                dl,
+                            )
                         });
                     self.nodes = self.nodes.saturating_add(h_used);
                     if h_ok {
                         if let Some((key, _, rel_owners, live)) = tt_info {
+                            let h_mr = if h_used == 0 { [13; 4] } else { [0; 4] };
                             self.store_pos_tt(
-                                true, state, key, &rel_owners, &live, &[13; 4], need_rem, rem, None,
+                                true, state, key, &rel_owners, &live, &h_mr, need_rem, rem, None,
                             );
                         }
                         return (true, None, [13; 4], false);
@@ -1960,9 +2069,9 @@ impl Solver {
                         {
                             return (true, None, mr, false);
                         }
-                    } else if self.strict_guard.is_some()
-                        && self.probe_strategy_hint(state, ctx.trump).is_none()
-                    {
+                    } else if self.strict_guard.is_some() {
+                        // Fires even when `hints` is present at `state`, collapsing multi-trick
+                        // hint-consistent cashouts, trump draws, ruffs, and entries in O(1)!
                         let pv = self.strict_pub_void;
                         let q_win = self
                             .strict_guard
@@ -2016,11 +2125,10 @@ impl Solver {
                             return (true, None, mr, false);
                         }
                     } else if strict_follow && self.strict_guard.is_some() {
-                        let pv = self.strict_pub_void;
                         let q_win = self
                             .strict_guard
                             .as_mut()
-                            .map_or(0, |g| g.try_commit_stop_cashout(state, pv, ctx, need_rem));
+                            .map_or(0, |g| g.try_commit_stop_cashout(state, ctx, need_rem));
                         if q_win >= need_rem {
                             if let Some((key, _, rel_owners, live)) = tt_info {
                                 self.store_pos_tt(
@@ -2094,13 +2202,22 @@ impl Solver {
             }
         }
         let mut decl_key: Option<u64> = None;
-        let decl_hint = if player.is_declarer_side() && !self.hints.is_empty() {
+        let mut decl_hint = if player.is_declarer_side() && !self.hints.is_empty() {
             let k = public_strategy_key(state, ctx.trump);
             decl_key = Some(k);
             self.probe_strategy_hint_key(k)
         } else {
             None
         };
+        let mut hint_from_table = decl_hint.is_some();
+        if decl_hint.is_none() && strict_follow && player.is_declarer_side() {
+            if let Some(g) = self.strict_guard.as_ref() {
+                if let Some(lc) = g.probe_locked_card(state, ctx.trump) {
+                    decl_hint = Some(lc);
+                    hint_from_table = false;
+                }
+            }
+        }
 
         // Direct fast path under `follow_hints_only` when declarer has a legal hinted card: skip
         // `MoveBuf`, 104-byte `run_bounds` zeroing, `order_moves`, and the OR-node ID loop.
@@ -2144,6 +2261,15 @@ impl Solver {
                             }
                             if dead {
                                 let restr = legal_cnt > 1;
+                                if strict_follow && restr {
+                                    if let Some(g) = self.strict_guard.as_mut() {
+                                        g.note_failed_forced_move(if hint_from_table {
+                                            decl_key
+                                        } else {
+                                            None
+                                        });
+                                    }
+                                }
                                 if !restr {
                                     if let Some((_, neg_key, rel_owners, live)) = tt_info {
                                         let rel_k = min_rank_to_rel_k(&[0; 4], &live);
@@ -2191,6 +2317,15 @@ impl Solver {
                     }
                     self.pending_hints.truncate(hint_mark);
                     let restr = (legal_cnt > 1) | child_restr;
+                    if strict_follow && legal_cnt > 1 {
+                        if let Some(g) = self.strict_guard.as_mut() {
+                            g.note_failed_forced_move(if hint_from_table {
+                                decl_key
+                            } else {
+                                None
+                            });
+                        }
+                    }
                     if !restr {
                         if let Some((_, neg_key, rel_owners, live)) = tt_info {
                             let rel_k = min_rank_to_rel_k(&child_mr, &live);
@@ -2304,10 +2439,7 @@ impl Solver {
 
         if player.is_declarer_side() {
             if strict_follow {
-                if let Some(g) = self.strict_guard.as_ref() {
-                    // In read-only wave, only unique forced single-card moves (identical across
-                    // all legal strategies, zero new strategy decisions) may proceed; any genuine
-                    // unhinted choice stops immediately at branching factor 0!
+                if let Some(g) = self.strict_guard.as_mut() {
                     if g.read_only {
                         let hand = state.ns_cards[player.ns_index()];
                         let n_legal = match state.led_suit() {
@@ -2320,10 +2452,12 @@ impl Solver {
                             }
                         };
                         if n_legal > 1 {
+                            g.ro_unhinted_stop = true;
                             return (false, None, [0; 4], true);
                         }
                     }
                     if g.is_locked_for_new_hint(state) {
+                        g.lock_stop = true;
                         return (false, None, [0; 4], true);
                     }
                 }
@@ -2552,7 +2686,7 @@ impl Solver {
                         if self.hints.probe(k).is_none() {
                             self.hints.put(k, c, true);
                             if let Some(g) = self.strict_guard.as_mut() {
-                                g.record_dyn_hint(state, k);
+                                g.record_dyn_hint(state, k, c);
                             }
                         }
                         Some((tx, self.strict_tt_undo.len(), gm))

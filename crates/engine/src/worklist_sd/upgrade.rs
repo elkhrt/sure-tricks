@@ -212,6 +212,8 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                 }
                 let mut fail_nodes = 0u64;
                 let mut ordered_hits: Vec<(u128, usize)> = Vec::new();
+                let harv_tx = self.solver.begin_hint_tx();
+                let mut harv_open = true;
                 for (sw, si, sp) in sibs {
                     if fail_nodes >= fail_cap {
                         break;
@@ -305,9 +307,16 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             }
                         }
                         if pref_w > min_commit_lb {
-                            if let Some(cst) = certify(pref_sh, false, self)
-                                .or_else(|| certify(pref_sh, true, self))
-                            {
+                            let guided = certify(pref_sh, false, self);
+                            let chosen = if guided.is_some() {
+                                guided
+                            } else {
+                                // Drop conflicting tail empty-slot hints before clean full `can_make`.
+                                self.solver.finish_hint_tx(harv_tx, false);
+                                harv_open = false;
+                                certify(pref_sh, true, self)
+                            };
+                            if let Some(cst) = chosen {
                                 commit_st = cst;
                                 let mut cur = n_pref;
                                 while cur < ordered_hits.len() {
@@ -327,6 +336,9 @@ impl<'a> WorklistSymbolicSuitPlay<'a> {
                             }
                         }
                     }
+                }
+                if harv_open {
+                    self.solver.finish_hint_tx(harv_tx, commit_st.valid_shapes != sh_st.valid_shapes);
                 }
             }
         }
